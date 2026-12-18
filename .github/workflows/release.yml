@@ -21,6 +21,8 @@ jobs:
           zypper -n dup --no-recommends
           zypper -n install --no-recommends \
             rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
+      - name: Mark the workspace as a safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
       - name: Check that the tag matches Cargo.toml and the RPM spec
         run: |

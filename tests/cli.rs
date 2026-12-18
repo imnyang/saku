@@ -1,0 +1,326 @@
+#![cfg(feature = "mock")]
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+fn saku(args: &[&str]) -> Value {
+    run_saku(args, None)
+}
+
+fn run_saku(args: &[&str], state: Option<&Path>) -> Value {
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command.args(args).env("SAKU_REPOS_DIR", repos_dir);
+    if let Some(state) = state {
+        command.env("SAKU_MOCK_STATE", state);
+    }
+
+    let output = command.output().expect("failed to run saku");
+
+    assert!(
+        output.status.success(),
+        "saku {:?} failed\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON from saku {:?}: {err}\nstdout: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })
+}
+
+#[test]
+fn repos_json_lists_seeded_repositories() {
+    let value = saku(&["--json", "repos"]);
+    let repos = value["repos"].as_array().expect("repos array");
+
+    assert!(repos.iter().any(|repo| repo["alias"] == "repo-oss"));
+    assert!(repos.iter().any(|repo| repo["alias"] == "repo-update"));
+}
+
+#[test]
+fn repos_export_writes_zypper_style_repo_file() {
+    let target = std::env::temp_dir().join(format!("saku-export-test-{}.repo", std::process::id()));
+    let value = saku(&["--json", "repos", "--export", target.to_str().unwrap()]);
+
+    assert_eq!(value["exported"], 2);
+    assert_eq!(value["path"].as_str().unwrap(), target.to_str().unwrap());
+
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("[repo-oss]"));
+    assert!(text.contains("[repo-update]"));
+    assert!(text.contains("baseurl = http://download.opensuse.org/tumbleweed/repo/oss/"));
+    assert!(text.contains("gpgcheck = 1"));
+    std::fs::remove_file(&target).unwrap();
+}
+
+#[test]
+fn repos_export_refuses_overwriting_existing_file() {
+    let target =
+        std::env::temp_dir().join(format!("saku-export-clash-{}.repo", std::process::id()));
+    std::fs::write(&target, b"existing").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "repos", "--export", target.to_str().unwrap()])
+        .env(
+            "SAKU_REPOS_DIR",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d"),
+        )
+        .output()
+        .expect("failed to run saku");
+
+    assert!(
+        !output.status.success(),
+        "export should refuse to overwrite\nstdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("refusing to overwrite"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The previous export content is untouched.
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
+    std::fs::remove_file(&target).unwrap();
+}
+
+#[test]
+fn addrepo_parses_repo_file() {
+    let repo_file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gitea.repo");
+    let value = saku(&["--json", "addrepo", repo_file]);
+    let repo = &value["repo"];
+
+    assert_eq!(repo["alias"], "gitea-imnyang");
+    assert_eq!(repo["name"], "imnyang - git.mizuki.guru");
+    assert_eq!(
+        repo["url"],
+        "https://git.mizuki.guru/api/packages/imnyang/rpm"
+    );
+    assert_eq!(
+        repo["gpgkey"],
+        "https://git.mizuki.guru/api/packages/imnyang/rpm/repository.key"
+    );
+    assert_eq!(repo["autorefresh"], false);
+
+    let value = saku(&["--json", "addrepo", repo_file, "rpm"]);
+    assert_eq!(value["repo"]["alias"], "rpm");
+}
+
+#[test]
+fn search_json_finds_packages() {
+    let value = saku(&["--json", "search", "vim"]);
+    let packages = value["packages"].as_array().expect("packages array");
+
+    let vim = packages
+        .iter()
+        .find(|package| package["name"] == "vim")
+        .expect("vim in search results");
+    assert_eq!(vim["installed_version"], "9.0.1-1.1");
+}
+
+#[test]
+fn install_dry_run_does_not_commit() {
+    let value = saku(&["--json", "install", "htop", "--dry-run"]);
+
+    assert_eq!(value["dry_run"], true);
+    assert!(value["result"].is_null());
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["kind"], "install");
+    assert_eq!(actions[0]["name"], "htop");
+}
+
+#[test]
+fn install_commit_returns_report() {
+    let value = saku(&["--json", "install", "htop", "--yes"]);
+
+    assert_eq!(value["dry_run"], false);
+    assert_eq!(value["result"]["actions"], 1);
+    assert_eq!(value["plan"]["actions"][0]["name"], "htop");
+}
+
+#[test]
+fn update_plan_contains_upgradable_packages() {
+    let value = saku(&["--json", "dup", "--dry-run"]);
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "kernel-default" && action["kind"] == "upgrade")
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "vim" && action["kind"] == "upgrade")
+    );
+}
+
+#[test]
+fn refresh_json_reports_package_counts() {
+    let value = saku(&["--json", "refresh"]);
+    let repos = value["refresh"]["repos"].as_array().expect("repos array");
+
+    assert_eq!(repos.len(), 2);
+    assert!(
+        repos
+            .iter()
+            .all(|repo| repo["packages"].as_u64().unwrap_or(0) > 0)
+    );
+}
+
+#[test]
+fn clean_options_report_freed_bytes() {
+    for args in [
+        &["--json", "clean"][..],
+        &["--json", "cc", "repo-oss"],
+        &["--json", "clean", "-m"],
+        &["--json", "clean", "-M", "repo-oss", "repo-update"],
+        &["--json", "clean", "--all"],
+    ] {
+        let value = saku(args);
+        assert_eq!(value["clean"]["freed_bytes"], 0, "{args:?}");
+    }
+}
+
+#[test]
+fn clean_unknown_repository_fails() {
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["clean", "no-such-repo"])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
+}
+
+#[test]
+fn remove_not_installed_package_is_a_noop_with_warning() {
+    let value = saku(&["--json", "remove", "firefox", "--dry-run"]);
+    let plan = &value["plan"];
+
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 0);
+    assert!(!plan["warnings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn install_remove_cycle_restores_installed_state() {
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-state-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+
+    let before = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+
+    let installed = run_saku(
+        &["--json", "install", "htop", "firefox", "--yes"],
+        Some(&state),
+    );
+    assert_eq!(installed["result"]["actions"], 2);
+
+    let after_install = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(after_install.contains(&"htop".to_string()));
+    assert!(after_install.contains(&"firefox".to_string()));
+
+    let removed = run_saku(
+        &["--json", "remove", "htop", "firefox", "--yes"],
+        Some(&state),
+    );
+    assert_eq!(removed["result"]["actions"], 2);
+
+    let after_remove = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert_eq!(after_remove, before);
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn reinstall_command_creates_reinstall_plan() {
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-reinstall-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+
+    let installed = run_saku(&["--json", "install", "htop", "--yes"], Some(&state));
+    assert_eq!(installed["result"]["actions"], 1);
+
+    let value = run_saku(&["--json", "reinstall", "htop", "--dry-run"], Some(&state));
+    let action = &value["plan"]["actions"][0];
+    assert_eq!(action["kind"], "reinstall");
+    assert_eq!(action["requested"], true);
+    assert_eq!(value["dry_run"], true);
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn download_only_does_not_change_installed_state() {
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-downloadonly-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+
+    let before = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    let value = run_saku(
+        &["--json", "install", "htop", "--download-only", "--yes"],
+        Some(&state),
+    );
+    assert_eq!(value["download_only"], true);
+    assert_eq!(value["result"]["actions"], 1);
+
+    let after = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert_eq!(after, before);
+
+    let _ = std::fs::remove_file(&state);
+}
+
+fn installed_names(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = value["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|package| package["name"].as_str().expect("package name").to_string())
+        .collect();
+    names.sort();
+    names
+}

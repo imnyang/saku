@@ -1,0 +1,27 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("backend error: {0}")]
+    Backend(String),
+
+    #[error("repository '{0}' not found")]
+    RepoNotFound(String),
+
+    #[error("repository '{0}' already exists")]
+    RepoAlreadyExists(String),
+
+    #[error("package '{0}' not found")]
+    PackageNotFound(String),
+
+    #[error("transaction plan '{0}' not found (it may have been committed already)")]
+    PlanNotFound(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

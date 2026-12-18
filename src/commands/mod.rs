@@ -1,0 +1,493 @@
+use std::io::IsTerminal;
+
+use serde_json::json;
+
+use crate::backend::{
+    AddRepoRequest, Backend, CleanRequest, ConflictResolver, DownloadMode, PackageFilter,
+    PackageKind, PlanActionGroup, PlanRequest, ResolverProblem,
+};
+use crate::cli::Command;
+use crate::error::{Error, Result};
+use crate::output::Printer;
+
+fn add_repo_requests(
+    url: String,
+    alias: Option<String>,
+    name: Option<String>,
+    disabled: bool,
+    no_gpgcheck: bool,
+    priority: Option<i32>,
+) -> Result<Vec<AddRepoRequest>> {
+    let Some(entries) = crate::repo_file::load_source(&url)? else {
+        return Ok(vec![AddRepoRequest {
+            url,
+            alias,
+            name,
+            enabled: !disabled,
+            gpg_check: !no_gpgcheck,
+            gpgkey: None,
+            priority,
+            autorefresh: true,
+        }]);
+    };
+
+    if entries.len() > 1 && (alias.is_some() || name.is_some()) {
+        return Err(Error::Backend(
+            "cannot override alias or name when a .repo file contains multiple repositories".into(),
+        ));
+    }
+
+    Ok(entries
+        .into_iter()
+        .map(|mut entry| {
+            if let Some(alias) = &alias {
+                entry.alias = alias.clone();
+            }
+            if let Some(name) = &name {
+                entry.name = name.clone();
+            }
+            AddRepoRequest {
+                url: entry.url,
+                alias: Some(entry.alias),
+                name: Some(entry.name),
+                enabled: if disabled { false } else { entry.enabled },
+                gpg_check: if no_gpgcheck { false } else { entry.gpg_check },
+                gpgkey: entry.gpgkey,
+                priority: priority.or(Some(entry.priority)),
+                autorefresh: entry.autorefresh,
+            }
+        })
+        .collect())
+}
+
+pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> Result<()> {
+    if backend.name() == "mock"
+        && !matches!(
+            &command,
+            Command::Repos { .. }
+                | Command::Search { .. }
+                | Command::Info { .. }
+                | Command::Packages { .. }
+                | Command::Locks
+        )
+    {
+        out.note(
+            "warning: mock backend (limited catalog, no real system changes); \
+             rebuild with --features zypp for real packages",
+        );
+    }
+
+    match command {
+        Command::Repos { export } => {
+            let repos = backend.repos()?;
+            match export {
+                Some(path) => {
+                    let path = crate::repo_file::export_path(&path)?;
+                    std::fs::write(&path, crate::repo_file::to_ini(&repos))?;
+                    if out.json_mode() {
+                        out.emit_json(&json!({
+                            "exported": repos.len(),
+                            "path": path.display().to_string(),
+                        }));
+                    } else {
+                        out.note(format!(
+                            "{} repositories exported to {}",
+                            repos.len(),
+                            path.display()
+                        ));
+                    }
+                }
+                None => out.repos(&repos),
+            }
+        }
+
+        Command::Addrepo {
+            url,
+            alias,
+            name,
+            disabled,
+            no_gpgcheck,
+            priority,
+        } => {
+            let requests = add_repo_requests(url, alias, name, disabled, no_gpgcheck, priority)?;
+            let mut repos = Vec::new();
+            for request in &requests {
+                match backend.add_repo(request) {
+                    Ok(repo) => repos.push(repo),
+                    Err(err) => {
+                        for repo in &repos {
+                            let _ = backend.remove_repo(&repo.alias);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            if out.json_mode() {
+                if repos.len() == 1 {
+                    out.emit_json(&json!({ "repo": &repos[0] }));
+                } else {
+                    out.emit_json(&json!({ "repos": &repos }));
+                }
+            } else {
+                for repo in &repos {
+                    out.note(format!("Repository '{}' added.", repo.alias));
+                }
+            }
+        }
+
+        Command::Rmrepo { alias } => {
+            backend.remove_repo(&alias)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "removed": alias }));
+            } else {
+                out.note(format!("Repository '{alias}' removed."));
+            }
+        }
+
+        Command::Refresh { repos, force } => {
+            let report = backend.refresh(&repos, force, out)?;
+            out.refresh(&report);
+            let failed = report
+                .repos
+                .iter()
+                .filter(|repo| repo.error.is_some())
+                .count();
+            if failed > 0 {
+                return Err(Error::Backend(format!(
+                    "{failed} of {} repositories could not be refreshed",
+                    report.repos.len()
+                )));
+            }
+        }
+
+        Command::Search {
+            query,
+            installed_only,
+            search_descriptions,
+            kind,
+        } => {
+            let mut packages = backend.search(&query.join(" "), search_descriptions, kind)?;
+            if installed_only {
+                packages.retain(|package| package.is_installed());
+            }
+            out.packages(&packages);
+        }
+
+        Command::Info { specs, kind } => {
+            let mut packages = Vec::new();
+            for spec in &specs {
+                packages.extend(backend.info(spec, kind)?);
+            }
+            out.package_details(&packages);
+        }
+
+        Command::Packages {
+            installed,
+            available,
+            updates,
+            kind,
+        } => {
+            let packages = backend.packages(&PackageFilter {
+                installed_only: installed,
+                available_only: available,
+                updates_only: updates,
+                kind,
+            })?;
+            out.packages(&packages);
+        }
+
+        Command::Install {
+            specs,
+            dry_run,
+            force,
+            download_only,
+            download_mode,
+            kind,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Install,
+                    specs,
+                    force,
+                    kind,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                },
+                dry_run,
+                download_only,
+                download_mode,
+                yes,
+            )?;
+        }
+
+        Command::Remove {
+            specs,
+            dry_run,
+            kind,
+            clean_deps,
+            force_resolution,
+            no_force_resolution,
+            yes,
+        } => {
+            let force_resolution = if no_force_resolution {
+                Some(false)
+            } else if force_resolution {
+                Some(true)
+            } else {
+                None
+            };
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Remove,
+                    specs,
+                    force: false,
+                    kind,
+                    no_recommends: false,
+                    clean_deps,
+                    force_resolution,
+                },
+                dry_run,
+                false,
+                DownloadMode::Default,
+                yes,
+            )?;
+        }
+
+        Command::Reinstall {
+            specs,
+            dry_run,
+            download_only,
+            download_mode,
+            kind,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Install,
+                    specs,
+                    force: true,
+                    kind,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                },
+                dry_run,
+                download_only,
+                download_mode,
+                yes,
+            )?;
+        }
+
+        Command::Update {
+            specs,
+            dry_run,
+            download_only,
+            download_mode,
+            kind,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Update,
+                    specs,
+                    force: false,
+                    kind,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                },
+                dry_run,
+                download_only,
+                download_mode,
+                yes,
+            )?;
+        }
+
+        Command::Dup {
+            dry_run,
+            download_only,
+            download_mode,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Dup,
+                    specs: Vec::new(),
+                    force: false,
+                    kind: PackageKind::Package,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                },
+                dry_run,
+                download_only,
+                download_mode,
+                yes,
+            )?;
+        }
+
+        Command::Clean {
+            repos,
+            metadata,
+            raw_metadata,
+            all,
+        } => {
+            // Like zypper: -m and -M together mean everything.
+            let all = all || (metadata && raw_metadata);
+            let request = CleanRequest {
+                aliases: repos,
+                packages: all || !(metadata || raw_metadata),
+                metadata: all || metadata,
+                raw_metadata: all || raw_metadata,
+            };
+            let report = backend.clean(&request)?;
+            out.clean(&report);
+        }
+
+        Command::Locks => {
+            let locks = backend.locks()?;
+            out.locks(&locks);
+        }
+
+        Command::Addlock { spec, kind } => {
+            backend.add_lock(&spec, kind)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "added": spec, "kind": kind }));
+            } else {
+                out.note(format!("Lock added: {} ({})", spec, kind));
+            }
+        }
+
+        Command::Removelock { spec, kind } => {
+            backend.remove_lock(&spec, kind)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "removed": spec, "kind": kind }));
+            } else {
+                out.note(format!("Lock removed: {} ({})", spec, kind));
+            }
+        }
+
+        Command::Completions { .. } | Command::Man => {
+            unreachable!("handled before backend creation")
+        }
+    }
+
+    Ok(())
+}
+
+fn apply(
+    backend: &dyn Backend,
+    out: &mut Printer,
+    request: PlanRequest,
+    dry_run: bool,
+    download_only: bool,
+    download_mode: DownloadMode,
+    yes: bool,
+) -> Result<()> {
+    let allow_prompt = !out.json_mode() && !yes && std::io::stdin().is_terminal();
+    let plan = {
+        let mut conflicts = PromptResolver {
+            out: &mut *out,
+            allowed: allow_prompt,
+        };
+        backend.resolve(&request, &mut conflicts)?
+    };
+    let download_mode = if download_only {
+        DownloadMode::Only
+    } else {
+        download_mode
+    };
+    let download_only = download_mode == DownloadMode::Only;
+
+    if out.json_mode() {
+        if plan.is_empty() || dry_run {
+            out.emit_json(&json!({
+                "plan": plan,
+                "result": null,
+                "dry_run": dry_run,
+                "download_only": download_only,
+                "download_mode": download_mode,
+            }));
+            return Ok(());
+        }
+
+        if !yes && !download_only {
+            return Err(Error::Backend(
+                "refusing to commit in --json mode without --yes".into(),
+            ));
+        }
+
+        let report = backend.commit(&plan.id, download_only, download_mode, out)?;
+        out.emit_json(&json!({
+            "plan": plan,
+            "result": report,
+            "dry_run": false,
+            "download_only": download_only,
+            "download_mode": download_mode,
+        }));
+        return Ok(());
+    }
+
+    let interactive_prompt = !dry_run
+        && !download_only
+        && !yes
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    out.plan(&plan, interactive_prompt);
+
+    if plan.is_empty() {
+        return Ok(());
+    }
+
+    if dry_run {
+        out.note("Dry run: no changes made.");
+        return Ok(());
+    }
+
+    if !download_only && !yes && !out.confirm_plan(&plan)? {
+        out.note("Aborted.");
+        return Ok(());
+    }
+
+    if download_only {
+        out.note(format!("Downloading {} package(s)...", plan.actions.len()));
+    } else {
+        out.note(format!("Committing {} action(s)...", plan.actions.len()));
+    }
+    if backend.name() == "zypp" {
+        out.commit_started(plan.actions.len());
+    }
+    let report = backend.commit(&plan.id, download_only, download_mode, out)?;
+    out.commit(&report);
+    if download_only {
+        out.note("Download only: packages cached; system unchanged.");
+    }
+    Ok(())
+}
+
+struct PromptResolver<'a> {
+    out: &'a mut Printer,
+    allowed: bool,
+}
+
+impl ConflictResolver for PromptResolver<'_> {
+    fn choose(&mut self, problem: &ResolverProblem) -> Result<Option<usize>> {
+        self.out.choose_solution(problem, self.allowed)
+    }
+}

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Tumbleweed and libzypp change without a commit here.
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mock:
+    name: Format and mock backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --no-default-features --features mock -- -D warnings
+      - run: cargo test --locked --no-default-features --features mock
+
+  zypp:
+    name: libzypp backend (Tumbleweed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: registry.opensuse.org/opensuse/tumbleweed:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          zypper -n --gpg-auto-import-keys refresh
+          # The image may be older than the repositories; avoid a partial upgrade.
+          zypper -n dup --no-recommends
+          zypper -n install --no-recommends \
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Refresh from the network
+        run: |
+          rm -rf /var/cache/zypp/raw /var/cache/zypp/solv
+          cargo run --locked --quiet -- refresh
+      - name: Build the test rpm
+        run: |
+          rpmbuild -bb --define "_rpmdir $PWD/tests/fixtures/rpms" \
+            --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
+            tests/fixtures/saku-fixture.spec
+      - name: Real libzypp tests
+        # As root every saku process takes libzypp's global lock.
+        run: cargo test --locked --test real -- --test-threads=1
+        env:
+          SAKU_REAL: "1"
+      - name: Install and remove a package
+        run: |
+          cargo run --locked --quiet -- install sl --yes
+          rpm -q sl
+          cargo run --locked --quiet -- remove sl --yes
+          ! rpm -q sl

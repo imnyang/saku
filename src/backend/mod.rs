@@ -1,0 +1,374 @@
+#[cfg(feature = "mock")]
+pub mod mock;
+pub mod refresh;
+#[cfg(feature = "zypp")]
+pub mod zypp;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::error::Result;
+
+/// Picks the real libzypp backend. The mock backend is only available in
+/// explicit test/UI builds (`--no-default-features --features mock`).
+pub fn create(config: &Config) -> Result<Box<dyn Backend>> {
+    #[cfg(feature = "zypp")]
+    {
+        Ok(Box::new(zypp::ZyppBackend::open(config)?))
+    }
+    #[cfg(all(not(feature = "zypp"), feature = "mock"))]
+    {
+        Ok(Box::new(mock::MockBackend::new(config)?))
+    }
+    #[cfg(not(any(feature = "zypp", feature = "mock")))]
+    {
+        compile_error!("enable a backend feature: zypp (default) or mock (tests)");
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolverProblem {
+    pub description: String,
+    #[serde(default)]
+    pub details: String,
+    pub solutions: Vec<ResolverSolution>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolverSolution {
+    pub description: String,
+    #[serde(default)]
+    pub details: String,
+}
+
+/// Interactive dependency-conflict handler.
+pub trait ConflictResolver {
+    /// Return `Some(index)` (0-based) or `None` to cancel.
+    fn choose(&mut self, problem: &ResolverProblem) -> Result<Option<usize>>;
+}
+
+/// Used when no interactive terminal is available.
+pub struct AbortResolver;
+
+impl ConflictResolver for AbortResolver {
+    fn choose(&mut self, _problem: &ResolverProblem) -> Result<Option<usize>> {
+        Ok(None)
+    }
+}
+
+/// The backend contract. The CLI and the output layer only ever see this
+/// interface, which keeps libzypp (FFI) out of the command implementations.
+pub trait Backend {
+    /// Short backend name used in diagnostics.
+    fn name(&self) -> &'static str;
+
+    fn repos(&self) -> Result<Vec<Repo>>;
+    fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo>;
+    fn remove_repo(&self, alias: &str) -> Result<()>;
+    fn refresh(
+        &self,
+        aliases: &[String],
+        force: bool,
+        sink: &mut dyn EventSink,
+    ) -> Result<RefreshReport>;
+
+    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>>;
+    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
+    fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
+
+    /// Resolve a request into a cached, commit-ready transaction plan.
+    fn resolve(
+        &self,
+        request: &PlanRequest,
+        conflicts: &mut dyn ConflictResolver,
+    ) -> Result<TransactionPlan>;
+
+    /// Commit a plan previously returned by [`Backend::resolve`].
+    fn commit(
+        &self,
+        plan_id: &str,
+        download_only: bool,
+        download_mode: DownloadMode,
+        sink: &mut dyn EventSink,
+    ) -> Result<CommitReport>;
+
+    fn clean(&self, request: &CleanRequest) -> Result<CleanReport>;
+
+    fn locks(&self) -> Result<Vec<String>>;
+    fn add_lock(&self, spec: &str, kind: PackageKind) -> Result<()>;
+    fn remove_lock(&self, spec: &str, kind: PackageKind) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repo {
+    pub alias: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub gpg_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpgkey: Option<String>,
+    pub priority: i32,
+    pub autorefresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddRepoRequest {
+    pub url: String,
+    pub alias: Option<String>,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub gpg_check: bool,
+    pub gpgkey: Option<String>,
+    pub priority: Option<i32>,
+    pub autorefresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageKind {
+    #[default]
+    Package,
+    Patch,
+    Pattern,
+    Product,
+}
+
+impl PackageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Patch => "patch",
+            Self::Pattern => "pattern",
+            Self::Product => "product",
+        }
+    }
+}
+
+impl std::fmt::Display for PackageKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Package => "package",
+            Self::Patch => "patch",
+            Self::Pattern => "pattern",
+            Self::Product => "product",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Package {
+    pub name: String,
+    /// Best available version (or the installed version when nothing newer exists).
+    pub version: String,
+    pub installed_version: Option<String>,
+    pub arch: String,
+    pub repo: String,
+    pub summary: String,
+    pub kind: PackageKind,
+}
+
+impl Package {
+    pub fn is_installed(&self) -> bool {
+        self.installed_version.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PackageFilter {
+    pub installed_only: bool,
+    pub available_only: bool,
+    pub updates_only: bool,
+    pub kind: PackageKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanActionKind {
+    Install,
+    Upgrade,
+    Downgrade,
+    Reinstall,
+    Remove,
+}
+
+impl PlanActionKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Upgrade => "upgrade",
+            Self::Downgrade => "downgrade",
+            Self::Reinstall => "reinstall",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanActionGroup {
+    Install,
+    Remove,
+    Update,
+    Dup,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRequest {
+    pub action: PlanActionGroup,
+    pub specs: Vec<String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub kind: PackageKind,
+    #[serde(default)]
+    pub no_recommends: bool,
+    #[serde(default)]
+    pub clean_deps: bool,
+    #[serde(default)]
+    pub force_resolution: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadMode {
+    #[default]
+    Default,
+    Only,
+    InAdvance,
+    InHeaps,
+    AsNeeded,
+}
+
+impl DownloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Only => "only",
+            Self::InAdvance => "in-advance",
+            Self::InHeaps => "in-heaps",
+            Self::AsNeeded => "as-needed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanAction {
+    pub kind: PlanActionKind,
+    pub name: String,
+    pub arch: String,
+    pub repo: String,
+    pub version_before: Option<String>,
+    pub version_after: Option<String>,
+    /// True when the user explicitly asked for this package/capability.
+    #[serde(default)]
+    pub requested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionPlan {
+    pub id: String,
+    pub actions: Vec<PlanAction>,
+    pub download_bytes: u64,
+    pub install_bytes: i64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl TransactionPlan {
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitReport {
+    pub plan_id: String,
+    pub actions: usize,
+    pub download_bytes: u64,
+    pub install_bytes: i64,
+    #[serde(default)]
+    pub reboot_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshReport {
+    pub repos: Vec<RepoRefresh>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoRefresh {
+    pub alias: String,
+    pub packages: usize,
+    /// New metadata was imported, as opposed to the cache being current.
+    pub updated: bool,
+    /// Why the repository could not be refreshed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What `clean` removes. Repositories are named by alias; none means all of
+/// them, disabled ones included.
+#[derive(Debug, Clone, Default)]
+pub struct CleanRequest {
+    pub aliases: Vec<String>,
+    /// Downloaded packages.
+    pub packages: bool,
+    /// The parsed metadata cache (solv files).
+    pub metadata: bool,
+    /// The raw metadata cache, as downloaded.
+    pub raw_metadata: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanReport {
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A refresh of these repositories begins.
+    RefreshStarted {
+        aliases: Vec<String>,
+    },
+    /// One repository is done, in order of completion.
+    Refreshed(RepoRefresh),
+    Committing {
+        kind: PlanActionKind,
+        name: String,
+        version: String,
+    },
+    Committed {
+        kind: PlanActionKind,
+        name: String,
+    },
+    DownloadFileStarted {
+        name: String,
+    },
+    DownloadFileFinished {
+        name: String,
+    },
+    DownloadProgress {
+        percent: u8,
+        received: u64,
+        total: u64,
+    },
+    InstallProgress {
+        percent: u8,
+        current: usize,
+        total: usize,
+        name: String,
+    },
+    RemoveProgress {
+        percent: u8,
+        current: usize,
+        total: usize,
+        name: String,
+    },
+}
+
+/// Progress/diagnostic sink. Backends report events here instead of writing to
+/// stdout, so that `--json` output stays clean.
+pub trait EventSink {
+    fn emit(&mut self, event: &Event);
+}

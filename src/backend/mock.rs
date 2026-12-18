@@ -1,0 +1,635 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{
+    AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
+    DownloadMode, Event, EventSink, Package, PackageFilter, PackageKind, PlanAction,
+    PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport, Repo, RepoRefresh,
+    TransactionPlan,
+};
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::repo_file;
+
+/// In-memory backend for UI development and tests.
+///
+/// The initial repository list comes from zypper's `.repo` files when the
+/// configured repos directory exists, so `saku repos` shows the same
+/// repositories as zypper. Repository additions/removals are in-memory only.
+///
+/// Set `SAKU_MOCK_STATE=/path/to/state.json` to persist the installed package
+/// set across invocations. This makes `install` -> `remove` cycles testable
+/// from the CLI without touching the real system.
+pub struct MockBackend {
+    state: Mutex<MockState>,
+    state_file: Option<PathBuf>,
+}
+
+struct MockState {
+    repos: Vec<Repo>,
+    catalog: Vec<Package>,
+    installed: BTreeMap<String, String>,
+    plans: HashMap<String, TransactionPlan>,
+    locks: Vec<String>,
+    next_plan: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedState {
+    installed: BTreeMap<String, String>,
+}
+
+impl MockBackend {
+    pub fn new(config: &Config) -> Result<Self> {
+        let (seed_repos, catalog, mut installed) = seed();
+        let repos = repo_file::load_dir(&config.repos_dir)?.unwrap_or(seed_repos);
+        let state_file = std::env::var_os("SAKU_MOCK_STATE").map(PathBuf::from);
+
+        if let Some(path) = &state_file
+            && path.is_file()
+        {
+            let data = fs::read_to_string(path)?;
+            let persisted: PersistedState = serde_json::from_str(&data)?;
+            installed = persisted.installed;
+        }
+
+        Ok(Self {
+            state: Mutex::new(MockState {
+                repos,
+                catalog,
+                installed,
+                plans: HashMap::new(),
+                locks: Vec::new(),
+                next_plan: 1,
+            }),
+            state_file,
+        })
+    }
+
+    fn persist(&self, state: &MockState) -> Result<()> {
+        let Some(path) = &self.state_file else {
+            return Ok(());
+        };
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let data = serde_json::to_string_pretty(&PersistedState {
+            installed: state.installed.clone(),
+        })?;
+        fs::write(path, data)?;
+        Ok(())
+    }
+}
+
+impl Backend for MockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn repos(&self) -> Result<Vec<Repo>> {
+        Ok(self.state.lock().unwrap().repos.clone())
+    }
+
+    fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo> {
+        let mut state = self.state.lock().unwrap();
+        let alias = request
+            .alias
+            .clone()
+            .unwrap_or_else(|| alias_from_url(&request.url));
+
+        if alias.is_empty() {
+            return Err(Error::Backend(
+                "cannot derive a repository alias from URL".into(),
+            ));
+        }
+        if state.repos.iter().any(|repo| repo.alias == alias) {
+            return Err(Error::RepoAlreadyExists(alias));
+        }
+
+        let repo = Repo {
+            name: request.name.clone().unwrap_or_else(|| alias.clone()),
+            alias,
+            url: request.url.clone(),
+            enabled: request.enabled,
+            gpg_check: request.gpg_check,
+            gpgkey: request.gpgkey.clone(),
+            priority: request.priority.unwrap_or(99),
+            autorefresh: request.autorefresh,
+        };
+        state.repos.push(repo.clone());
+        Ok(repo)
+    }
+
+    fn remove_repo(&self, alias: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.repos.len();
+        state.repos.retain(|repo| repo.alias != alias);
+        if state.repos.len() == before {
+            return Err(Error::RepoNotFound(alias.to_string()));
+        }
+        Ok(())
+    }
+
+    fn refresh(
+        &self,
+        aliases: &[String],
+        _force: bool,
+        sink: &mut dyn EventSink,
+    ) -> Result<RefreshReport> {
+        let state = self.state.lock().unwrap();
+        let selected: Vec<&Repo> = if aliases.is_empty() {
+            state.repos.iter().collect()
+        } else {
+            aliases
+                .iter()
+                .map(|alias| {
+                    state
+                        .repos
+                        .iter()
+                        .find(|repo| &repo.alias == alias)
+                        .ok_or_else(|| Error::RepoNotFound(alias.clone()))
+                })
+                .collect::<Result<_>>()?
+        };
+
+        sink.emit(&Event::RefreshStarted {
+            aliases: selected.iter().map(|repo| repo.alias.clone()).collect(),
+        });
+        let mut reports = Vec::with_capacity(selected.len());
+        for repo in selected {
+            let packages = state
+                .catalog
+                .iter()
+                .filter(|package| package.repo == repo.alias)
+                .count();
+            let report = RepoRefresh {
+                alias: repo.alias.clone(),
+                packages,
+                updated: false,
+                error: None,
+            };
+            sink.emit(&Event::Refreshed(report.clone()));
+            reports.push(report);
+        }
+        Ok(RefreshReport { repos: reports })
+    }
+
+    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {
+        if kind != PackageKind::Package {
+            return Ok(Vec::new());
+        }
+        let state = self.state.lock().unwrap();
+        let needle = query.to_lowercase();
+        let mut results: Vec<Package> = state
+            .catalog
+            .iter()
+            .filter(|package| {
+                package.name.to_lowercase().contains(&needle)
+                    || (descriptions && package.summary.to_lowercase().contains(&needle))
+            })
+            .map(|package| view(package, &state.installed))
+            .collect();
+        results.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(results)
+    }
+
+    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+        if kind != PackageKind::Package {
+            return Err(Error::PackageNotFound(spec.to_string()));
+        }
+        let state = self.state.lock().unwrap();
+        let package = state
+            .catalog
+            .iter()
+            .find(|package| package.name == spec)
+            .ok_or_else(|| Error::PackageNotFound(spec.to_string()))?;
+        Ok(vec![view(package, &state.installed)])
+    }
+
+    fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>> {
+        if filter.kind != PackageKind::Package {
+            return Ok(Vec::new());
+        }
+        let state = self.state.lock().unwrap();
+        let mut packages: Vec<Package> = state
+            .catalog
+            .iter()
+            .map(|package| view(package, &state.installed))
+            .filter(|package| {
+                if filter.installed_only && !package.is_installed() {
+                    return false;
+                }
+                if filter.available_only && package.is_installed() {
+                    return false;
+                }
+                if filter.updates_only && !has_update(package) {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(packages)
+    }
+
+    fn resolve(
+        &self,
+        request: &PlanRequest,
+        _conflicts: &mut dyn ConflictResolver,
+    ) -> Result<TransactionPlan> {
+        if request.kind != PackageKind::Package {
+            return Err(Error::PackageNotFound(
+                request.specs.first().cloned().unwrap_or_default(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut actions = Vec::new();
+        let mut warnings = Vec::new();
+
+        match request.action {
+            PlanActionGroup::Install => {
+                for spec in &request.specs {
+                    let Some(entry) = best_match(&state.catalog, spec) else {
+                        return Err(Error::PackageNotFound(spec.clone()));
+                    };
+                    let installed = state.installed.get(&entry.name).cloned();
+                    let kind = match &installed {
+                        None => PlanActionKind::Install,
+                        Some(version) if version != &entry.version => PlanActionKind::Upgrade,
+                        Some(_) if request.force => PlanActionKind::Reinstall,
+                        Some(_) => {
+                            warnings.push(format!(
+                                "'{}' is already installed; use --force to reinstall",
+                                entry.name
+                            ));
+                            continue;
+                        }
+                    };
+                    actions.push(action_for(kind, entry, installed.clone(), true));
+                }
+            }
+
+            PlanActionGroup::Remove => {
+                for spec in &request.specs {
+                    let Some(name) = resolve_installed(&state.installed, spec) else {
+                        warnings.push(format!("'{spec}' is not installed"));
+                        continue;
+                    };
+                    let entry = state
+                        .catalog
+                        .iter()
+                        .find(|package| package.name == name)
+                        .expect("every installed package is in the mock catalog");
+                    actions.push(action_for(
+                        PlanActionKind::Remove,
+                        entry,
+                        state.installed.get(name).cloned(),
+                        true,
+                    ));
+                }
+            }
+
+            PlanActionGroup::Update | PlanActionGroup::Dup => {
+                let requested = !request.specs.is_empty();
+                let candidates: Vec<String> = if request.specs.is_empty() {
+                    state.installed.keys().cloned().collect()
+                } else {
+                    request
+                        .specs
+                        .iter()
+                        .map(|spec| {
+                            resolve_installed(&state.installed, spec)
+                                .map(str::to_string)
+                                .ok_or_else(|| Error::PackageNotFound(spec.clone()))
+                        })
+                        .collect::<Result<_>>()?
+                };
+
+                for name in candidates {
+                    let installed = state.installed.get(&name).cloned();
+                    let Some(entry) = state.catalog.iter().find(|package| package.name == name)
+                    else {
+                        continue;
+                    };
+                    if installed.as_deref() != Some(entry.version.as_str()) {
+                        actions.push(action_for(
+                            PlanActionKind::Upgrade,
+                            entry,
+                            installed,
+                            requested,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let id = format!("mock-{}", state.next_plan);
+        state.next_plan += 1;
+
+        let download_bytes = actions
+            .iter()
+            .filter(|action| action.kind != PlanActionKind::Remove)
+            .count() as u64
+            * 512
+            * 1024;
+        let install_bytes: i64 = actions
+            .iter()
+            .map(|action| match action.kind {
+                PlanActionKind::Remove => -2 * 1024 * 1024,
+                _ => 2 * 1024 * 1024,
+            })
+            .sum();
+
+        let plan = TransactionPlan {
+            id: id.clone(),
+            actions,
+            // The mock fabricates plausible sizes so the CLI layout can be
+            // exercised. The zypp backend reports real values.
+            download_bytes,
+            install_bytes,
+            warnings,
+        };
+        state.plans.insert(id, plan.clone());
+        Ok(plan)
+    }
+
+    fn commit(
+        &self,
+        plan_id: &str,
+        download_only: bool,
+        _download_mode: DownloadMode,
+        sink: &mut dyn EventSink,
+    ) -> Result<CommitReport> {
+        let mut state = self.state.lock().unwrap();
+        let plan = state
+            .plans
+            .remove(plan_id)
+            .ok_or_else(|| Error::PlanNotFound(plan_id.to_string()))?;
+
+        if !download_only {
+            for action in &plan.actions {
+                let version = action
+                    .version_after
+                    .clone()
+                    .or_else(|| action.version_before.clone())
+                    .unwrap_or_default();
+
+                sink.emit(&Event::Committing {
+                    kind: action.kind,
+                    name: action.name.clone(),
+                    version: version.clone(),
+                });
+
+                match action.kind {
+                    PlanActionKind::Remove => {
+                        state.installed.remove(&action.name);
+                    }
+                    _ => {
+                        state.installed.insert(action.name.clone(), version);
+                    }
+                }
+
+                sink.emit(&Event::Committed {
+                    kind: action.kind,
+                    name: action.name.clone(),
+                });
+            }
+
+            self.persist(&state)?;
+        }
+
+        Ok(CommitReport {
+            plan_id: plan.id,
+            actions: plan.actions.len(),
+            download_bytes: plan.download_bytes,
+            install_bytes: plan.install_bytes,
+            reboot_required: false,
+        })
+    }
+
+    fn clean(&self, request: &CleanRequest) -> Result<CleanReport> {
+        // The mock keeps no caches, but unknown repositories are still an error.
+        let state = self.state.lock().unwrap();
+        for alias in &request.aliases {
+            if !state.repos.iter().any(|repo| &repo.alias == alias) {
+                return Err(Error::RepoNotFound(alias.clone()));
+            }
+        }
+        Ok(CleanReport { freed_bytes: 0 })
+    }
+
+    fn locks(&self) -> Result<Vec<String>> {
+        Ok(self.state.lock().unwrap().locks.clone())
+    }
+
+    fn add_lock(&self, spec: &str, kind: PackageKind) -> Result<()> {
+        let entry = format!("{}:{}", kind.as_str(), spec);
+        let mut state = self.state.lock().unwrap();
+        if !state.locks.contains(&entry) {
+            state.locks.push(entry);
+        }
+        Ok(())
+    }
+
+    fn remove_lock(&self, spec: &str, kind: PackageKind) -> Result<()> {
+        let entry = format!("{}:{}", kind.as_str(), spec);
+        self.state
+            .lock()
+            .unwrap()
+            .locks
+            .retain(|lock| lock != &entry);
+        Ok(())
+    }
+}
+
+fn view(package: &Package, installed: &BTreeMap<String, String>) -> Package {
+    let mut package = package.clone();
+    package.installed_version = installed.get(&package.name).cloned();
+    package
+}
+
+fn has_update(package: &Package) -> bool {
+    matches!(
+        &package.installed_version,
+        Some(version) if version != &package.version
+    )
+}
+
+fn best_match<'a>(catalog: &'a [Package], spec: &str) -> Option<&'a Package> {
+    // The mock backend only knows its tiny catalog. Do not silently map a
+    // capability like "vi" onto "vim"; the real libzypp resolver handles that.
+    catalog.iter().find(|package| package.name == spec)
+}
+
+fn resolve_installed<'a>(installed: &'a BTreeMap<String, String>, spec: &str) -> Option<&'a str> {
+    installed.get_key_value(spec).map(|(name, _)| name.as_str())
+}
+
+fn action_for(
+    kind: PlanActionKind,
+    entry: &Package,
+    before: Option<String>,
+    requested: bool,
+) -> PlanAction {
+    PlanAction {
+        kind,
+        name: entry.name.clone(),
+        arch: entry.arch.clone(),
+        repo: entry.repo.clone(),
+        version_before: before,
+        version_after: match kind {
+            PlanActionKind::Remove => None,
+            _ => Some(entry.version.clone()),
+        },
+        requested,
+    }
+}
+
+fn alias_from_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit('/').next().unwrap_or_default();
+    let alias = last.strip_suffix(".repo").unwrap_or(last);
+    if alias.is_empty() {
+        "repo".to_string()
+    } else {
+        alias.to_string()
+    }
+}
+
+fn repo(alias: &str, name: &str, url: &str) -> Repo {
+    Repo {
+        alias: alias.to_string(),
+        name: name.to_string(),
+        url: url.to_string(),
+        enabled: true,
+        gpg_check: true,
+        gpgkey: None,
+        priority: 99,
+        autorefresh: true,
+    }
+}
+
+fn pkg(
+    name: &str,
+    version: &str,
+    arch: &str,
+    repo: &str,
+    summary: &str,
+    kind: PackageKind,
+) -> Package {
+    Package {
+        name: name.to_string(),
+        version: version.to_string(),
+        installed_version: None,
+        arch: arch.to_string(),
+        repo: repo.to_string(),
+        summary: summary.to_string(),
+        kind,
+    }
+}
+
+fn seed() -> (Vec<Repo>, Vec<Package>, BTreeMap<String, String>) {
+    let repos = vec![
+        repo(
+            "repo-oss",
+            "Main Repository (OSS)",
+            "http://download.opensuse.org/tumbleweed/repo/oss/",
+        ),
+        repo(
+            "repo-update",
+            "Main Update Repository",
+            "http://download.opensuse.org/update/tumbleweed/",
+        ),
+    ];
+
+    let catalog = vec![
+        pkg(
+            "firefox",
+            "133.0.1-1.1",
+            "x86_64",
+            "repo-update",
+            "Mozilla Firefox Web Browser",
+            PackageKind::Package,
+        ),
+        pkg(
+            "git",
+            "2.47.1-1.1",
+            "x86_64",
+            "repo-oss",
+            "Distributed version control system",
+            PackageKind::Package,
+        ),
+        pkg(
+            "htop",
+            "3.3.0-1.1",
+            "x86_64",
+            "repo-oss",
+            "Interactive process viewer",
+            PackageKind::Package,
+        ),
+        pkg(
+            "kernel-default",
+            "6.12.8-1.1",
+            "x86_64",
+            "repo-update",
+            "The standard Linux kernel",
+            PackageKind::Package,
+        ),
+        pkg(
+            "libzypp",
+            "17.38.17-1.1",
+            "x86_64",
+            "repo-oss",
+            "Library for package management",
+            PackageKind::Package,
+        ),
+        pkg(
+            "libzypp-devel",
+            "17.38.17-1.1",
+            "x86_64",
+            "repo-oss",
+            "Development files for libzypp",
+            PackageKind::Package,
+        ),
+        pkg(
+            "sl",
+            "5.05-1.11",
+            "x86_64",
+            "repo-oss",
+            "Steam Locomotive in ASCII art",
+            PackageKind::Package,
+        ),
+        pkg(
+            "vim",
+            "9.1.0-1.1",
+            "x86_64",
+            "repo-oss",
+            "Vi IMproved",
+            PackageKind::Package,
+        ),
+        pkg(
+            "zypper",
+            "1.14.102-1.1",
+            "x86_64",
+            "repo-oss",
+            "Command line package manager",
+            PackageKind::Package,
+        ),
+    ];
+
+    let mut installed = BTreeMap::new();
+    installed.insert("libzypp".to_string(), "17.38.17-1.1".to_string());
+    installed.insert("zypper".to_string(), "1.14.102-1.1".to_string());
+    installed.insert("kernel-default".to_string(), "6.12.6-1.1".to_string());
+    installed.insert("vim".to_string(), "9.0.1-1.1".to_string());
+
+    (repos, catalog, installed)
+}

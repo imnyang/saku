@@ -1,0 +1,59 @@
+name: Release
+
+# Push a tag such as v0.1.0 to publish a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: registry.opensuse.org/opensuse/tumbleweed:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          zypper -n --gpg-auto-import-keys refresh
+          # The image may be older than the repositories; avoid a partial upgrade.
+          zypper -n dup --no-recommends
+          zypper -n install --no-recommends \
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Create the archive
+        run: |
+          install -Dm755 target/release/saku dist/bin/saku
+          mkdir -p dist/share/man/man1 dist/share/bash-completion/completions \
+            dist/share/zsh/site-functions dist/share/fish/vendor_completions.d
+          dist/bin/saku man > dist/share/man/man1/saku.1
+          dist/bin/saku completions bash > dist/share/bash-completion/completions/saku
+          dist/bin/saku completions zsh > dist/share/zsh/site-functions/_saku
+          dist/bin/saku completions fish > dist/share/fish/vendor_completions.d/saku.fish
+          cp LICENSE dist/
+          tar -czf saku-x86_64.tar.gz --owner=0 --group=0 -C dist LICENSE bin share
+          sha256sum saku-x86_64.tar.gz > saku-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: saku-x86_64.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes saku-x86_64.tar.gz*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

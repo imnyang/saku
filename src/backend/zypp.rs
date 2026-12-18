@@ -1,0 +1,684 @@
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+
+use serde::de::DeserializeOwned;
+
+use crate::backend::refresh::{self, RepoImporter};
+use crate::backend::{
+    AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
+    DownloadMode, Event, EventSink, Package, PackageFilter, PackageKind, PlanActionGroup,
+    PlanRequest, RefreshReport, Repo, ResolverProblem, TransactionPlan,
+};
+use crate::config::Config;
+use crate::download::metadata::RepoSet;
+use crate::download::package::{self, PackageSet};
+use crate::error::{Error, Result};
+
+/// Opaque handle owned by the C++ bridge.
+#[repr(C)]
+pub struct SakuCtx {
+    _private: [u8; 0],
+}
+
+type ProgressCallback =
+    Option<unsafe extern "C" fn(kind: i32, json: *const c_char, userdata: *mut c_void)>;
+
+type ProblemCallback =
+    Option<unsafe extern "C" fn(json: *const c_char, userdata: *mut c_void) -> c_int>;
+
+// Keep this block in sync with bridge/include/saku_zypp.h.
+unsafe extern "C" {
+    fn saku_bridge_version() -> *const c_char;
+
+    fn saku_open(root: *const c_char, error_out: *mut *mut c_char) -> *mut SakuCtx;
+    fn saku_close(ctx: *mut SakuCtx);
+
+    fn saku_repos(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_add_repo(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        name: *const c_char,
+        url: *const c_char,
+        gpgkey: *const c_char,
+        enabled: c_int,
+        gpg_check: c_int,
+        priority: c_int,
+        autorefresh: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_remove_repo(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_refresh_sources(
+        ctx: *mut SakuCtx,
+        aliases: *const *const c_char,
+        alias_count: usize,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_refresh_metadata(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        staged: *const c_char,
+        force: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_load_repo(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_build_cache(
+        root: *const c_char,
+        alias: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+
+    fn saku_search(
+        ctx: *mut SakuCtx,
+        query: *const c_char,
+        descriptions: c_int,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_info(
+        ctx: *mut SakuCtx,
+        spec: *const c_char,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_packages(
+        ctx: *mut SakuCtx,
+        installed_only: c_int,
+        available_only: c_int,
+        updates_only: c_int,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+
+    fn saku_resolve(
+        ctx: *mut SakuCtx,
+        action: *const c_char,
+        specs: *const *const c_char,
+        spec_count: usize,
+        force: c_int,
+        kind: *const c_char,
+        no_recommends: c_int,
+        clean_deps: c_int,
+        force_resolution: c_int,
+        problem_callback: ProblemCallback,
+        problem_userdata: *mut c_void,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_downloads(
+        ctx: *mut SakuCtx,
+        plan_id: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_commit(
+        ctx: *mut SakuCtx,
+        plan_id: *const c_char,
+        dry_run: c_int,
+        download_only: c_int,
+        download_mode: *const c_char,
+        callback: ProgressCallback,
+        userdata: *mut c_void,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_clean(
+        ctx: *mut SakuCtx,
+        aliases: *const *const c_char,
+        alias_count: usize,
+        packages: c_int,
+        metadata: c_int,
+        raw_metadata: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+
+    fn saku_locks(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_add_lock(
+        ctx: *mut SakuCtx,
+        spec: *const c_char,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_remove_lock(
+        ctx: *mut SakuCtx,
+        spec: *const c_char,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+
+    fn saku_string_free(value: *mut c_char);
+}
+
+/// Backend that talks to libzypp through the C++ bridge.
+///
+/// The FFI boundary is coarse-grained: one C call per high-level operation.
+/// Requests use typed arguments and responses are JSON, so libzypp's C++ types
+/// never leak into Rust.
+pub struct ZyppBackend {
+    ctx: *mut SakuCtx,
+    root: PathBuf,
+    cache_dir: PathBuf,
+}
+
+// libzypp owns a single session per process; the CLI drives one command at a
+// time.
+unsafe impl Send for ZyppBackend {}
+unsafe impl Sync for ZyppBackend {}
+
+impl ZyppBackend {
+    pub fn open(config: &Config) -> Result<Self> {
+        let root = cstring(&config.root.to_string_lossy())?;
+        let mut error = ptr::null_mut();
+        let ctx = unsafe { saku_open(root.as_ptr(), &mut error) };
+
+        if ctx.is_null() {
+            return Err(unsafe { take_error(error) });
+        }
+
+        Ok(Self {
+            ctx,
+            root: config.root.clone(),
+            cache_dir: config.cache_dir.clone(),
+        })
+    }
+
+    fn call_no_arg<T: DeserializeOwned>(
+        &self,
+        call: unsafe extern "C" fn(*mut SakuCtx, *mut *mut c_char) -> *mut c_char,
+    ) -> Result<T> {
+        let mut error = ptr::null_mut();
+        let output = unsafe { call(self.ctx, &mut error) };
+        parse_output(output, error)
+    }
+}
+
+impl Backend for ZyppBackend {
+    fn name(&self) -> &'static str {
+        "zypp"
+    }
+
+    fn repos(&self) -> Result<Vec<Repo>> {
+        #[derive(serde::Deserialize)]
+        struct Repos {
+            repos: Vec<Repo>,
+        }
+        let response: Repos = self.call_no_arg(saku_repos)?;
+        Ok(response.repos)
+    }
+
+    fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo> {
+        #[derive(serde::Deserialize)]
+        struct Added {
+            repo: Repo,
+        }
+
+        let alias = request
+            .alias
+            .clone()
+            .unwrap_or_else(|| derive_alias(&request.url));
+        let alias = cstring(&alias)?;
+        let name = cstring(request.name.as_deref().unwrap_or(""))?;
+        let url = cstring(&request.url)?;
+        let gpgkey = cstring(request.gpgkey.as_deref().unwrap_or(""))?;
+        let mut error = ptr::null_mut();
+
+        let output = unsafe {
+            saku_add_repo(
+                self.ctx,
+                alias.as_ptr(),
+                name.as_ptr(),
+                url.as_ptr(),
+                gpgkey.as_ptr(),
+                request.enabled as c_int,
+                request.gpg_check as c_int,
+                request.priority.unwrap_or(0),
+                request.autorefresh as c_int,
+                &mut error,
+            )
+        };
+        let response: Added = parse_output(output, error)?;
+        Ok(response.repo)
+    }
+
+    fn remove_repo(&self, alias: &str) -> Result<()> {
+        let alias = cstring(alias)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_remove_repo(self.ctx, alias.as_ptr(), &mut error) };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+
+    fn refresh(
+        &self,
+        aliases: &[String],
+        force: bool,
+        sink: &mut dyn EventSink,
+    ) -> Result<RefreshReport> {
+        let (owned, pointers) = cstring_vec(aliases)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_refresh_sources(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
+        };
+        drop(owned);
+        let sources: RepoSet = parse_output(output, error)?;
+        let importer = ZyppImporter {
+            backend: self,
+            force,
+        };
+        refresh::run(&importer, sources, force, &self.cache_dir, sink)
+    }
+
+    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<Package>,
+        }
+
+        let query = cstring(query)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_search(
+                self.ctx,
+                query.as_ptr(),
+                descriptions as c_int,
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
+    }
+
+    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<Package>,
+        }
+
+        let spec = cstring(spec)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_info(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
+    }
+
+    fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<Package>,
+        }
+
+        let kind = cstring(filter.kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_packages(
+                self.ctx,
+                filter.installed_only as c_int,
+                filter.available_only as c_int,
+                filter.updates_only as c_int,
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
+    }
+
+    fn resolve(
+        &self,
+        request: &PlanRequest,
+        conflicts: &mut dyn ConflictResolver,
+    ) -> Result<TransactionPlan> {
+        let action = match request.action {
+            PlanActionGroup::Install => "install",
+            PlanActionGroup::Remove => "remove",
+            PlanActionGroup::Update => "update",
+            PlanActionGroup::Dup => "dup",
+        };
+        let action = cstring(action)?;
+        let kind = cstring(request.kind.as_str())?;
+        let (owned, pointers) = cstring_vec(&request.specs)?;
+        let force_resolution = request
+            .force_resolution
+            .map(|value| value as c_int)
+            .unwrap_or(-1);
+        let mut error = ptr::null_mut();
+        let mut forwarder = ConflictForwarder { conflicts };
+
+        let output = unsafe {
+            saku_resolve(
+                self.ctx,
+                action.as_ptr(),
+                pointers.as_ptr(),
+                pointers.len(),
+                request.force as c_int,
+                kind.as_ptr(),
+                request.no_recommends as c_int,
+                request.clean_deps as c_int,
+                force_resolution,
+                Some(conflict_callback),
+                &mut forwarder as *mut _ as *mut c_void,
+                &mut error,
+            )
+        };
+        drop(owned);
+        parse_output(output, error)
+    }
+
+    fn commit(
+        &self,
+        plan_id: &str,
+        download_only: bool,
+        download_mode: DownloadMode,
+        sink: &mut dyn EventSink,
+    ) -> Result<CommitReport> {
+        let plan_id = cstring(plan_id)?;
+        if download_mode != DownloadMode::AsNeeded {
+            let mut error = ptr::null_mut();
+            let output = unsafe { saku_downloads(self.ctx, plan_id.as_ptr(), &mut error) };
+            let packages: PackageSet = parse_output(output, error)?;
+            // Best effort: libzypp downloads whatever is still missing.
+            let _ = package::prefetch(packages, sink);
+        }
+        let download_mode = cstring(download_mode.as_str())?;
+        let mut error = ptr::null_mut();
+        let mut forwarder = ProgressForwarder { sink };
+        let output = unsafe {
+            saku_commit(
+                self.ctx,
+                plan_id.as_ptr(),
+                0,
+                download_only as c_int,
+                download_mode.as_ptr(),
+                Some(progress_callback),
+                &mut forwarder as *mut _ as *mut c_void,
+                &mut error,
+            )
+        };
+        parse_output(output, error)
+    }
+
+    fn clean(&self, request: &CleanRequest) -> Result<CleanReport> {
+        let (owned, pointers) = cstring_vec(&request.aliases)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_clean(
+                self.ctx,
+                pointers.as_ptr(),
+                pointers.len(),
+                request.packages as c_int,
+                request.metadata as c_int,
+                request.raw_metadata as c_int,
+                &mut error,
+            )
+        };
+        drop(owned);
+        parse_output(output, error)
+    }
+
+    fn locks(&self) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Locks {
+            locks: Vec<String>,
+        }
+        let response: Locks = self.call_no_arg(saku_locks)?;
+        Ok(response.locks)
+    }
+
+    fn add_lock(&self, spec: &str, kind: PackageKind) -> Result<()> {
+        let spec = cstring(spec)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_add_lock(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+
+    fn remove_lock(&self, spec: &str, kind: PackageKind) -> Result<()> {
+        let spec = cstring(spec)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output =
+            unsafe { saku_remove_lock(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+}
+
+/// Name of the hidden helper command, see [`build_cache`].
+pub const BUILD_CACHE_COMMAND: &str = "__build-cache";
+
+/// Helper process of a refresh: builds the solv cache of one repository.
+pub fn build_cache(root: &str, alias: &str) -> Result<()> {
+    let (root, alias) = (cstring(root)?, cstring(alias)?);
+    let mut error = ptr::null_mut();
+    let output = unsafe { saku_build_cache(root.as_ptr(), alias.as_ptr(), &mut error) };
+    let _: serde_json::Value = parse_output(output, error)?;
+    Ok(())
+}
+
+struct ZyppImporter<'a> {
+    backend: &'a ZyppBackend,
+    force: bool,
+}
+
+impl RepoImporter for ZyppImporter<'_> {
+    fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()> {
+        let alias = cstring(alias)?;
+        let staged = staged
+            .map(|dir| cstring(&dir.to_string_lossy()))
+            .transpose()?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_refresh_metadata(
+                self.backend.ctx,
+                alias.as_ptr(),
+                staged.as_ref().map_or(ptr::null(), |dir| dir.as_ptr()),
+                self.force as c_int,
+                &mut error,
+            )
+        };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+
+    fn load(&self, alias: &str) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Loaded {
+            packages: usize,
+        }
+        let alias = cstring(alias)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_load_repo(self.backend.ctx, alias.as_ptr(), &mut error) };
+        let loaded: Loaded = parse_output(output, error)?;
+        Ok(loaded.packages)
+    }
+
+    fn cache_builder(&self, alias: &str) -> Option<Command> {
+        let mut command = Command::new(std::env::current_exe().ok()?);
+        command
+            .arg(BUILD_CACHE_COMMAND)
+            .arg(&self.backend.root)
+            .arg(alias);
+        Some(command)
+    }
+}
+
+impl Drop for ZyppBackend {
+    fn drop(&mut self) {
+        unsafe { saku_close(self.ctx) };
+    }
+}
+
+fn cstring(value: &str) -> Result<CString> {
+    CString::new(value)
+        .map_err(|_| Error::Backend("argument contains an interior NUL byte".to_string()))
+}
+
+struct ProgressForwarder<'a> {
+    sink: &'a mut dyn EventSink,
+}
+
+struct ConflictForwarder<'a> {
+    conflicts: &'a mut dyn ConflictResolver,
+}
+
+/// Trampoline from the C++ resolver into Rust's interactive conflict handler.
+unsafe extern "C" fn conflict_callback(json: *const c_char, userdata: *mut c_void) -> c_int {
+    if json.is_null() || userdata.is_null() {
+        return -1;
+    }
+
+    let forwarder = unsafe { &mut *(userdata as *mut ConflictForwarder<'static>) };
+    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+    let Ok(problem) = serde_json::from_str::<ResolverProblem>(&text) else {
+        return -1;
+    };
+
+    match forwarder.conflicts.choose(&problem) {
+        Ok(Some(index)) if index < problem.solutions.len() => index as c_int,
+        _ => -1,
+    }
+}
+
+/// Trampoline from the C++ bridge into the Rust `EventSink`.
+///
+/// The bridge invokes this synchronously for the duration of
+/// `saku_commit`, so the borrowed sink in `userdata` is valid for the whole
+/// callback.
+unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdata: *mut c_void) {
+    if json.is_null() || userdata.is_null() {
+        return;
+    }
+
+    let forwarder = unsafe { &mut *(userdata as *mut ProgressForwarder<'static>) };
+    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+
+    match kind {
+        2 => {
+            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
+            let received = value["received"].as_u64().unwrap_or(0);
+            let total = value["total"].as_u64().unwrap_or(0);
+            if total > 0 || received > 0 {
+                forwarder.sink.emit(&Event::DownloadProgress {
+                    percent,
+                    received,
+                    total,
+                });
+            }
+        }
+        5 => {
+            if let Some(name) = value["file"].as_str() {
+                forwarder.sink.emit(&Event::DownloadFileStarted {
+                    name: name.to_string(),
+                });
+            }
+        }
+        6 => {
+            if let Some(name) = value["file"].as_str() {
+                forwarder.sink.emit(&Event::DownloadFileFinished {
+                    name: name.to_string(),
+                });
+            }
+        }
+        3 => {
+            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
+            let current = value["current"].as_u64().unwrap_or(0) as usize;
+            let total = value["total"].as_u64().unwrap_or(0) as usize;
+            let name = value["name"].as_str().unwrap_or("").to_string();
+            forwarder.sink.emit(&Event::InstallProgress {
+                percent,
+                current,
+                total,
+                name,
+            });
+        }
+        4 => {
+            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
+            let current = value["current"].as_u64().unwrap_or(0) as usize;
+            let total = value["total"].as_u64().unwrap_or(0) as usize;
+            let name = value["name"].as_str().unwrap_or("").to_string();
+            forwarder.sink.emit(&Event::RemoveProgress {
+                percent,
+                current,
+                total,
+                name,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn cstring_vec(values: &[String]) -> Result<(Vec<CString>, Vec<*const c_char>)> {
+    let owned: Vec<CString> = values
+        .iter()
+        .map(|value| cstring(value))
+        .collect::<Result<_>>()?;
+    let pointers = owned.iter().map(|value| value.as_ptr()).collect();
+    Ok((owned, pointers))
+}
+
+fn derive_alias(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit('/').next().unwrap_or_default();
+    let alias = last.strip_suffix(".repo").unwrap_or(last);
+    if alias.is_empty() {
+        "repo".to_string()
+    } else {
+        alias.to_string()
+    }
+}
+
+fn parse_output<T: DeserializeOwned>(output: *mut c_char, error: *mut c_char) -> Result<T> {
+    if output.is_null() {
+        return Err(unsafe { take_error(error) });
+    }
+
+    let text = unsafe { take_c_string(output) }
+        .ok_or_else(|| Error::Backend("libzypp bridge returned an empty response".into()))?;
+    serde_json::from_str(&text).map_err(Into::into)
+}
+
+/// Takes ownership of a string returned by the bridge and frees it.
+unsafe fn take_c_string(value: *mut c_char) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+
+    let text = unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { saku_string_free(value) };
+    Some(text)
+}
+
+unsafe fn take_error(error: *mut c_char) -> Error {
+    match unsafe { take_c_string(error) } {
+        Some(message) => Error::Backend(message),
+        None => Error::Backend("libzypp bridge failed without an error message".to_string()),
+    }
+}
+
+/// Bridge version, useful for diagnostics.
+#[allow(dead_code)]
+pub fn bridge_version() -> String {
+    let value = unsafe { saku_bridge_version() };
+    if value.is_null() {
+        "unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}

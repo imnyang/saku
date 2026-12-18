@@ -1,0 +1,6 @@
+[gitea-imnyang]
+name=imnyang - git.mizuki.guru
+baseurl=https://git.mizuki.guru/api/packages/imnyang/rpm
+enabled=1
+gpgcheck=1
+gpgkey=https://git.mizuki.guru/api/packages/imnyang/rpm/repository.key

@@ -1,0 +1,151 @@
+#ifndef SAKU_ZYPP_H
+#define SAKU_ZYPP_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * C ABI between the Rust frontend and the libzypp C++ bridge.
+ *
+ * Conventions:
+ *  - Every function that returns `char*` returns a heap-allocated, NUL-terminated
+ *    UTF-8 JSON document. The caller must release it with saku_string_free().
+ *  - On failure, NULL is returned and `error_out` (when non-NULL) receives a
+ *    heap-allocated UTF-8 error message, also released with saku_string_free().
+ *  - `error_out` is always set to NULL before work starts.
+ *  - Requests use typed C arguments; responses are JSON. This keeps the FFI
+ *    small and avoids shipping a JSON parser in the bridge.
+ */
+
+typedef struct saku_ctx saku_ctx;
+
+/*
+ * Progress callback. `kind` is a numeric event kind (see src/backend/zypp.rs), and
+ * `json` points to a borrowed JSON payload valid only for the duration of the
+ * call. It must not be freed by the callback.
+ */
+typedef void (*saku_progress_cb)(int kind, const char* json, void* userdata);
+
+/*
+ * Dependency-conflict callback. Receives a JSON problem document and returns
+ * the chosen 0-based solution index, or -1 to cancel.
+ */
+typedef int (*saku_problem_cb)(const char* problem_json, void* userdata);
+
+const char* saku_bridge_version(void);
+
+saku_ctx* saku_open(const char* root, char** error_out);
+void saku_close(saku_ctx* ctx);
+
+char* saku_repos(saku_ctx* ctx, char** error_out);
+
+char* saku_add_repo(saku_ctx* ctx,
+                    const char* alias,
+                    const char* name,
+                    const char* url,
+                    const char* gpgkey,
+                    int enabled,
+                    int gpg_check,
+                    int priority,
+                    int autorefresh,
+                    char** error_out);
+
+char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out);
+
+/*
+ * Describes where the metadata of the given (default: all enabled) repositories
+ * comes from, so that the caller can download it ahead of
+ * saku_refresh_metadata().
+ */
+char* saku_refresh_sources(saku_ctx* ctx,
+                           const char* const* aliases,
+                           size_t alias_count,
+                           char** error_out);
+
+/*
+ * Refreshes the metadata of one repository. `staged` is NULL to use the network,
+ * or a local directory holding new metadata. libzypp verifies staged metadata
+ * as usual and falls back to the network if it is not acceptable.
+ */
+char* saku_refresh_metadata(saku_ctx* ctx,
+                            const char* alias,
+                            const char* staged,
+                            int force,
+                            char** error_out);
+
+/* Builds the solv cache if needed, loads the repository, counts its packages. */
+char* saku_load_repo(saku_ctx* ctx, const char* alias, char** error_out);
+
+/*
+ * Builds the solv cache of one repository if needed. Works without a context
+ * and takes no libzypp lock, so that helper processes can build several caches
+ * in parallel while another process owns the context.
+ */
+char* saku_build_cache(const char* root, const char* alias, char** error_out);
+
+char* saku_search(saku_ctx* ctx,
+                  const char* query,
+                  int search_descriptions,
+                  const char* kind,
+                  char** error_out);
+char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+char* saku_packages(saku_ctx* ctx,
+                    int installed_only,
+                    int available_only,
+                    int updates_only,
+                    const char* kind,
+                    char** error_out);
+
+char* saku_resolve(saku_ctx* ctx,
+                   const char* action,
+                   const char* const* specs,
+                   size_t spec_count,
+                   int force,
+                   const char* kind,
+                   int no_recommends,
+                   int clean_deps,
+                   int force_resolution,
+                   saku_problem_cb problem_callback,
+                   void* problem_userdata,
+                   char** error_out);
+
+/* Lists the packages the plan needs to download. */
+char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out);
+
+char* saku_commit(saku_ctx* ctx,
+                  const char* plan_id,
+                  int dry_run,
+                  int download_only,
+                  const char* download_mode,
+                  saku_progress_cb callback,
+                  void* userdata,
+                  char** error_out);
+
+/*
+ * Cleans the caches of the given (default: all, disabled ones included)
+ * repositories: downloaded packages, the parsed metadata cache and/or the raw
+ * metadata cache. Fails if something could not be removed. Returns
+ * {"freed_bytes":N}.
+ */
+char* saku_clean(saku_ctx* ctx,
+                 const char* const* aliases,
+                 size_t alias_count,
+                 int packages,
+                 int metadata,
+                 int raw_metadata,
+                 char** error_out);
+
+char* saku_locks(saku_ctx* ctx, char** error_out);
+char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+
+void saku_string_free(char* value);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* SAKU_ZYPP_H */

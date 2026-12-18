@@ -1,0 +1,7 @@
+[repo-oss]
+name=Main Repository (OSS)
+baseurl=http://download.opensuse.org/tumbleweed/repo/oss/
+enabled=1
+gpgcheck=1
+autorefresh=1
+priority=99

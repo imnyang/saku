@@ -1,0 +1,497 @@
+//! Real-backend (libzypp) integration tests.
+//!
+//! Split from the offline mock suite: these run the actual libzypp backend.
+//! Two groups:
+//!
+//! - **chroot tests**: offline, work as any user. They pass `--root <tmp>`
+//!   so nothing outside the sandbox is touched.
+//! - **dry-run tests**: read-only transactions (`--dry-run`, `search`) against
+//!   the live system. They need an openSUSE system with refreshed repository
+//!   metadata (run `sudo saku refresh` once first). Assertions stay
+//!   structural so they survive normal repo churn.
+//!
+//! Everything is gated by `SAKU_REAL=1` so a plain `cargo test` stays fast
+//! and offline:
+//!
+//! ```sh
+//! SAKU_REAL=1 cargo test --test real
+//! # optional: which package the dry-run/search tests use (default: htop)
+//! SAKU_REAL=1 SAKU_REAL_PKG=vim cargo test --test real
+//! ```
+
+#![cfg(feature = "zypp")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+fn real_enabled() -> bool {
+    std::env::var("SAKU_REAL").is_ok_and(|value| value == "1")
+}
+
+fn skip_real() {
+    eprintln!("skipped: set SAKU_REAL=1 to run real-backend tests");
+}
+
+fn real_pkg() -> String {
+    std::env::var("SAKU_REAL_PKG").unwrap_or_else(|_| "htop".into())
+}
+
+fn run_saku(args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(args)
+        .output()
+        .expect("failed to run saku");
+
+    assert!(
+        output.status.success(),
+        "saku {:?} failed\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON from saku {:?}: {err}\nstdout: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })
+}
+
+fn run_saku_raw(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(args)
+        .output()
+        .expect("failed to run saku")
+}
+
+/// Fresh sandbox root with the fixture repositories pre-seeded, matching the
+/// layout the real backend reads: `<root>/etc/zypp/repos.d`.
+fn chroot(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("saku-real-{name}-{}", std::process::id()));
+    let repos_dir = root.join("etc/zypp/repos.d");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    for fixture in ["repo-oss.repo", "repo-update.repo"] {
+        let source = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/repos.d"
+        ))
+        .join(fixture);
+        std::fs::copy(&source, repos_dir.join(fixture)).unwrap();
+    }
+    root
+}
+
+fn cleanup(root: &PathBuf) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn real_repos_chroot_lists_fixtures() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("repos");
+    let value = run_saku(&["--json", "--root", root.to_str().unwrap(), "repos"]);
+
+    let repos = value["repos"].as_array().expect("repos array");
+    assert!(repos.iter().any(|repo| repo["alias"] == "repo-oss"));
+    assert!(repos.iter().any(|repo| repo["alias"] == "repo-update"));
+    // Sandbox repos only: the live system's repositories must not leak in.
+    assert_eq!(repos.len(), 2);
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_addrepo_and_export_round_trip_in_chroot() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("addrepo");
+    let repo_file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gitea.repo");
+
+    let added = run_saku(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "addrepo",
+        repo_file,
+    ]);
+    assert_eq!(added["repo"]["alias"], "gitea-imnyang");
+
+    let exported = root.join("exported");
+    let value = run_saku(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "repos",
+        "--export",
+        exported.to_str().unwrap(),
+    ]);
+    assert_eq!(value["exported"], 3);
+
+    let text = std::fs::read_to_string(root.join("exported.repo")).unwrap();
+    assert!(text.contains("[gitea-imnyang]"));
+    assert!(text.contains("[repo-oss]"));
+    assert!(text.contains("gpgkey = https://git.mizuki.guru"));
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_locks_round_trip_respects_chroot() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("locks");
+    let prefix = ["--json", "--root", root.to_str().unwrap()];
+
+    let added = run_saku(&[&prefix[..], &["addlock", "vim"]].concat());
+    assert_eq!(added["added"], "vim");
+
+    let locks = run_saku(&[&prefix[..], &["locks"]].concat());
+    let entries = locks["locks"].as_array().expect("locks array");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.as_str() == Some("package:vim")),
+        "expected 'package:vim' in {entries:?}"
+    );
+
+    let removed = run_saku(&[&prefix[..], &["removelock", "vim"]].concat());
+    assert_eq!(removed["removed"], "vim");
+
+    let locks = run_saku(&[&prefix[..], &["locks"]].concat());
+    assert_eq!(
+        locks["locks"].as_array().unwrap().len(),
+        0,
+        "lock file must live in the chroot, not the live system"
+    );
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_install_dry_run_resolves_real_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let pkg = real_pkg();
+    let value = run_saku(&["--json", "install", &pkg, "--dry-run"]);
+
+    assert_eq!(value["dry_run"], true);
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    assert!(value["plan"]["id"].is_string(), "plan must have an id");
+
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    for action in actions {
+        assert!(action["name"].is_string());
+        assert!(action["repo"].is_string());
+        assert!(action["kind"].is_string());
+    }
+    // When the package is not yet installed the solver must have planned an
+    // install of exactly the requested package.
+    if let Some(requested) = actions.iter().find(|action| action["requested"] == true) {
+        assert_eq!(requested["name"], pkg);
+        assert_eq!(requested["kind"], "install");
+    }
+}
+
+#[test]
+fn real_search_finds_available_package() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let pkg = real_pkg();
+    let value = run_saku(&["--json", "search", &pkg]);
+
+    let packages = value["packages"].as_array().expect("packages array");
+    let found = packages
+        .iter()
+        .find(|package| package["name"] == pkg)
+        .unwrap_or_else(|| panic!("{pkg} not in search results"));
+    assert!(found["version"].is_string());
+    assert!(
+        !found["repo"].as_str().unwrap_or_default().is_empty(),
+        "available packages must name their repo"
+    );
+}
+
+#[test]
+fn real_dup_dry_run_shape() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "dup", "--dry-run"]);
+    assert_eq!(value["dry_run"], true);
+    assert!(value["result"].is_null());
+    assert!(value["plan"]["actions"].is_array());
+}
+
+#[test]
+fn real_dry_run_never_commits_even_without_yes() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    // Regression guard: a dry-run must be a no-op on the system even though
+    // resolve() ran for real. Compare installed set before/after.
+    let pkg = real_pkg();
+    let before = run_saku(&["--json", "packages", "--installed"]);
+    let _ = run_saku(&["--json", "install", &pkg, "--dry-run"]);
+    let after = run_saku(&["--json", "packages", "--installed"]);
+
+    assert_eq!(
+        before["packages"].as_array().map(Vec::len),
+        after["packages"].as_array().map(Vec::len),
+        "dry-run must not change installed package count"
+    );
+}
+
+#[test]
+fn real_export_refuses_overwrite_in_chroot() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("export-clash");
+    let target = root.join("clash.repo");
+    std::fs::write(&target, b"existing").unwrap();
+
+    let output = run_saku_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "repos",
+        "--export",
+        target.to_str().unwrap(),
+    ]);
+    assert!(
+        !output.status.success(),
+        "export must refuse to overwrite\nstdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "existing",
+        "previous export must stay untouched"
+    );
+
+    cleanup(&root);
+}
+
+/// Writes `size` bytes to `<root>/var/cache/zypp/<relative>`.
+fn cache_file(root: &Path, relative: &str, size: usize) -> PathBuf {
+    let path = root.join("var/cache/zypp").join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, vec![0u8; size]).unwrap();
+    path
+}
+
+fn freed_bytes(root: &Path, args: &[&str]) -> u64 {
+    let mut full = vec!["--json", "--root", root.to_str().unwrap(), "clean"];
+    full.extend_from_slice(args);
+    run_saku(&full)["clean"]["freed_bytes"].as_u64().unwrap()
+}
+
+#[test]
+fn real_clean_removes_what_each_option_selects() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("clean");
+    let seed = |root: &Path| {
+        [
+            cache_file(root, "packages/repo-oss/x86_64/a.rpm", 1000),
+            cache_file(root, "packages/repo-oss/.preload/b.rpm", 200),
+            cache_file(root, "packages/repo-update/c.rpm", 30),
+            cache_file(root, "solv/repo-oss/solv", 4000),
+            cache_file(root, "raw/repo-oss/repomd.xml", 50000),
+        ]
+    };
+    let [pkg, preload, other_pkg, solv, raw] = seed(&root);
+    // A symlink must be neither followed nor counted.
+    let outside = root.join("outside");
+    std::fs::write(&outside, vec![0u8; 7777]).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("var/cache/zypp/packages/repo-oss/link"))
+        .unwrap();
+
+    // Packages of the named repository only, `.preload` included.
+    assert_eq!(freed_bytes(&root, &["repo-oss"]), 1200);
+    assert!(!pkg.exists() && !preload.exists());
+    assert!(other_pkg.exists() && solv.exists() && raw.exists());
+    assert!(outside.exists(), "the symlink target must survive");
+
+    // Packages of all repositories by default.
+    assert_eq!(freed_bytes(&root, &[]), 30);
+    assert!(!other_pkg.exists());
+
+    // -m: the parsed cache only.
+    seed(&root);
+    assert_eq!(freed_bytes(&root, &["-m"]), 4000);
+    assert!(!solv.exists() && pkg.exists() && raw.exists());
+
+    // -M: the raw cache only.
+    seed(&root);
+    assert_eq!(freed_bytes(&root, &["-M", "repo-oss"]), 50000);
+    assert!(!raw.exists() && pkg.exists() && solv.exists());
+
+    // -a and -m -M: everything.
+    seed(&root);
+    assert_eq!(freed_bytes(&root, &["-a"]), 1230 + 4000 + 50000);
+    assert!(!pkg.exists() && !solv.exists() && !raw.exists());
+    seed(&root);
+    assert_eq!(freed_bytes(&root, &["-m", "-M"]), 1230 + 4000 + 50000);
+
+    // Nothing left, and a missing cache directory is fine.
+    assert_eq!(freed_bytes(&root, &[]), 0);
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_clean_unknown_repository_fails() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("clean-unknown");
+    let output = run_saku_raw(&["--root", root.to_str().unwrap(), "clean", "no-such-repo"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_clean_reports_a_cache_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("clean-denied");
+    let file = cache_file(&root, "packages/repo-oss/a.rpm", 10);
+    let dir = file.parent().unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = run_saku_raw(&["--root", root.to_str().unwrap(), "clean"]);
+    let denied = !output.status.success();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Root ignores directory permissions, so only a normal user can see this.
+    if !is_root() {
+        assert!(denied, "a failed removal must not be reported as success");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot remove"));
+        assert!(file.exists());
+    }
+
+    cleanup(&root);
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|output| output.stdout == b"0\n")
+}
+
+/// The bundled dummy rpm (tests/fixtures/rpms) used to exercise local rpm
+/// installs offline. Its package must stay out of the configured repositories
+/// and installed set for the assertions below to hold.
+fn local_rpm_fixture() -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/rpms/saku-fixture-1.0-1.noarch.rpm"
+    ))
+}
+
+#[test]
+fn real_local_rpm_dry_run_resolves_staged_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    assert!(!saku_fixture_installed(), "fixture must not be installed");
+
+    let rpm = local_rpm_fixture();
+    let value = run_saku(&["--json", "install", "--dry-run", rpm.to_str().unwrap()]);
+
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let action = actions
+        .iter()
+        .find(|action| action["requested"] == true)
+        .unwrap_or_else(|| panic!("local rpm not in plan: {actions:?}"));
+    assert_eq!(action["name"], "saku-fixture");
+    assert_eq!(action["kind"], "install");
+    assert_eq!(
+        action["repo"], "_tmpRPMcache_",
+        "the plan must install from the staged local rpm"
+    );
+}
+
+#[test]
+fn real_local_rpm_missing_file_fails_cleanly() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let output = run_saku_raw(&["--json", "install", "--dry-run", "./nonexistent.rpm"]);
+    assert!(
+        !output.status.success(),
+        "installing a missing rpm must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("rpm file not found"),
+        "must report the missing file, got: {stderr}"
+    );
+}
+
+#[test]
+fn real_local_rpm_bad_header_fails_cleanly() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let fake = std::env::temp_dir().join(format!("saku-fake-{}.rpm", std::process::id()));
+    std::fs::write(&fake, b"this is not an rpm").unwrap();
+
+    let output = run_saku_raw(&["--json", "install", "--dry-run", fake.to_str().unwrap()]);
+    assert!(
+        !output.status.success(),
+        "installing a non-rpm must fail\nstdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot read rpm header"),
+        "must report the bad header, got: {stderr}"
+    );
+
+    std::fs::remove_file(&fake).unwrap();
+}
+
+fn saku_fixture_installed() -> bool {
+    let installed = run_saku(&["--json", "packages", "--installed"]);
+    installed["packages"]
+        .as_array()
+        .map(|packages| {
+            packages
+                .iter()
+                .any(|package| package["name"] == "saku-fixture")
+        })
+        .unwrap_or(false)
+}

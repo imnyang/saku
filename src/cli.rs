@@ -1,0 +1,347 @@
+use std::path::PathBuf;
+
+use clap::{ArgAction, Parser, Subcommand};
+
+use crate::backend::{DownloadMode, PackageKind};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "saku",
+    version,
+    about = "A libzypp-based package manager (a zypper replacement)",
+    propagate_version = true
+)]
+pub struct Cli {
+    /// Operate on a different root directory (chroot-style)
+    #[arg(long, global = true, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Emit machine-readable JSON
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Increase log verbosity (repeatable)
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Show every package in the transaction plan (do not truncate lists)
+    #[arg(long, global = true)]
+    pub details: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List configured repositories
+    #[command(alias = "lr")]
+    Repos {
+        /// Export all defined repositories as a single local .repo file
+        #[arg(short, long, value_name = "FILE")]
+        export: Option<String>,
+    },
+
+    /// Add a repository
+    #[command(alias = "ar")]
+    Addrepo {
+        /// Repository URL (or .repo file URL)
+        #[arg(value_name = "URL")]
+        url: String,
+
+        /// Repository alias (derived from the URL when omitted)
+        #[arg(value_name = "ALIAS")]
+        alias: Option<String>,
+
+        /// Human-readable repository name
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+
+        /// Add the repository in disabled state
+        #[arg(long)]
+        disabled: bool,
+
+        /// Disable GPG signature checking
+        #[arg(long = "no-gpgcheck")]
+        no_gpgcheck: bool,
+
+        /// Repository priority (lower wins)
+        #[arg(long, value_name = "N")]
+        priority: Option<i32>,
+    },
+
+    /// Remove a repository
+    #[command(aliases = ["rr", "removerepo"])]
+    Rmrepo {
+        /// Repository alias
+        alias: String,
+    },
+
+    /// Refresh repository metadata
+    #[command(alias = "ref")]
+    Refresh {
+        /// Repository aliases (all repositories when omitted)
+        repos: Vec<String>,
+
+        /// Force metadata download even when repositories are up to date
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Search packages by name
+    #[command(alias = "se")]
+    Search {
+        #[arg(required = true, num_args = 1.., value_name = "QUERY")]
+        query: Vec<String>,
+
+        /// Only show installed packages
+        #[arg(long)]
+        installed_only: bool,
+
+        /// Also search summaries and descriptions (like zypper -d)
+        #[arg(short = 'd', long = "search-descriptions")]
+        search_descriptions: bool,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// Show detailed package information
+    #[command(alias = "if")]
+    Info {
+        #[arg(required = true, num_args = 1.., value_name = "SPEC")]
+        specs: Vec<String>,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// List packages
+    #[command(alias = "pa")]
+    Packages {
+        /// Only show installed packages
+        #[arg(long)]
+        installed: bool,
+
+        /// Only show available (not installed) packages
+        #[arg(long)]
+        available: bool,
+
+        /// Only show installed packages with an update candidate
+        #[arg(long)]
+        updates: bool,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// Install packages (resolve and commit)
+    #[command(alias = "in")]
+    Install {
+        #[arg(required = true, num_args = 1.., value_name = "SPEC")]
+        specs: Vec<String>,
+
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Reinstall packages that are already installed
+        #[arg(short, long)]
+        force: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Reinstall packages, even if they are already installed
+    #[command(alias = "ri")]
+    Reinstall {
+        #[arg(required = true, num_args = 1.., value_name = "SPEC")]
+        specs: Vec<String>,
+
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Remove packages
+    #[command(alias = "rm")]
+    Remove {
+        #[arg(required = true, num_args = 1.., value_name = "SPEC")]
+        specs: Vec<String>,
+
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Also remove dependencies that become unneeded
+        #[arg(long = "clean-deps")]
+        clean_deps: bool,
+
+        /// Force the solver to remove dependent packages automatically
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Do not force the solver to remove dependent packages
+        #[arg(long = "no-force-resolution")]
+        no_force_resolution: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Update installed packages
+    #[command(alias = "up")]
+    Update {
+        /// Packages to update (all installed packages when omitted)
+        #[arg(value_name = "SPEC")]
+        specs: Vec<String>,
+
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Distribution upgrade
+    Dup {
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// Clean cached data (downloaded packages by default)
+    #[command(alias = "cc")]
+    Clean {
+        /// Repository aliases (all repositories when omitted)
+        repos: Vec<String>,
+
+        /// Clean the metadata cache instead of packages
+        #[arg(short = 'm', long)]
+        metadata: bool,
+
+        /// Clean the raw metadata cache
+        #[arg(short = 'M', long = "raw-metadata")]
+        raw_metadata: bool,
+
+        /// Clean metadata and packages
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
+
+    /// List package locks
+    #[command(alias = "ll")]
+    Locks,
+
+    /// Add a package lock
+    #[command(alias = "al")]
+    Addlock {
+        #[arg(value_name = "SPEC")]
+        spec: String,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// Remove a package lock
+    #[command(alias = "rl")]
+    Removelock {
+        #[arg(value_name = "SPEC")]
+        spec: String,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// Generate shell completion script
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
+    /// Generate a man page
+    Man,
+}

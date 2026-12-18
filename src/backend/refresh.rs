@@ -1,0 +1,275 @@
+//! Refreshes many repositories at once.
+//!
+//! Every repository passes through three steps on its own: metadata download
+//! (async), import and verification by libzypp (this thread, because libzypp is
+//! not thread-safe), and building the solv cache (helper processes). Whichever
+//! repository is done first is reported first.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::backend::{Event, EventSink, RefreshReport, RepoRefresh};
+use crate::download::metadata::{self, Message, RepoSet, Staged};
+use crate::download::{Meter, runtime};
+use crate::error::{Error, Result};
+
+/// The libzypp operations a refresh needs, one repository at a time.
+pub trait RepoImporter {
+    /// Verify and import new metadata, from `staged` or else from the network.
+    fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()>;
+    /// Load the repository, returning its number of packages.
+    fn load(&self, alias: &str) -> Result<usize>;
+    /// A process that builds the solv cache ahead of `load`. If it fails,
+    /// `load` builds the cache and reports the problem.
+    fn cache_builder(&self, alias: &str) -> Option<Command>;
+}
+
+enum Step {
+    Download(Message),
+    CacheBuilt(usize),
+}
+
+pub fn run(
+    importer: &dyn RepoImporter,
+    sources: RepoSet,
+    force: bool,
+    cache_dir: &Path,
+    sink: &mut dyn EventSink,
+) -> Result<RefreshReport> {
+    let repos: Vec<(String, PathBuf)> = sources
+        .repos
+        .iter()
+        .map(|repo| {
+            (
+                repo.alias.clone(),
+                repo.metadata_dir.join("repodata/repomd.xml"),
+            )
+        })
+        .collect();
+    sink.emit(&Event::RefreshStarted {
+        aliases: repos.iter().map(|(alias, _)| alias.clone()).collect(),
+    });
+
+    let runtime = runtime()?;
+    let (sender, mut steps) = mpsc::unbounded_channel();
+    let downloads = sender.clone();
+    metadata::start(&runtime, sources, force, cache_dir, move |message| {
+        let _ = downloads.send(Step::Download(message));
+    });
+
+    let cores = std::thread::available_parallelism().map_or(2, |count| count.get().min(8));
+    let builders = Arc::new(Semaphore::new(cores));
+    let mut meter = Meter::default();
+    let mut results: Vec<Option<RepoRefresh>> = vec![None; repos.len()];
+    let mut updated = vec![false; repos.len()];
+    let mut downloading = repos.len();
+    // Staged files may be copied to other repositories: keep them to the end.
+    let mut staging = Vec::new();
+    // libzypp's own downloads block this thread, so they come last.
+    let mut deferred = VecDeque::new();
+
+    while results.iter().any(Option::is_none) {
+        let step = if downloading == 0 && !deferred.is_empty() {
+            steps.try_recv().ok()
+        } else {
+            steps.blocking_recv()
+        };
+        let (index, staged) = match step {
+            Some(Step::Download(Message::Progress(progress))) => {
+                meter.update(progress, sink);
+                continue;
+            }
+            Some(Step::Download(Message::Staged(index, staged))) => {
+                downloading -= 1;
+                if let Staged::Skipped(reason) = staged {
+                    deferred.push_back((index, reason));
+                    continue;
+                }
+                (index, staged)
+            }
+            Some(Step::CacheBuilt(index)) => {
+                let loaded = importer.load(&repos[index].0);
+                finish(
+                    &mut results[index],
+                    &repos[index].0,
+                    updated[index],
+                    loaded,
+                    sink,
+                );
+                continue;
+            }
+            None => match deferred.pop_front() {
+                Some((index, reason)) => (index, Staged::Skipped(reason)),
+                None => break,
+            },
+        };
+
+        let (alias, index_file) = &repos[index];
+        let before = std::fs::read(index_file).ok();
+        let imported = match &staged {
+            Staged::Unchanged => {
+                // Like libzypp, remember when the metadata was last checked.
+                let _ = File::open(index_file)
+                    .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+                Ok(())
+            }
+            Staged::Ready(dir) => importer.import(alias, Some(dir.path())),
+            Staged::Skipped(reason) => importer.import(alias, None).map_err(|err| match reason {
+                Some(reason) => Error::Backend(format!("{} ({reason})", describe(&err))),
+                None => err,
+            }),
+        };
+        if let Err(err) = imported {
+            finish(&mut results[index], alias, false, Err(err), sink);
+            continue;
+        }
+        updated[index] =
+            matches!(staged, Staged::Ready(_)) || force || before != std::fs::read(index_file).ok();
+        staging.push(staged);
+
+        let command = importer.cache_builder(alias);
+        let (builders, sender) = (builders.clone(), sender.clone());
+        runtime.spawn(async move {
+            let _permit = builders.acquire_owned().await;
+            if let Some(mut command) = command {
+                let _ = tokio::task::spawn_blocking(move || {
+                    command
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                })
+                .await;
+            }
+            let _ = sender.send(Step::CacheBuilt(index));
+        });
+    }
+
+    Ok(RefreshReport {
+        repos: results.into_iter().flatten().collect(),
+    })
+}
+
+/// The message without prefixes repeating what the report already says:
+/// libzypp starts repository errors with `[alias|url] `.
+fn describe(err: &Error) -> String {
+    let text = match err {
+        Error::Backend(message) => message.clone(),
+        err => err.to_string(),
+    };
+    match text
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+    {
+        Some((source, message)) if source.contains('|') => message.trim().to_string(),
+        _ => text.trim().to_string(),
+    }
+}
+
+fn finish(
+    slot: &mut Option<RepoRefresh>,
+    alias: &str,
+    updated: bool,
+    loaded: Result<usize>,
+    sink: &mut dyn EventSink,
+) {
+    let (packages, error) = match loaded {
+        Ok(packages) => (packages, None),
+        Err(err) => (0, Some(describe(&err))),
+    };
+    let report = RepoRefresh {
+        alias: alias.to_string(),
+        packages,
+        updated: updated && error.is_none(),
+        error,
+    };
+    sink.emit(&Event::Refreshed(report.clone()));
+    *slot = Some(report);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::download::metadata::RepoSource;
+    use crate::download::testing::{serve, settings};
+
+    #[derive(Default)]
+    struct FakeImporter(RefCell<Vec<String>>);
+
+    impl RepoImporter for FakeImporter {
+        fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()> {
+            assert!(staged.is_none());
+            self.0.borrow_mut().push(alias.to_string());
+            match alias {
+                "broken" => Err(Error::Backend("[broken|http://x] no metadata".into())),
+                _ => Ok(()),
+            }
+        }
+        fn load(&self, _alias: &str) -> Result<usize> {
+            Ok(7)
+        }
+        fn cache_builder(&self, alias: &str) -> Option<Command> {
+            let mut command = Command::new("sleep");
+            command.arg(if alias == "slow" { "0.5" } else { "0" });
+            Some(command)
+        }
+    }
+
+    struct Finished(Vec<String>);
+
+    impl EventSink for Finished {
+        fn emit(&mut self, event: &Event) {
+            if let Event::Refreshed(repo) = event {
+                self.0.push(repo.alias.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn reports_in_order_of_completion_and_survives_failures() {
+        let (url, _) = serve(vec![("/repodata/repomd.xml", 200, b"same".to_vec())]);
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cache.path().join("raw/repodata")).unwrap();
+        std::fs::write(cache.path().join("raw/repodata/repomd.xml"), b"same").unwrap();
+        let source = |alias: &str, url: Option<String>| RepoSource {
+            alias: alias.into(),
+            url,
+            metadata_dir: cache.path().join("raw"),
+            gpg_keys: Vec::new(),
+        };
+        let sources = RepoSet {
+            settings: settings(),
+            locales: Vec::new(),
+            repos: vec![
+                source("slow", Some(url.to_string())),
+                source("broken", None),
+                source("zypp-only", None),
+            ],
+        };
+        let importer = FakeImporter::default();
+        let mut sink = Finished(Vec::new());
+        let report = run(&importer, sources, false, cache.path(), &mut sink).unwrap();
+
+        assert_eq!(*importer.0.borrow(), ["broken", "zypp-only"]);
+        assert_eq!(sink.0.len(), 3);
+        assert_eq!(sink.0[2], "slow");
+        let order: Vec<&str> = report
+            .repos
+            .iter()
+            .map(|repo| repo.alias.as_str())
+            .collect();
+        assert_eq!(order, ["slow", "broken", "zypp-only"]);
+        assert_eq!(report.repos[1].error.as_deref(), Some("no metadata"));
+        assert_eq!(
+            (report.repos[0].packages, report.repos[0].updated),
+            (7, false)
+        );
+    }
+}

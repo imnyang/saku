@@ -1,0 +1,366 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::backend::Repo;
+use crate::error::{Error, Result};
+
+/// zypper/libzypp default priority.
+pub const DEFAULT_PRIORITY: i32 = 99;
+
+/// Loads zypper-style `.repo` files from `dir`.
+///
+/// `Ok(None)` means the directory does not exist (fresh system or test
+/// sandbox). An existing but empty directory returns `Ok(Some(vec![]))`.
+///
+/// This is a deliberately small INI reader. The real backend will use
+/// libzypp's RepoManager; this exists so the mock backend can show the same
+/// repository list that zypper uses, without inventing a new config format.
+pub fn load_dir(dir: &Path) -> Result<Option<Vec<Repo>>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("repo") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut repos: Vec<Repo> = Vec::new();
+    for path in paths {
+        let content = fs::read_to_string(&path)?;
+        for repo in parse(&content) {
+            if repos.iter().any(|existing| existing.alias == repo.alias) {
+                continue;
+            }
+            repos.push(repo);
+        }
+    }
+
+    repos.sort_by(|a, b| a.alias.cmp(&b.alias));
+    Ok(Some(repos))
+}
+
+/// Loads repositories from a `.repo` file URL or local path.
+///
+/// Returns `Ok(None)` when `source` is not a `.repo` file reference, so the
+/// caller can treat it as a regular repository base URL.
+pub fn load_source(source: &str) -> Result<Option<Vec<Repo>>> {
+    let trimmed = source.trim();
+    let without_suffix = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if !without_suffix.ends_with(".repo") {
+        return Ok(None);
+    }
+
+    let content = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        fetch(trimmed)?
+    } else if let Some(path) = trimmed.strip_prefix("file://") {
+        fs::read_to_string(path)?
+    } else {
+        fs::read_to_string(trimmed)?
+    };
+
+    let repos = parse(&content);
+    if repos.is_empty() {
+        return Err(Error::Backend(format!(
+            "no repositories found in .repo file: {source}"
+        )));
+    }
+    Ok(Some(repos))
+}
+
+fn fetch(url: &str) -> Result<String> {
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--max-time",
+            "60",
+            url,
+        ])
+        .output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(Error::Backend(if detail.is_empty() {
+            format!("failed to download .repo file: {url}")
+        } else {
+            format!("failed to download .repo file {url}: {detail}")
+        }));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn parse(content: &str) -> Vec<Repo> {
+    let mut repos = Vec::new();
+    let mut builder: Option<RepoBuilder> = None;
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if let Some(alias) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            if let Some(builder) = builder.take() {
+                repos.push(builder.build());
+            }
+
+            let alias = alias.trim();
+            if !alias.is_empty() {
+                builder = Some(RepoBuilder::new(alias));
+            }
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if let Some(builder) = builder.as_mut() {
+            builder.set(key.trim(), value.trim());
+        }
+    }
+
+    if let Some(builder) = builder {
+        repos.push(builder.build());
+    }
+
+    repos
+}
+
+struct RepoBuilder {
+    alias: String,
+    name: Option<String>,
+    url: Option<String>,
+    enabled: bool,
+    gpg_check: bool,
+    gpgkey: Option<String>,
+    priority: i32,
+    autorefresh: bool,
+}
+
+impl RepoBuilder {
+    fn new(alias: &str) -> Self {
+        Self {
+            alias: alias.to_string(),
+            name: None,
+            url: None,
+            enabled: true,
+            gpg_check: true,
+            gpgkey: None,
+            priority: DEFAULT_PRIORITY,
+            autorefresh: false,
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        match key.to_ascii_lowercase().as_str() {
+            "name" => self.name = Some(value.to_string()),
+            "baseurl" | "mirrorlist" => self.url = Some(value.to_string()),
+            "enabled" => self.enabled = parse_bool(value, true),
+            "gpgcheck" => self.gpg_check = parse_bool(value, true),
+            "gpgkey" => self.gpgkey = value.split_whitespace().next().map(str::to_string),
+            "autorefresh" => self.autorefresh = parse_bool(value, false),
+            "priority" => self.priority = parse_priority(value),
+            _ => {}
+        }
+    }
+
+    fn build(self) -> Repo {
+        Repo {
+            name: self.name.unwrap_or_else(|| self.alias.clone()),
+            alias: self.alias,
+            url: self.url.unwrap_or_default(),
+            enabled: self.enabled,
+            gpg_check: self.gpg_check,
+            gpgkey: self.gpgkey,
+            priority: self.priority,
+            autorefresh: self.autorefresh,
+        }
+    }
+}
+
+fn parse_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+/// zypper priority semantics (`man zypper`): 1 is the highest priority and
+/// 2147483647 the lowest; 0 resets to the default. Values beyond the range
+/// keep their intent (`0`/negative/nonsense -> default, too-large -> lowest),
+/// matching the silent tolerance of the rest of this parser.
+pub fn parse_priority(value: &str) -> i32 {
+    match value.trim().parse::<i64>() {
+        Ok(priority) if priority > i32::MAX as i64 => i32::MAX,
+        Ok(priority) if priority >= 1 => priority as i32,
+        _ => DEFAULT_PRIORITY,
+    }
+}
+
+/// Serializes repositories into zypper-style `.repo` text, as written by
+/// `zypper lr --export`. Fields saku does not track (`path`, `type`,
+/// `keeppackages`) are omitted; the result round-trips through [`parse`].
+pub fn to_ini(repos: &[Repo]) -> String {
+    let mut text = String::new();
+    for repo in repos {
+        text.push_str(&format!("[{}]\n", repo.alias));
+        text.push_str(&format!("name = {}\n", repo.name));
+        text.push_str(&format!("enabled = {}\n", u8::from(repo.enabled)));
+        text.push_str(&format!("autorefresh = {}\n", u8::from(repo.autorefresh)));
+        text.push_str(&format!("baseurl = {}\n", repo.url));
+        text.push_str(&format!("gpgcheck = {}\n", u8::from(repo.gpg_check)));
+        if let Some(gpgkey) = &repo.gpgkey {
+            text.push_str(&format!("gpgkey = {gpgkey}\n"));
+        }
+        if repo.priority != DEFAULT_PRIORITY {
+            text.push_str(&format!("priority = {}\n", repo.priority));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Normalizes a `repos --export` destination: `.repo` is appended when
+/// missing, and an existing file is refused so an export can never silently
+/// destroy a previous export or an existing repositories.d file.
+pub fn export_path(path: &str) -> Result<std::path::PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Backend("empty export path".into()));
+    }
+
+    let mut path = std::path::PathBuf::from(trimmed);
+    if path.extension().and_then(|ext| ext.to_str()) != Some("repo") {
+        path.set_extension("repo");
+    }
+    if path.exists() {
+        return Err(Error::Backend(format!(
+            "refusing to overwrite existing file: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multiple_sections_and_defaults() {
+        let content = r#"
+# generated by zypper
+[one]
+name = One
+baseurl = http://one.example/
+enabled = 0
+gpgcheck = 0
+gpgkey = https://one.example/key.asc
+autorefresh = 1
+priority = 10
+
+[two]
+baseurl=http://two.example/
+unknown=ignored
+"#;
+
+        let repos = parse(content);
+        assert_eq!(repos.len(), 2);
+
+        assert_eq!(repos[0].alias, "one");
+        assert_eq!(repos[0].name, "One");
+        assert_eq!(repos[0].url, "http://one.example/");
+        assert!(!repos[0].enabled);
+        assert!(!repos[0].gpg_check);
+        assert_eq!(
+            repos[0].gpgkey.as_deref(),
+            Some("https://one.example/key.asc")
+        );
+        assert!(repos[0].autorefresh);
+        assert_eq!(repos[0].priority, 10);
+
+        assert_eq!(repos[1].alias, "two");
+        assert_eq!(repos[1].name, "two");
+        assert!(repos[1].enabled);
+        assert!(repos[1].gpg_check);
+        assert_eq!(repos[1].gpgkey, None);
+        assert!(!repos[1].autorefresh);
+        assert_eq!(repos[1].priority, DEFAULT_PRIORITY);
+    }
+
+    #[test]
+    fn ignores_files_without_sections() {
+        assert!(parse("baseurl=http://example/\n").is_empty());
+    }
+
+    #[test]
+    fn priority_follows_zypper_semantics() {
+        assert_eq!(parse_priority("1"), 1);
+        assert_eq!(parse_priority(" 2000 "), 2000);
+        // 0 resets to the default, like `zypper -p 0`.
+        assert_eq!(parse_priority("0"), DEFAULT_PRIORITY);
+        // Nonsense and negatives fall back to the default.
+        assert_eq!(parse_priority("soon"), DEFAULT_PRIORITY);
+        assert_eq!(parse_priority("-5"), DEFAULT_PRIORITY);
+        // Beyond the zypper range clamps to the lowest priority.
+        assert_eq!(parse_priority("9999999999"), i32::MAX);
+        assert_eq!(parse_priority("3000000000"), i32::MAX);
+    }
+
+    #[test]
+    fn to_ini_round_trips_through_parse() {
+        let repos = vec![Repo {
+            alias: "oss".into(),
+            name: "Main Repository".into(),
+            url: "https://download.opensuse.org/repo/oss/".into(),
+            enabled: true,
+            gpg_check: false,
+            gpgkey: Some("https://download.opensuse.org/repo/key.asc".into()),
+            priority: DEFAULT_PRIORITY,
+            autorefresh: true,
+        }];
+
+        let text = to_ini(&repos);
+        let parsed = parse(&text);
+        assert_eq!(parsed, repos);
+        // Default priority is omitted from the export, like zypper does.
+        assert!(!text.contains("priority"));
+    }
+
+    #[test]
+    fn export_path_appends_repo_suffix_and_refuses_overwrite() {
+        let path = export_path("/tmp/opencode/saku-test-export").unwrap();
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/opencode/saku-test-export.repo")
+        );
+
+        assert!(export_path("").is_err());
+
+        let existing = std::env::temp_dir().join("saku-export-overwrite-test.repo");
+        std::fs::write(&existing, b"existing").unwrap();
+        assert!(export_path(existing.to_str().unwrap()).is_err());
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn load_source_ignores_regular_base_urls() {
+        assert!(load_source("https://example.test/repo/").unwrap().is_none());
+    }
+}

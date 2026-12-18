@@ -1,0 +1,7 @@
+[repo-update]
+name=Main Update Repository
+baseurl=http://download.opensuse.org/update/tumbleweed/
+enabled=1
+gpgcheck=1
+autorefresh=1
+priority=99

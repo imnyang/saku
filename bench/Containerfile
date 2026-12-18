@@ -1,0 +1,17 @@
+# An older snapshot, to have something to update.
+ARG SNAPSHOT=latest
+
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
+RUN zypper -n --gpg-auto-import-keys refresh \
+ && zypper -n dup --no-recommends \
+ && zypper -n install --no-recommends rust cargo gcc-c++ cmake pkg-config libzypp-devel
+COPY . /src
+RUN cd /src && cargo build --release --locked
+
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS current
+COPY --from=build /src/target/release/saku /usr/bin/saku
+RUN zypper -n --gpg-auto-import-keys refresh && zypper -n dup --no-recommends
+
+FROM registry.opensuse.org/opensuse/tumbleweed:${SNAPSHOT} AS outdated
+COPY --from=build /src/target/release/saku /usr/bin/saku
+RUN zypper -n --gpg-auto-import-keys refresh

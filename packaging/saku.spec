@@ -1,0 +1,42 @@
+Name:           saku
+Version:        0.1.0
+Release:        0
+Summary:        A libzypp-based package manager
+License:        GPL-3.0-or-later
+Group:          System/Packages
+URL:            https://github.com/imnyang/saku
+Source0:        %{name}-%{version}.tar.gz
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc-c++
+BuildRequires:  cmake
+BuildRequires:  pkg-config
+BuildRequires:  libzypp-devel
+
+%description
+saku is a libzypp-based package manager intended as a zypper replacement.
+It provides a modern CLI with grouped transaction plans, progress bars,
+JSON output, capability resolution, locks, and real libzypp transactions.
+
+%prep
+%setup -q
+
+%build
+cargo build --release --locked
+
+%install
+install -Dm755 target/release/saku %{buildroot}%{_bindir}/saku
+install -d %{buildroot}%{_datadir}/bash-completion/completions
+%{buildroot}%{_bindir}/saku completions bash > %{buildroot}%{_datadir}/bash-completion/completions/saku
+install -d %{buildroot}%{_mandir}/man1
+%{buildroot}%{_bindir}/saku man > %{buildroot}%{_mandir}/man1/saku.1
+
+%files
+%license LICENSE
+%{_bindir}/saku
+%{_datadir}/bash-completion/completions/saku
+%{_mandir}/man1/saku.1
+
+%changelog
+* Fri Dec 11 2026 imnyang <imnyang@example.com> - 0.1.0-0
+- Initial package

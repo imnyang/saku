@@ -1,0 +1,1655 @@
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::backend::{
+    CleanReport, CommitReport, Event, EventSink, Package, PlanAction, PlanActionKind,
+    RefreshReport, Repo, RepoRefresh, ResolverProblem, TransactionPlan,
+};
+use crate::error::{Error, Result};
+
+const ACTION_PREVIEW_LIMIT: usize = 12;
+
+/// All user-facing output goes through this type.
+///
+/// JSON mode is kept strictly machine-readable: progress and diagnostics go to
+/// stderr, and each command emits exactly one JSON document to stdout.
+pub struct Printer {
+    json: bool,
+    verbose: u8,
+    details: bool,
+    terminal: bool,
+    color: bool,
+    progress_bar: Option<ProgressBar>,
+    progress_kind: Option<ProgressKind>,
+    progress_position: u64,
+    active_downloads: Vec<String>,
+    download_multi: Option<MultiProgress>,
+    download_rows: Vec<(String, ProgressBar)>,
+    inline_plan: Option<InlinePlanState>,
+    commit_started: Option<Instant>,
+    refresh: Option<RefreshView>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressKind {
+    Download,
+    Install,
+    Remove,
+    Refresh,
+}
+
+/// State of a running refresh.
+struct RefreshView {
+    started: Instant,
+    pending: Vec<String>,
+    total: usize,
+    alias_width: usize,
+    downloaded: Option<(u64, u64)>,
+}
+
+impl RefreshView {
+    /// What is still being worked on, for the status line.
+    fn message(&self) -> String {
+        const SHOWN: usize = 2;
+        let mut names = self.pending.iter().take(SHOWN).cloned().collect::<Vec<_>>();
+        if self.pending.len() > SHOWN {
+            names.push(format!("+{}", self.pending.len() - SHOWN));
+        }
+        let mut message = names.join(", ");
+        if let Some((received, total)) = self.downloaded
+            && received < total
+        {
+            message.push_str(&format!(
+                " · {} / {}",
+                human_bytes(received),
+                human_bytes(total)
+            ));
+        }
+        message
+    }
+}
+
+struct PlanGroup<'a> {
+    title: &'static str,
+    actions: Vec<&'a PlanAction>,
+    limit: usize,
+    show_repo: bool,
+}
+
+struct InlinePlanState {
+    show_all: Vec<bool>,
+}
+
+struct PlanLine {
+    styled: String,
+    plain: String,
+    click_group: Option<usize>,
+}
+
+impl PlanLine {
+    fn plain(styled: String, plain: String) -> Self {
+        Self {
+            styled,
+            plain,
+            click_group: None,
+        }
+    }
+
+    fn clickable(styled: String, plain: String, group: usize) -> Self {
+        Self {
+            styled,
+            plain,
+            click_group: Some(group),
+        }
+    }
+
+    fn blank() -> Self {
+        Self::plain(String::new(), String::new())
+    }
+
+    fn rows(&self, width: usize) -> usize {
+        let width = width.max(1);
+        let chars = self.plain.chars().count();
+        if chars == 0 { 1 } else { chars.div_ceil(width) }
+    }
+}
+
+impl Printer {
+    pub fn new(json: bool, verbose: u8, details: bool) -> Self {
+        let terminal = !json && io::stdout().is_terminal();
+        let color = terminal && std::env::var_os("NO_COLOR").is_none();
+        Self {
+            json,
+            verbose,
+            details,
+            terminal,
+            color,
+            progress_bar: None,
+            progress_kind: None,
+            progress_position: 0,
+            active_downloads: Vec::new(),
+            download_multi: None,
+            download_rows: Vec::new(),
+            inline_plan: None,
+            commit_started: None,
+            refresh: None,
+        }
+    }
+
+    pub fn json_mode(&self) -> bool {
+        self.json
+    }
+
+    pub fn verbose(&self) -> u8 {
+        self.verbose
+    }
+
+    pub fn emit_json<T: Serialize>(&self, value: &T) {
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => println!("{text}"),
+            Err(err) => eprintln!("saku: failed to serialize JSON output: {err}"),
+        }
+    }
+
+    /// Human-readable status line (stderr, so it never pollutes `--json`).
+    pub fn note(&self, message: impl AsRef<str>) {
+        eprintln!("{}", message.as_ref());
+    }
+
+    pub fn repos(&self, repos: &[Repo]) {
+        if self.json {
+            self.emit_json(&json!({ "repos": repos }));
+            return;
+        }
+
+        let headers = ["Alias", "Enabled", "GPG", "Priority", "URL"];
+        let rows: Vec<Vec<String>> = repos
+            .iter()
+            .map(|repo| {
+                vec![
+                    repo.alias.clone(),
+                    yes_no(repo.enabled),
+                    yes_no(repo.gpg_check),
+                    repo.priority.to_string(),
+                    repo.url.clone(),
+                ]
+            })
+            .collect();
+        print_table(&headers, &rows);
+    }
+
+    pub fn packages(&self, packages: &[Package]) {
+        if self.json {
+            self.emit_json(&json!({ "packages": packages }));
+            return;
+        }
+
+        if packages.is_empty() {
+            println!("No packages found.");
+            return;
+        }
+
+        let headers = ["S", "Name", "Version", "Arch", "Repo", "Summary"];
+        let rows: Vec<Vec<String>> = packages
+            .iter()
+            .map(|package| {
+                vec![
+                    if package.is_installed() { "i" } else { " " }.to_string(),
+                    package.name.clone(),
+                    package.version.clone(),
+                    package.arch.clone(),
+                    package.repo.clone(),
+                    package.summary.clone(),
+                ]
+            })
+            .collect();
+        print_table(&headers, &rows);
+    }
+
+    pub fn package_details(&self, packages: &[Package]) {
+        if self.json {
+            self.emit_json(&json!({ "packages": packages }));
+            return;
+        }
+
+        for (index, package) in packages.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
+            println!("Information for {}:", package.kind);
+            println!("Name:        {}", package.name);
+            println!("Version:     {}", package.version);
+            println!("Arch:        {}", package.arch);
+            println!("Repository:  {}", package.repo);
+            match &package.installed_version {
+                Some(version) if version == &package.version => {
+                    println!("Installed:   Yes");
+                }
+                Some(version) => {
+                    println!("Installed:   Yes ({version})");
+                }
+                None => println!("Installed:   No"),
+            }
+            println!("Summary:     {}", package.summary);
+        }
+    }
+
+    pub fn plan(&mut self, plan: &TransactionPlan, interactive: bool) {
+        self.inline_plan = None;
+
+        if self.json {
+            return;
+        }
+
+        if plan.is_empty() {
+            println!("Nothing to do.");
+            for warning in &plan.warnings {
+                self.note(format!("warning: {warning}"));
+            }
+            return;
+        }
+
+        let summary = plan_summary(plan);
+        let limit = if self.details {
+            usize::MAX
+        } else {
+            ACTION_PREVIEW_LIMIT
+        };
+        let groups = self.plan_groups(plan, limit);
+        let has_hidden_actions = groups.iter().any(|group| group.actions.len() > group.limit);
+
+        if interactive && self.terminal && has_hidden_actions {
+            let group_count = self.inline_groups(plan).len();
+            let state = InlinePlanState {
+                show_all: vec![false; group_count],
+            };
+            let lines = self.inline_plan_lines(plan, &summary, &state.show_all);
+            for line in &lines {
+                println!("{}", line.styled);
+            }
+            self.inline_plan = Some(state);
+            return;
+        }
+
+        println!("{}", self.bold(&format!("Transaction plan: {summary}")));
+        println!();
+
+        for group in &groups {
+            self.print_action_group(group);
+        }
+
+        self.print_plan_sizes(plan);
+        for warning in &plan.warnings {
+            self.note(format!("warning: {warning}"));
+        }
+    }
+
+    fn print_plan_sizes(&self, plan: &TransactionPlan) {
+        if plan.download_bytes > 0 || plan.install_bytes != 0 {
+            println!(
+                "{}",
+                self.dim(&format!(
+                    "Download {} · Disk {}",
+                    human_bytes(plan.download_bytes),
+                    human_signed_bytes(plan.install_bytes)
+                ))
+            );
+        }
+    }
+
+    /// Confirmation prompt that summarizes the plan instead of a bare y/N.
+    pub fn confirm_plan(&mut self, plan: &TransactionPlan) -> Result<bool> {
+        let installs = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == PlanActionKind::Install)
+            .count();
+        let upgrades = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == PlanActionKind::Upgrade)
+            .count();
+        let removals = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == PlanActionKind::Remove)
+            .count();
+
+        let mut parts = Vec::new();
+        push_count(&mut parts, installs, "install", "installs");
+        push_count(&mut parts, upgrades, "upgrade", "upgrades");
+        push_count(&mut parts, removals, "removal", "removals");
+        let what = if parts.is_empty() {
+            "transaction".to_string()
+        } else {
+            parts.join(", ")
+        };
+
+        let prompt = format!(
+            "Proceed with {} (download {}, disk {})? [y/N] ",
+            what,
+            human_bytes(plan.download_bytes),
+            human_signed_bytes(plan.install_bytes)
+        );
+
+        if let Some(mut state) = self.inline_plan.take()
+            && self.terminal
+            && let Some(answer) = self.confirm_inline(plan, &prompt, &mut state)?
+        {
+            return Ok(answer);
+        }
+
+        self.confirm(&prompt)
+    }
+
+    fn actions<'a>(
+        &self,
+        plan: &'a TransactionPlan,
+        kind: PlanActionKind,
+        requested: Option<bool>,
+    ) -> Vec<&'a PlanAction> {
+        plan.actions
+            .iter()
+            .filter(|action| {
+                action.kind == kind && requested.is_none_or(|value| action.requested == value)
+            })
+            .collect()
+    }
+
+    fn plan_groups<'a>(&self, plan: &'a TransactionPlan, limit: usize) -> Vec<PlanGroup<'a>> {
+        vec![
+            PlanGroup {
+                title: "Requested installs",
+                actions: self.actions(plan, PlanActionKind::Install, Some(true)),
+                limit: usize::MAX,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Requested upgrades",
+                actions: self.actions(plan, PlanActionKind::Upgrade, Some(true)),
+                limit: usize::MAX,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Requested downgrades",
+                actions: self.actions(plan, PlanActionKind::Downgrade, Some(true)),
+                limit: usize::MAX,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Requested reinstalls",
+                actions: self.actions(plan, PlanActionKind::Reinstall, Some(true)),
+                limit: usize::MAX,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Dependencies & recommendations",
+                actions: self.actions(plan, PlanActionKind::Install, Some(false)),
+                limit,
+                show_repo: false,
+            },
+            PlanGroup {
+                title: "Upgrades",
+                actions: self.actions(plan, PlanActionKind::Upgrade, Some(false)),
+                limit,
+                show_repo: false,
+            },
+            PlanGroup {
+                title: "Downgrades",
+                actions: self.actions(plan, PlanActionKind::Downgrade, Some(false)),
+                limit,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Reinstalls",
+                actions: self.actions(plan, PlanActionKind::Reinstall, Some(false)),
+                limit,
+                show_repo: true,
+            },
+            PlanGroup {
+                title: "Removals",
+                actions: self.actions(plan, PlanActionKind::Remove, None),
+                limit: usize::MAX,
+                show_repo: false,
+            },
+        ]
+    }
+
+    fn inline_groups<'a>(&self, plan: &'a TransactionPlan) -> Vec<PlanGroup<'a>> {
+        self.plan_groups(plan, ACTION_PREVIEW_LIMIT)
+            .into_iter()
+            .filter(|group| !group.actions.is_empty())
+            .collect()
+    }
+
+    fn inline_plan_lines(
+        &self,
+        plan: &TransactionPlan,
+        summary: &str,
+        show_all: &[bool],
+    ) -> Vec<PlanLine> {
+        let mut lines = Vec::new();
+        let header_plain = format!("Transaction plan: {summary}");
+        lines.push(PlanLine::plain(
+            self.bold(&header_plain),
+            header_plain.clone(),
+        ));
+        lines.push(PlanLine::blank());
+
+        for (group_index, group) in self.inline_groups(plan).iter().enumerate() {
+            let group_header = format!("{} ({})", group.title, group.actions.len());
+            lines.push(PlanLine::plain(
+                format!(
+                    "{} {}",
+                    self.bold(group.title),
+                    self.dim(&format!("({})", group.actions.len()))
+                ),
+                group_header,
+            ));
+
+            let expanded = show_all.get(group_index).copied().unwrap_or(false);
+            let shown = if expanded {
+                group.actions.len()
+            } else {
+                group.actions.len().min(group.limit)
+            };
+            for action in &group.actions[..shown] {
+                lines.push(PlanLine::plain(
+                    format!(
+                        "  {}",
+                        self.action_line_styled(action, group.show_repo, self.color)
+                    ),
+                    format!(
+                        "  {}",
+                        self.action_line_styled(action, group.show_repo, false)
+                    ),
+                ));
+            }
+            if shown < group.actions.len() {
+                let plain = format!(
+                    "  … and {} more (click to expand)",
+                    group.actions.len() - shown
+                );
+                let styled = self.paint_styled(self.color, "36", &plain);
+                lines.push(PlanLine::clickable(styled, plain, group_index));
+            }
+            lines.push(PlanLine::blank());
+        }
+
+        if plan.download_bytes > 0 || plan.install_bytes != 0 {
+            let plain = format!(
+                "Download {} · Disk {}",
+                human_bytes(plan.download_bytes),
+                human_signed_bytes(plan.install_bytes)
+            );
+            lines.push(PlanLine::plain(self.dim(&plain), plain));
+        }
+        for warning in &plan.warnings {
+            let plain = format!("warning: {warning}");
+            lines.push(PlanLine::plain(plain.clone(), plain));
+        }
+        lines
+    }
+
+    fn confirm_inline(
+        &self,
+        plan: &TransactionPlan,
+        prompt: &str,
+        state: &mut InlinePlanState,
+    ) -> Result<Option<bool>> {
+        let _session = match PromptSession::enter() {
+            Ok(session) => session,
+            Err(_) => return Ok(None),
+        };
+        let mut reader = InputReader::new();
+        let summary = plan_summary(plan);
+        let mut lines = self.inline_plan_lines(plan, &summary, &state.show_all);
+        let mut input = String::new();
+        let mut prompt_row: Option<usize> = None;
+
+        loop {
+            print!("\r\x1b[K{prompt}{input}");
+            io::stdout().flush()?;
+            if prompt_row.is_none() {
+                prompt_row = query_cursor_position(&mut reader);
+            }
+
+            match reader.next_event()? {
+                InputEvent::Char(ch) => {
+                    input.push(ch);
+                }
+                InputEvent::Backspace => {
+                    input.pop();
+                }
+                InputEvent::Enter => {
+                    print!("\r\n");
+                    io::stdout().flush()?;
+                    let answer = matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                    return Ok(Some(answer));
+                }
+                InputEvent::Interrupt => {
+                    print!("^C\r\n");
+                    io::stdout().flush()?;
+                    return Ok(Some(false));
+                }
+                InputEvent::CursorPosition { row } => {
+                    prompt_row = Some(row);
+                }
+                InputEvent::MousePress { button, y } => {
+                    if button & 32 == 0
+                        && button & 64 == 0
+                        && button & 3 == 0
+                        && let Some(row) = prompt_row
+                    {
+                        let (width, _) = terminal_size();
+                        if let Some(target) = click_target_at(&lines, row, y, width) {
+                            state.show_all[target.group] = true;
+                            let new_lines = self.inline_plan_lines(plan, &summary, &state.show_all);
+                            let up = row.saturating_sub(target.row_start);
+                            if up > 0 {
+                                print!("\x1b[{up}A");
+                            }
+                            print!("\r\x1b[J");
+                            if let Some(remaining) = new_lines.get(target.line_index..) {
+                                let mut out = String::new();
+                                for line in remaining {
+                                    out.push_str(&line.styled);
+                                    out.push('\n');
+                                }
+                                print!("{out}");
+                            }
+                            io::stdout().flush()?;
+                            lines = new_lines;
+                            prompt_row = None;
+                        }
+                    }
+                }
+                InputEvent::MouseRelease | InputEvent::Other => {}
+            }
+        }
+    }
+
+    fn print_action_group(&self, group: &PlanGroup<'_>) {
+        if group.actions.is_empty() {
+            return;
+        }
+
+        println!(
+            "{} {}",
+            self.bold(group.title),
+            self.dim(&format!("({})", group.actions.len()))
+        );
+        let shown = group.actions.len().min(group.limit);
+        for action in &group.actions[..shown] {
+            println!("  {}", self.action_line(action, group.show_repo));
+        }
+        if shown < group.actions.len() {
+            println!(
+                "  {}",
+                self.dim(&format!(
+                    "… and {} more (use --details to show all)",
+                    group.actions.len() - shown
+                ))
+            );
+        }
+        println!();
+    }
+
+    fn action_line(&self, action: &PlanAction, show_repo: bool) -> String {
+        self.action_line_styled(action, show_repo, self.color)
+    }
+
+    fn action_line_styled(&self, action: &PlanAction, show_repo: bool, color: bool) -> String {
+        let versions = match (&action.version_before, &action.version_after) {
+            (Some(before), Some(after)) if before != after => format!("{before} → {after}"),
+            (Some(_before), Some(after)) => after.clone(),
+            (None, Some(after)) => after.clone(),
+            (Some(before), None) => before.clone(),
+            _ => String::new(),
+        };
+
+        let mut line = format!(
+            "{} {}",
+            self.action_symbol_styled(action.kind, color),
+            self.paint_styled(color, "1", &action.name)
+        );
+        if !versions.is_empty() {
+            line.push(' ');
+            line.push_str(&versions);
+        }
+        if show_repo && !action.repo.is_empty() {
+            line.push(' ');
+            line.push_str(&self.paint_styled(color, "2", &format!("({})", action.repo)));
+        }
+        line
+    }
+
+    fn action_symbol_styled(&self, kind: PlanActionKind, color: bool) -> String {
+        let (code, symbol) = match kind {
+            PlanActionKind::Install => ("32", "+"),
+            PlanActionKind::Upgrade => ("36", "^"),
+            PlanActionKind::Downgrade => ("33", "v"),
+            PlanActionKind::Reinstall => ("33", "~"),
+            PlanActionKind::Remove => ("31", "-"),
+        };
+        self.paint_styled(color, code, symbol)
+    }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        self.paint_styled(self.color, code, text)
+    }
+
+    fn paint_styled(&self, enabled: bool, code: &str, text: &str) -> String {
+        if enabled && self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+
+    pub fn commit(&mut self, report: &CommitReport) {
+        let elapsed = self.commit_started.take().map(|start| start.elapsed());
+        self.finish_progress();
+        self.active_downloads.clear();
+
+        if self.json {
+            return;
+        }
+        let time = elapsed
+            .map(|duration| format!(" in {:.1}s", duration.as_secs_f64()))
+            .unwrap_or_default();
+        println!(
+            "Committed {} action(s): downloaded {}, installed size {}{}.",
+            report.actions,
+            human_bytes(report.download_bytes),
+            human_signed_bytes(report.install_bytes),
+            time
+        );
+        if report.reboot_required {
+            self.note("Reboot required to complete the update.");
+        }
+    }
+
+    /// Set up the install progress bar before a real zypp commit.
+    pub fn commit_started(&mut self, _total: usize) {
+        self.commit_started = Some(Instant::now());
+        self.active_downloads.clear();
+    }
+
+    fn finish_progress(&mut self) {
+        if let Some(multi) = self.download_multi.take() {
+            let _ = multi.clear();
+            if let Some(bar) = self.progress_bar.take() {
+                multi.remove(&bar);
+                bar.finish_and_clear();
+            }
+            for (_, row) in self.download_rows.drain(..) {
+                multi.remove(&row);
+                row.finish_and_clear();
+            }
+        } else if let Some(bar) = self.progress_bar.take() {
+            bar.finish_and_clear();
+        }
+        self.active_downloads.clear();
+        self.progress_kind = None;
+        self.progress_position = 0;
+    }
+
+    fn add_download_row(&mut self, name: &str) {
+        let Some(multi) = &self.download_multi else {
+            return;
+        };
+        if self.progress_kind != Some(ProgressKind::Download) {
+            return;
+        }
+        let row = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
+        row.set_style(
+            ProgressStyle::with_template("{spinner:.green}   {msg}")
+                .expect("valid progress row template"),
+        );
+        row.set_message(name.to_string());
+        let row = multi.add(row);
+        row.enable_steady_tick(Duration::from_millis(100));
+        self.download_rows.push((name.to_string(), row));
+    }
+
+    fn remove_download_row(&mut self, name: &str) {
+        let Some(index) = self
+            .download_rows
+            .iter()
+            .rposition(|(active, _)| active == name)
+        else {
+            return;
+        };
+        let (_, row) = self.download_rows.remove(index);
+        if let Some(multi) = &self.download_multi {
+            multi.remove(&row);
+        }
+        row.finish_and_clear();
+    }
+
+    /// Summary after a refresh; the repositories were printed as they finished.
+    pub fn refresh(&mut self, report: &RefreshReport) {
+        self.finish_progress();
+        let elapsed = self.refresh.take().map(|view| view.started.elapsed());
+        if self.json {
+            self.emit_json(&json!({ "refresh": report }));
+            return;
+        }
+        let count = |matches: fn(&RepoRefresh) -> bool| {
+            report.repos.iter().filter(|repo| matches(repo)).count()
+        };
+        let failed = count(|repo| repo.error.is_some());
+        let updated = count(|repo| repo.updated);
+        let mut parts = Vec::new();
+        for (number, label) in [
+            (updated, "updated"),
+            (report.repos.len() - updated - failed, "up to date"),
+            (failed, "failed"),
+        ] {
+            if number > 0 {
+                parts.push(format!("{number} {label}"));
+            }
+        }
+        let time = elapsed
+            .map(|elapsed| format!(" in {:.1}s", elapsed.as_secs_f64()))
+            .unwrap_or_default();
+        println!("{}{}", parts.join(", "), self.dim(&time));
+    }
+
+    fn refresh_started(&mut self, aliases: &[String]) {
+        self.finish_progress();
+        let view = RefreshView {
+            started: Instant::now(),
+            pending: aliases.to_vec(),
+            total: aliases.len(),
+            alias_width: aliases
+                .iter()
+                .map(|alias| alias.chars().count())
+                .max()
+                .unwrap_or(0),
+            downloaded: None,
+        };
+        if self.color {
+            let bar = ProgressBar::new(view.total as u64);
+            bar.set_style(
+                ProgressStyle::with_template("{spinner:.cyan} {pos}/{len} {wide_msg:.dim}")
+                    .expect("valid progress template"),
+            );
+            bar.set_message(view.message());
+            bar.enable_steady_tick(Duration::from_millis(100));
+            self.progress_bar = Some(bar);
+            self.progress_kind = Some(ProgressKind::Refresh);
+        }
+        self.refresh = Some(view);
+    }
+
+    fn refreshed(&mut self, repo: &RepoRefresh) {
+        let width = match &mut self.refresh {
+            Some(view) => {
+                view.pending.retain(|alias| *alias != repo.alias);
+                view.alias_width
+            }
+            None => 0,
+        };
+        let alias = format!("{:<width$}", repo.alias);
+        let packages = match repo.packages {
+            1 => "1 package".to_string(),
+            count => format!("{count} packages"),
+        };
+        let line = match &repo.error {
+            Some(error) => format!(
+                "{} {alias}  {}\n    {}",
+                self.paint("31", "✗"),
+                self.paint("31", "failed"),
+                error.trim().replace('\n', "\n    ")
+            ),
+            None if repo.updated => format!(
+                "{} {alias}  {}     {}",
+                self.paint("32", "✓"),
+                self.paint("32", "updated"),
+                self.dim(&packages)
+            ),
+            None => format!(
+                "{} {alias}  {}  {}",
+                self.dim("✓"),
+                self.dim("up to date"),
+                self.dim(&packages)
+            ),
+        };
+        match (&self.progress_bar, &self.refresh) {
+            (Some(bar), Some(view)) => {
+                bar.suspend(|| println!("{line}"));
+                bar.set_position((view.total - view.pending.len()) as u64);
+                bar.set_message(view.message());
+            }
+            _ => println!("{line}"),
+        }
+    }
+
+    pub fn clean(&self, report: &CleanReport) {
+        if self.json {
+            self.emit_json(&json!({ "clean": report }));
+            return;
+        }
+        println!("Freed {}.", human_bytes(report.freed_bytes));
+    }
+
+    pub fn locks(&self, locks: &[String]) {
+        if self.json {
+            self.emit_json(&json!({ "locks": locks }));
+            return;
+        }
+        if locks.is_empty() {
+            println!("No locks.");
+            return;
+        }
+        for lock in locks {
+            println!("{}", lock.replace('\n', " ").trim());
+        }
+    }
+
+    /// Interactive dependency-conflict prompt. Problems/solutions are printed
+    /// to stderr so JSON stdout stays clean.
+    pub fn choose_solution(
+        &self,
+        problem: &ResolverProblem,
+        allowed: bool,
+    ) -> Result<Option<usize>> {
+        eprintln!("Dependency problem:");
+        eprintln!("  {}", problem.description);
+        for line in problem
+            .details
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+        {
+            eprintln!("  {line}");
+        }
+        if !problem.solutions.is_empty() {
+            eprintln!("Solutions:");
+            for (index, solution) in problem.solutions.iter().enumerate() {
+                eprintln!("  {}) {}", index + 1, solution.description);
+                for line in solution
+                    .details
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                {
+                    eprintln!("     {line}");
+                }
+            }
+            eprintln!("  c) cancel");
+        }
+
+        if !allowed || problem.solutions.is_empty() {
+            eprintln!(
+                "Dependency resolution aborted. Use --force-resolution, adjust locks, \
+                 or run interactively to choose a solution."
+            );
+            return Ok(None);
+        }
+
+        loop {
+            eprint!("Choose solution [1-{} / c]: ", problem.solutions.len());
+            io::stderr().flush()?;
+
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line)? == 0 {
+                return Ok(None);
+            }
+
+            let choice = line.trim().to_ascii_lowercase();
+            if matches!(choice.as_str(), "c" | "cancel" | "q") {
+                return Ok(None);
+            }
+            if let Ok(number) = choice.parse::<usize>()
+                && number >= 1
+                && number <= problem.solutions.len()
+            {
+                return Ok(Some(number - 1));
+            }
+            eprintln!("Invalid choice.");
+        }
+    }
+
+    /// Ask for confirmation on an interactive terminal. Returns `false` when
+    /// stdin is not a terminal, which makes non-interactive invocations safe.
+    pub fn confirm(&self, prompt: &str) -> Result<bool> {
+        if !io::stdin().is_terminal() {
+            return Err(Error::Backend(
+                "refusing to commit without confirmation; pass --yes for non-interactive use"
+                    .into(),
+            ));
+        }
+
+        print!("{prompt}");
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        Ok(matches!(
+            line.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
+    }
+}
+
+impl EventSink for Printer {
+    fn emit(&mut self, event: &Event) {
+        if self.json {
+            return;
+        }
+
+        // A refresh shows its downloads in its own status line.
+        if let (Some(bar), Some(view)) = (&self.progress_bar, &mut self.refresh) {
+            match event {
+                Event::DownloadProgress {
+                    received, total, ..
+                } => {
+                    view.downloaded = Some((*received, *total));
+                    bar.set_message(view.message());
+                    return;
+                }
+                Event::DownloadFileStarted { .. } | Event::DownloadFileFinished { .. } => return,
+                _ => {}
+            }
+        }
+
+        match event {
+            Event::RefreshStarted { aliases } => self.refresh_started(aliases),
+            Event::Refreshed(repo) => self.refreshed(repo),
+            Event::DownloadFileStarted { name } => {
+                if !self.color {
+                    return;
+                }
+                self.active_downloads.push(name.clone());
+                self.add_download_row(name);
+            }
+            Event::DownloadFileFinished { name } => {
+                if !self.color {
+                    return;
+                }
+                if let Some(index) = self
+                    .active_downloads
+                    .iter()
+                    .rposition(|active| active == name)
+                {
+                    self.active_downloads.remove(index);
+                }
+                self.remove_download_row(name);
+            }
+            Event::DownloadProgress {
+                received, total, ..
+            } => {
+                if !self.color || *total == 0 {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Download) {
+                    self.finish_progress();
+                    let multi = MultiProgress::new();
+                    let bar =
+                        ProgressBar::with_draw_target(Some(*total), ProgressDrawTarget::hidden());
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.green} downloading [{bar:30.green/blue}] \
+                             {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    let bar = multi.add(bar);
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    self.progress_bar = Some(bar);
+                    self.download_multi = Some(multi);
+                    self.progress_kind = Some(ProgressKind::Download);
+                    let names = self.active_downloads.clone();
+                    for name in names {
+                        self.add_download_row(&name);
+                    }
+                }
+                if let Some(bar) = &self.progress_bar {
+                    bar.set_length((*total).max(*received));
+                    let position = (*received).max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            Event::InstallProgress {
+                percent,
+                current,
+                total,
+                name,
+            } => {
+                if !self.color {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Install) {
+                    self.finish_progress();
+                    let bar = ProgressBar::new((*total).max(1) as u64);
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} packages",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    self.progress_bar = Some(bar);
+                    self.progress_kind = Some(ProgressKind::Install);
+                }
+                if let Some(bar) = &self.progress_bar {
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    bar.set_length((*total).max(1) as u64);
+                    let position = if *percent >= 100 {
+                        *current as u64
+                    } else {
+                        current.saturating_sub(1) as u64
+                    };
+                    let position = position.max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            Event::RemoveProgress {
+                percent,
+                current,
+                total,
+                name,
+            } => {
+                if !self.color {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Remove) {
+                    self.finish_progress();
+                    let bar = ProgressBar::new((*total).max(1) as u64);
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} packages",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    self.progress_bar = Some(bar);
+                    self.progress_kind = Some(ProgressKind::Remove);
+                }
+                if let Some(bar) = &self.progress_bar {
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    bar.set_length((*total).max(1) as u64);
+                    let position = if *percent >= 100 {
+                        *current as u64
+                    } else {
+                        current.saturating_sub(1) as u64
+                    };
+                    let position = position.max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            _ => {
+                if self.verbose == 0 {
+                    return;
+                }
+                match event {
+                    Event::Committing {
+                        kind,
+                        name,
+                        version,
+                    } => eprintln!("{} {name} {version}...", capitalize(kind.verb())),
+                    Event::Committed { kind, name } => {
+                        eprintln!("{} {name} done.", capitalize(kind.verb()))
+                    }
+                    Event::RefreshStarted { .. }
+                    | Event::Refreshed(_)
+                    | Event::DownloadFileStarted { .. }
+                    | Event::DownloadFileFinished { .. }
+                    | Event::DownloadProgress { .. }
+                    | Event::InstallProgress { .. }
+                    | Event::RemoveProgress { .. } => {}
+                }
+            }
+        }
+    }
+}
+
+fn terminal_size() -> (usize, usize) {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    if ok == 0 && size.ws_col > 0 && size.ws_row > 0 {
+        return (size.ws_col as usize, size.ws_row as usize);
+    }
+    let width = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(80);
+    let height = std::env::var("LINES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(24);
+    (width, height)
+}
+
+struct PromptSession {
+    original: libc::termios,
+}
+
+impl PromptSession {
+    fn enter() -> io::Result<Self> {
+        let fd = libc::STDIN_FILENO;
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::BRKINT | libc::INPCK | libc::ISTRIP);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let session = Self { original };
+        print!("\x1b[?1000h\x1b[?1006h");
+        io::stdout().flush()?;
+        Ok(session)
+    }
+}
+
+impl Drop for PromptSession {
+    fn drop(&mut self) {
+        print!("\x1b[?1006l\x1b[?1000l");
+        let _ = io::stdout().flush();
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+enum InputEvent {
+    Char(char),
+    Enter,
+    Backspace,
+    Interrupt,
+    CursorPosition { row: usize },
+    MousePress { button: u8, y: usize },
+    MouseRelease,
+    Other,
+}
+
+enum ParseResult {
+    Event(InputEvent, usize),
+    Incomplete,
+    Invalid(usize),
+}
+
+struct InputReader {
+    pending: Vec<u8>,
+}
+
+impl InputReader {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn next_event(&mut self) -> io::Result<InputEvent> {
+        let mut buffer = [0u8; 64];
+        loop {
+            if self.pending.is_empty() {
+                let count = read_input(&mut buffer, -1)?;
+                if count == 0 {
+                    return Ok(InputEvent::Interrupt);
+                }
+                self.pending.extend_from_slice(&buffer[..count]);
+                continue;
+            }
+
+            match parse_event(&self.pending) {
+                ParseResult::Event(event, used) => {
+                    self.pending.drain(..used);
+                    return Ok(event);
+                }
+                ParseResult::Invalid(used) => {
+                    self.pending.drain(..used.max(1));
+                }
+                ParseResult::Incomplete => {
+                    let timeout = if self.pending.first() == Some(&0x1b) {
+                        30
+                    } else {
+                        -1
+                    };
+                    let count = read_input(&mut buffer, timeout)?;
+                    if count == 0 {
+                        if self.pending.first() == Some(&0x1b) {
+                            self.pending.remove(0);
+                            return Ok(InputEvent::Other);
+                        }
+                        self.pending.clear();
+                        continue;
+                    }
+                    self.pending.extend_from_slice(&buffer[..count]);
+                }
+            }
+        }
+    }
+}
+
+fn read_input(buffer: &mut [u8], timeout_ms: i32) -> io::Result<usize> {
+    let fd = libc::STDIN_FILENO;
+    loop {
+        if timeout_ms >= 0 {
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let result = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if result == 0 {
+                return Ok(0);
+            }
+        }
+
+        let count =
+            unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len()) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok(count as usize);
+    }
+}
+
+fn query_cursor_position(reader: &mut InputReader) -> Option<usize> {
+    print!("\x1b[6n");
+    let _ = io::stdout().flush();
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut buffer = [0u8; 64];
+    loop {
+        if let Some((start, end, row)) = find_cursor_report(&reader.pending) {
+            reader.pending.drain(start..end);
+            return Some(row);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let remaining = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+        match read_input(&mut buffer, remaining.max(1)) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => reader.pending.extend_from_slice(&buffer[..count]),
+        }
+    }
+}
+
+fn find_cursor_report(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        if bytes[index] == 0x1b && bytes[index + 1] == b'[' {
+            let row_start = index + 2;
+            let mut cursor = row_start;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > row_start && cursor < bytes.len() && bytes[cursor] == b';' {
+                let col_start = cursor + 1;
+                let mut col_end = col_start;
+                while col_end < bytes.len() && bytes[col_end].is_ascii_digit() {
+                    col_end += 1;
+                }
+                if col_end > col_start && col_end < bytes.len() && bytes[col_end] == b'R' {
+                    let row = std::str::from_utf8(&bytes[row_start..cursor])
+                        .ok()
+                        .and_then(|text| text.parse().ok())?;
+                    return Some((index, col_end + 1, row));
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+struct ClickTarget {
+    line_index: usize,
+    group: usize,
+    row_start: usize,
+}
+
+fn click_target_at(
+    lines: &[PlanLine],
+    prompt_row: usize,
+    click_y: usize,
+    width: usize,
+) -> Option<ClickTarget> {
+    let mut rows_below = 0usize;
+    for index in (0..lines.len()).rev() {
+        let line_rows = lines[index].rows(width);
+        let total = rows_below + line_rows;
+        if total < prompt_row {
+            let start = prompt_row - total;
+            let end = start + line_rows - 1;
+            if (start..=end).contains(&click_y)
+                && let Some(group) = lines[index].click_group
+            {
+                return Some(ClickTarget {
+                    line_index: index,
+                    group,
+                    row_start: start,
+                });
+            }
+        }
+        rows_below = total;
+    }
+    None
+}
+
+fn parse_event(bytes: &[u8]) -> ParseResult {
+    if bytes.is_empty() {
+        return ParseResult::Incomplete;
+    }
+
+    if bytes[0] != 0x1b {
+        let event = match bytes[0] {
+            3 => InputEvent::Interrupt,
+            b'\r' | b'\n' => InputEvent::Enter,
+            8 | 127 => InputEvent::Backspace,
+            byte if (32..=126).contains(&byte) => InputEvent::Char(byte as char),
+            _ => InputEvent::Other,
+        };
+        return ParseResult::Event(event, 1);
+    }
+
+    if bytes.len() < 2 {
+        return ParseResult::Incomplete;
+    }
+
+    match bytes[1] {
+        b'[' => parse_csi(bytes),
+        b'O' => {
+            if bytes.len() < 3 {
+                return ParseResult::Incomplete;
+            }
+            ParseResult::Event(InputEvent::Other, 3)
+        }
+        _ => ParseResult::Event(InputEvent::Other, 1),
+    }
+}
+
+fn parse_csi(bytes: &[u8]) -> ParseResult {
+    let mut end = 2;
+    while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+        end += 1;
+    }
+    if end >= bytes.len() {
+        return ParseResult::Incomplete;
+    }
+
+    let final_byte = bytes[end];
+    let sequence = &bytes[2..end];
+    let used = end + 1;
+
+    if (final_byte == b'M' || final_byte == b'm') && sequence.first() == Some(&b'<') {
+        let Ok(text) = std::str::from_utf8(&sequence[1..]) else {
+            return ParseResult::Invalid(used);
+        };
+        let numbers: Vec<u32> = text
+            .split(';')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        if numbers.len() < 3 {
+            return ParseResult::Invalid(used);
+        }
+        let event = if final_byte == b'M' {
+            InputEvent::MousePress {
+                button: numbers[0].min(u32::from(u8::MAX)) as u8,
+                y: numbers[2] as usize,
+            }
+        } else {
+            InputEvent::MouseRelease
+        };
+        return ParseResult::Event(event, used);
+    }
+
+    if final_byte == b'R'
+        && let Ok(text) = std::str::from_utf8(sequence)
+        && let Some(row) = text
+            .split(';')
+            .next()
+            .and_then(|part| part.parse::<usize>().ok())
+    {
+        return ParseResult::Event(InputEvent::CursorPosition { row }, used);
+    }
+
+    ParseResult::Event(InputEvent::Other, used)
+}
+
+fn plan_summary(plan: &TransactionPlan) -> String {
+    let installs = plan
+        .actions
+        .iter()
+        .filter(|action| action.kind == PlanActionKind::Install)
+        .count();
+    let upgrades = plan
+        .actions
+        .iter()
+        .filter(|action| action.kind == PlanActionKind::Upgrade)
+        .count();
+    let downgrades = plan
+        .actions
+        .iter()
+        .filter(|action| action.kind == PlanActionKind::Downgrade)
+        .count();
+    let reinstalls = plan
+        .actions
+        .iter()
+        .filter(|action| action.kind == PlanActionKind::Reinstall)
+        .count();
+    let removals = plan
+        .actions
+        .iter()
+        .filter(|action| action.kind == PlanActionKind::Remove)
+        .count();
+
+    let mut summary = Vec::new();
+    push_count(&mut summary, installs, "install", "installs");
+    push_count(&mut summary, upgrades, "upgrade", "upgrades");
+    push_count(&mut summary, downgrades, "downgrade", "downgrades");
+    push_count(&mut summary, reinstalls, "reinstall", "reinstalls");
+    push_count(&mut summary, removals, "removal", "removals");
+    summary.join(", ")
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            if index < widths.len() {
+                widths[index] = widths[index].max(cell.chars().count());
+            }
+        }
+    }
+
+    print_row(
+        &headers.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &widths,
+    );
+    print_row(
+        &widths
+            .iter()
+            .map(|width| "-".repeat(*width))
+            .collect::<Vec<_>>(),
+        &widths,
+    );
+    for row in rows {
+        print_row(row, &widths);
+    }
+}
+
+fn print_row(cells: &[String], widths: &[usize]) {
+    let mut line = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            line.push_str(" | ");
+        }
+        line.push_str(cell);
+        if index + 1 < cells.len() {
+            let padding = widths[index].saturating_sub(cell.chars().count());
+            line.push_str(&" ".repeat(padding));
+        }
+    }
+    println!("{}", line.trim_end());
+}
+
+fn push_count(parts: &mut Vec<String>, count: usize, singular: &str, plural: &str) {
+    if count > 0 {
+        parts.push(format!(
+            "{count} {}",
+            if count == 1 { singular } else { plural }
+        ));
+    }
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "Yes".into() } else { "No".into() }
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn human_signed_bytes(bytes: i64) -> String {
+    if bytes < 0 {
+        format!("-{}", human_bytes(bytes.unsigned_abs()))
+    } else {
+        human_bytes(bytes as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dependency_plan(count: usize) -> TransactionPlan {
+        let actions = (0..count)
+            .map(|index| PlanAction {
+                kind: PlanActionKind::Install,
+                name: format!("dep{index}"),
+                arch: "x86_64".to_string(),
+                repo: "repo-oss".to_string(),
+                version_before: None,
+                version_after: Some("1.0-1".to_string()),
+                requested: false,
+            })
+            .collect();
+        TransactionPlan {
+            id: "plan-1".to_string(),
+            actions,
+            download_bytes: 0,
+            install_bytes: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inline_plan_lines_collapse_and_expand_dependency_group() {
+        let printer = Printer::new(false, 0, false);
+        let plan = dependency_plan(15);
+        let summary = plan_summary(&plan);
+
+        let lines = printer.inline_plan_lines(&plan, &summary, &[false]);
+        assert!(lines.iter().any(|line| line.plain.contains("… and 3 more")));
+        assert!(lines.iter().any(|line| line.click_group == Some(0)));
+
+        let lines = printer.inline_plan_lines(&plan, &summary, &[true]);
+        assert!(!lines.iter().any(|line| line.plain.contains("more")));
+        assert!(lines.iter().any(|line| line.plain.contains("dep14")));
+    }
+
+    #[test]
+    fn maps_click_row_to_inline_expand_target() {
+        let lines = vec![
+            PlanLine::plain("header".into(), "header".into()),
+            PlanLine::clickable("… 3 more".into(), "… 3 more".into(), 0),
+            PlanLine::blank(),
+            PlanLine::plain("size".into(), "size".into()),
+        ];
+        let target = click_target_at(&lines, 10, 7, 80).expect("clicked row maps to line");
+        assert_eq!(target.line_index, 1);
+        assert_eq!(target.group, 0);
+        assert_eq!(target.row_start, 7);
+        assert!(click_target_at(&lines, 10, 8, 80).is_none());
+    }
+
+    #[test]
+    fn parses_sgr_mouse_and_cursor_report_events() {
+        let ParseResult::Event(InputEvent::MousePress { button, y }, used) =
+            parse_event(b"\x1b[<0;12;5M")
+        else {
+            panic!("expected mouse press");
+        };
+        assert_eq!(button, 0);
+        assert_eq!(y, 5);
+        assert_eq!(used, b"\x1b[<0;12;5M".len());
+
+        let ParseResult::Event(InputEvent::CursorPosition { row }, used) =
+            parse_event(b"\x1b[12;1R")
+        else {
+            panic!("expected cursor position");
+        };
+        assert_eq!(row, 12);
+        assert_eq!(used, b"\x1b[12;1R".len());
+    }
+}

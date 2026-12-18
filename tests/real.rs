@@ -389,7 +389,11 @@ fn real_clean_reports_a_cache_it_cannot_remove() {
 
     let output = run_saku_raw(&["--root", root.to_str().unwrap(), "clean"]);
     let denied = !output.status.success();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Root ignores directory permissions and may have removed the whole
+    // repository cache directory along with the file.
+    if dir.exists() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // Root ignores directory permissions, so only a normal user can see this.
     if !is_root() {

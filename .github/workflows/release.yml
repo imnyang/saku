@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Share the cargo target dir between cargo test and rpmbuild's %build,
+  # and keep it at a stable path so Swatinem/rust-cache can cache it.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,15 +29,22 @@ jobs:
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
       - name: Check that the tag matches Cargo.toml and the RPM spec
         run: |
           grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
           grep -Eq "^Version:[[:space:]]+${GITHUB_REF_NAME#v}$" packaging/saku.spec
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      - run: cargo test --locked --release
+      - name: Build the RPM
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p rpmbuild/SOURCES dist/release
+          git archive --format=tar.gz --prefix="saku-$version/" \
+            -o "rpmbuild/SOURCES/saku-$version.tar.gz" HEAD
+          rpmbuild -bb packaging/saku.spec --define "_topdir $PWD/rpmbuild"
+          cp rpmbuild/RPMS/x86_64/saku-*.rpm dist/release/
       - name: Create the archive
         run: |
-          mkdir -p dist/release
           install -Dm755 target/release/saku dist/bin/saku
           mkdir -p dist/share/man/man1 dist/share/bash-completion/completions \
             dist/share/zsh/site-functions dist/share/fish/vendor_completions.d
@@ -43,14 +55,6 @@ jobs:
           cp LICENSE dist/
           tar -czf dist/release/saku-x86_64.tar.gz --owner=0 --group=0 -C dist LICENSE bin share
           (cd dist/release && sha256sum saku-x86_64.tar.gz > saku-x86_64.tar.gz.sha256)
-      - name: Build the RPM
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          mkdir -p rpmbuild/SOURCES
-          git archive --format=tar.gz --prefix="saku-$version/" \
-            -o "rpmbuild/SOURCES/saku-$version.tar.gz" HEAD
-          rpmbuild -bb packaging/saku.spec --define "_topdir $PWD/rpmbuild"
-          cp rpmbuild/RPMS/x86_64/saku-*.rpm dist/release/
       - uses: actions/upload-artifact@v7
         with:
           name: release

@@ -25,7 +25,7 @@ JSON output, capability resolution, locks, and real libzypp transactions.
 cargo build --release --locked
 
 %install
-install -Dm755 target/release/saku %{buildroot}%{_bindir}/saku
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/saku" %{buildroot}%{_bindir}/saku
 install -d %{buildroot}%{_datadir}/bash-completion/completions
 %{buildroot}%{_bindir}/saku completions bash > %{buildroot}%{_datadir}/bash-completion/completions/saku
 install -d %{buildroot}%{_datadir}/zsh/site-functions
@@ -41,7 +41,8 @@ install -d %{buildroot}%{_mandir}/man1
 %{_datadir}/bash-completion/completions/saku
 %{_datadir}/zsh/site-functions/_saku
 %{_datadir}/fish/vendor_completions.d/saku.fish
-%{_mandir}/man1/saku.1
+# brp-compress compresses man pages to .gz during rpmbuild.
+%{_mandir}/man1/saku.1*
 
 %changelog
 * Fri Dec 11 2026 imnyang <imnyang@example.com> - 0.1.0-0

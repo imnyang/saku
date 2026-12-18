@@ -2,6 +2,12 @@
 
 A package manager for openSUSE, built on libzypp.
 
+> [!WARNING]
+> saku is an experimental project under active development. Use it at your own risk.
+> It performs real system package transactions through libzypp and may contain bugs,
+> including ones that could leave packages in a broken state. Prefer testing it in a
+> container or virtual machine first, and keep `zypper` available as a fallback.
+
 saku uses the same repositories, package database, locks and dependency solver as zypper, so there is
 nothing to migrate and you can switch between the two at any time. Downloading and terminal output
 are rewritten in Rust.
@@ -69,7 +75,7 @@ curl -fsSL https://imnya.ng/saku.sh | sh
 
 This installs the latest release to `/usr/local`, including the man page and completions for bash, zsh
 and fish. Set `PREFIX` to install somewhere else, or `VERSION` to pick a release. To remove saku, run
-`./install.sh --uninstall`.
+`./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 

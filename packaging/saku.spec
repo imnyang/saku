@@ -28,6 +28,10 @@ cargo build --release --locked
 install -Dm755 target/release/saku %{buildroot}%{_bindir}/saku
 install -d %{buildroot}%{_datadir}/bash-completion/completions
 %{buildroot}%{_bindir}/saku completions bash > %{buildroot}%{_datadir}/bash-completion/completions/saku
+install -d %{buildroot}%{_datadir}/zsh/site-functions
+%{buildroot}%{_bindir}/saku completions zsh > %{buildroot}%{_datadir}/zsh/site-functions/_saku
+install -d %{buildroot}%{_datadir}/fish/vendor_completions.d
+%{buildroot}%{_bindir}/saku completions fish > %{buildroot}%{_datadir}/fish/vendor_completions.d/saku.fish
 install -d %{buildroot}%{_mandir}/man1
 %{buildroot}%{_bindir}/saku man > %{buildroot}%{_mandir}/man1/saku.1
 
@@ -35,6 +39,8 @@ install -d %{buildroot}%{_mandir}/man1
 %license LICENSE
 %{_bindir}/saku
 %{_datadir}/bash-completion/completions/saku
+%{_datadir}/zsh/site-functions/_saku
+%{_datadir}/fish/vendor_completions.d/saku.fish
 %{_mandir}/man1/saku.1
 
 %changelog

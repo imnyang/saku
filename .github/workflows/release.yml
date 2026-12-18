@@ -20,14 +20,17 @@ jobs:
           # The image may be older than the repositories; avoid a partial upgrade.
           zypper -n dup --no-recommends
           zypper -n install --no-recommends \
-            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
       - uses: actions/checkout@v7
-      - name: Check that the tag matches Cargo.toml
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Check that the tag matches Cargo.toml and the RPM spec
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          grep -Eq "^Version:[[:space:]]+${GITHUB_REF_NAME#v}$" packaging/saku.spec
       - run: cargo test --locked
       - run: cargo build --locked --release
       - name: Create the archive
         run: |
+          mkdir -p dist/release
           install -Dm755 target/release/saku dist/bin/saku
           mkdir -p dist/share/man/man1 dist/share/bash-completion/completions \
             dist/share/zsh/site-functions dist/share/fish/vendor_completions.d
@@ -36,12 +39,20 @@ jobs:
           dist/bin/saku completions zsh > dist/share/zsh/site-functions/_saku
           dist/bin/saku completions fish > dist/share/fish/vendor_completions.d/saku.fish
           cp LICENSE dist/
-          tar -czf saku-x86_64.tar.gz --owner=0 --group=0 -C dist LICENSE bin share
-          sha256sum saku-x86_64.tar.gz > saku-x86_64.tar.gz.sha256
+          tar -czf dist/release/saku-x86_64.tar.gz --owner=0 --group=0 -C dist LICENSE bin share
+          (cd dist/release && sha256sum saku-x86_64.tar.gz > saku-x86_64.tar.gz.sha256)
+      - name: Build the RPM
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p rpmbuild/SOURCES
+          git archive --format=tar.gz --prefix="saku-$version/" \
+            -o "rpmbuild/SOURCES/saku-$version.tar.gz" HEAD
+          rpmbuild -bb packaging/saku.spec --define "_topdir $PWD/rpmbuild"
+          cp rpmbuild/RPMS/x86_64/saku-*.rpm dist/release/
       - uses: actions/upload-artifact@v7
         with:
           name: release
-          path: saku-x86_64.tar.gz*
+          path: dist/release/*
           if-no-files-found: error
 
   publish:
@@ -53,7 +64,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes saku-x86_64.tar.gz*
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes release/*
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

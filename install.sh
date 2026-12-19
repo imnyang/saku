@@ -3,7 +3,7 @@
 #
 #   ./install.sh                  install to /usr/local
 #   PREFIX=/usr ./install.sh      install somewhere else
-#   VERSION=0.1.1 ./install.sh    install a certain version
+#   VERSION=0.2.0 ./install.sh    install a certain version
 #   ./install.sh --uninstall      remove it again (same PREFIX)
 set -eu
 

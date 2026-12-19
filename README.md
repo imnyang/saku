@@ -27,7 +27,7 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.1.1 and only tested on Tumbleweed.
+This is version 0.2.0 and only tested on Tumbleweed.
 
 ## Benchmarks
 

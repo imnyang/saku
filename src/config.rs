@@ -10,10 +10,11 @@ pub struct Config {
     pub root: PathBuf,
     pub repos_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub gpg_auto_import_keys: bool,
 }
 
 impl Config {
-    pub fn resolve(root_override: Option<PathBuf>) -> Self {
+    pub fn resolve(root_override: Option<PathBuf>, gpg_auto_import_keys: bool) -> Self {
         let root = root_override.unwrap_or_else(|| PathBuf::from("/"));
 
         let repos_dir = env::var_os("SAKU_REPOS_DIR")
@@ -28,6 +29,7 @@ impl Config {
             root,
             repos_dir,
             cache_dir,
+            gpg_auto_import_keys,
         }
     }
 }

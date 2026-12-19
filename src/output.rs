@@ -6,8 +6,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::backend::{
-    CleanReport, CommitReport, Event, EventSink, Package, PlanAction, PlanActionKind,
-    RefreshReport, Repo, RepoRefresh, ResolverProblem, TransactionPlan,
+    CleanReport, CommitReport, Event, EventSink, KeyTrust, Package, PlanAction, PlanActionKind,
+    RefreshReport, Repo, RepoRefresh, ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::error::{Error, Result};
 
@@ -923,6 +923,78 @@ impl Printer {
         }
     }
 
+    /// Ask the user to reject, temporarily trust, or always trust a new
+    /// signing key. Prompts go to stderr so `--json` stdout stays clean.
+    pub fn prompt_key_trust(&self, key: &SigningKey) -> KeyTrust {
+        let allow_temporary = key.allow_temporary;
+        if self.json || !io::stdin().is_terminal() {
+            eprintln!(
+                "Signing key '{}' ({}) is not trusted; pass --gpg-auto-import-keys to import it automatically.",
+                key.name, key.fingerprint
+            );
+            return KeyTrust::Reject;
+        }
+
+        let mut text = String::new();
+        text.push_str("New repository or package signing key received:\n\n");
+        if let Some(repo) = &key.repo {
+            text.push_str(&format!("  Repository:      {}\n", repo.label()));
+        }
+        if !key.fingerprint.is_empty() {
+            text.push_str(&format!(
+                "  Key Fingerprint: {}\n",
+                group_fingerprint(&key.fingerprint)
+            ));
+        }
+        if !key.name.is_empty() {
+            text.push_str(&format!("  Key Name:        {}\n", key.name));
+        }
+        if !key.algorithm.is_empty() {
+            text.push_str(&format!("  Key Algorithm:   {}\n", key.algorithm));
+        }
+        if !key.created.is_empty() {
+            text.push_str(&format!("  Key Created:     {}\n", key.created));
+        }
+        if !key.expires.is_empty() {
+            text.push_str(&format!("  Key Expires:     {}\n", key.expires));
+        }
+        if !key.rpm_name.is_empty() {
+            text.push_str(&format!("  Rpm Name:        {}\n", key.rpm_name));
+        }
+        text.push_str("\nA GPG key is identified by its fingerprint, not its name. ");
+        text.push_str("Only trust keys you can verify with the repository provider.\n\n");
+
+        let prompt = if allow_temporary {
+            "Do you want to reject the key, trust temporarily, or trust always? [r/t/a] "
+        } else {
+            "Do you want to reject the key, or trust always? [r/a] "
+        };
+
+        let ask = || -> KeyTrust {
+            let mut err = io::stderr();
+            let _ = write!(err, "{text}");
+            loop {
+                let _ = write!(err, "{prompt}");
+                let _ = err.flush();
+
+                let mut line = String::new();
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) | Err(_) => return KeyTrust::Reject,
+                    Ok(_) => {}
+                }
+                if let Some(choice) = parse_key_choice(&line, allow_temporary) {
+                    return choice;
+                }
+                let _ = writeln!(err, "Invalid choice.");
+            }
+        };
+
+        match &self.progress_bar {
+            Some(bar) => bar.suspend(ask),
+            None => ask(),
+        }
+    }
+
     /// Ask for confirmation on an interactive terminal. Returns `false` when
     /// stdin is not a terminal, which makes non-interactive invocations safe.
     pub fn confirm(&self, prompt: &str) -> Result<bool> {
@@ -946,6 +1018,10 @@ impl Printer {
 }
 
 impl EventSink for Printer {
+    fn ask_key_trust(&mut self, key: &SigningKey) -> KeyTrust {
+        self.prompt_key_trust(key)
+    }
+
     fn emit(&mut self, event: &Event) {
         if self.json {
             return;
@@ -1131,6 +1207,24 @@ impl EventSink for Printer {
             }
         }
     }
+}
+
+fn parse_key_choice(input: &str, allow_temporary: bool) -> Option<KeyTrust> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "r" | "reject" | "n" | "no" => Some(KeyTrust::Reject),
+        "t" | "temp" | "temporary" | "once" if allow_temporary => Some(KeyTrust::Temporarily),
+        "a" | "always" | "import" | "y" | "yes" => Some(KeyTrust::Always),
+        _ => None,
+    }
+}
+
+fn group_fingerprint(fingerprint: &str) -> String {
+    fingerprint
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn terminal_size() -> (usize, usize) {
@@ -1616,6 +1710,30 @@ mod tests {
         let lines = printer.inline_plan_lines(&plan, &summary, &[true]);
         assert!(!lines.iter().any(|line| line.plain.contains("more")));
         assert!(lines.iter().any(|line| line.plain.contains("dep14")));
+    }
+
+    #[test]
+    fn parses_signing_key_choices() {
+        assert_eq!(parse_key_choice("r", true), Some(KeyTrust::Reject));
+        assert_eq!(parse_key_choice("reject", true), Some(KeyTrust::Reject));
+        assert_eq!(parse_key_choice("t", true), Some(KeyTrust::Temporarily));
+        assert_eq!(
+            parse_key_choice("temporary", true),
+            Some(KeyTrust::Temporarily)
+        );
+        assert_eq!(parse_key_choice("a", true), Some(KeyTrust::Always));
+        assert_eq!(parse_key_choice("always", true), Some(KeyTrust::Always));
+        assert_eq!(parse_key_choice(" t ", true), Some(KeyTrust::Temporarily));
+        assert_eq!(parse_key_choice("t", false), None);
+        assert_eq!(parse_key_choice("a", false), Some(KeyTrust::Always));
+        assert_eq!(parse_key_choice("", true), None);
+        assert_eq!(parse_key_choice("maybe", true), None);
+    }
+
+    #[test]
+    fn groups_key_fingerprints() {
+        assert_eq!(group_fingerprint("ABCDEF01"), "ABCD EF01");
+        assert_eq!(group_fingerprint("ABCDEF"), "ABCD EF");
     }
 
     #[test]

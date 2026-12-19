@@ -47,6 +47,63 @@ pub trait ConflictResolver {
     fn choose(&mut self, problem: &ResolverProblem) -> Result<Option<usize>>;
 }
 
+/// An unknown repository or package signing key presented to the user.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SigningKey {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub algorithm: String,
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub expires: String,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default)]
+    pub rpm_name: String,
+    #[serde(default)]
+    pub repo: Option<KeyRepo>,
+    /// False when the caller cannot accept temporary trust (package keys).
+    #[serde(default)]
+    pub allow_temporary: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KeyRepo {
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+impl KeyRepo {
+    pub fn label(&self) -> String {
+        if self.name.is_empty() || self.name == self.alias {
+            self.alias.clone()
+        } else if self.alias.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} ({})", self.alias, self.name)
+        }
+    }
+}
+
+/// The user's decision about trusting a signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyTrust {
+    #[default]
+    Reject,
+    Temporarily,
+    Always,
+}
+
 /// Used when no interactive terminal is available.
 pub struct AbortResolver;
 
@@ -371,4 +428,10 @@ pub enum Event {
 /// stdout, so that `--json` output stays clean.
 pub trait EventSink {
     fn emit(&mut self, event: &Event);
+
+    /// Ask whether to trust a previously unseen signing key. Non-interactive
+    /// sinks reject by default.
+    fn ask_key_trust(&mut self, _key: &SigningKey) -> KeyTrust {
+        KeyTrust::Reject
+    }
 }

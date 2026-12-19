@@ -29,7 +29,7 @@ pub fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
 
-    let config = Config::resolve(cli.root.clone());
+    let config = Config::resolve(cli.root.clone(), cli.gpg_auto_import_keys);
     let backend = backend::create(&config)?;
     let mut printer = Printer::new(cli.json, cli.verbose, cli.details);
 

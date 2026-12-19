@@ -35,9 +35,15 @@ typedef void (*saku_progress_cb)(int kind, const char* json, void* userdata);
  */
 typedef int (*saku_problem_cb)(const char* problem_json, void* userdata);
 
+/*
+ * Signing-key callback. Receives a JSON key document and returns
+ * 0 (reject), 1 (trust temporarily) or 2 (trust and import).
+ */
+typedef int (*saku_key_cb)(const char* key_json, void* userdata);
+
 const char* saku_bridge_version(void);
 
-saku_ctx* saku_open(const char* root, char** error_out);
+saku_ctx* saku_open(const char* root, int gpg_auto_import_keys, char** error_out);
 void saku_close(saku_ctx* ctx);
 
 char* saku_repos(saku_ctx* ctx, char** error_out);
@@ -74,10 +80,16 @@ char* saku_refresh_metadata(saku_ctx* ctx,
                             const char* alias,
                             const char* staged,
                             int force,
+                            saku_key_cb key_callback,
+                            void* key_userdata,
                             char** error_out);
 
 /* Builds the solv cache if needed, loads the repository, counts its packages. */
-char* saku_load_repo(saku_ctx* ctx, const char* alias, char** error_out);
+char* saku_load_repo(saku_ctx* ctx,
+                     const char* alias,
+                     saku_key_cb key_callback,
+                     void* key_userdata,
+                     char** error_out);
 
 /*
  * Builds the solv cache of one repository if needed. Works without a context
@@ -120,6 +132,8 @@ char* saku_commit(saku_ctx* ctx,
                   int dry_run,
                   int download_only,
                   const char* download_mode,
+                  saku_key_cb key_callback,
+                  void* key_userdata,
                   saku_progress_cb callback,
                   void* userdata,
                   char** error_out);

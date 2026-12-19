@@ -123,8 +123,9 @@ rest.
 ## Differences from zypper
 
 - Repositories are not refreshed automatically. Run `saku refresh` before installing or upgrading.
-- **Unknown repository signing keys are trusted without asking**, where zypper would prompt. Only add
-  repositories you trust.
+- Unknown repository and package signing keys are not trusted silently: `saku` asks whether to
+  reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to
+  trust and import new keys automatically in scripts.
 - The transaction plan does not list packages that disappear because another package replaces them.
 - There is no `--repo`, `--from`, XML output, shell mode or support for zypper plugins.
 

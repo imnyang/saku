@@ -72,6 +72,9 @@ void IWantIt();
 
 namespace {
 std::string json_escape(const std::string& value);
+std::string key_request_json(const zypp::PublicKey& key,
+                             const zypp::KeyContext& context,
+                             bool allow_temporary);
 }
 
 namespace saku_detail {
@@ -102,6 +105,71 @@ struct ProgressBridge {
         if (callback != nullptr) {
             callback(kind, json.c_str(), userdata);
         }
+    }
+};
+
+struct KeyRingBridge {
+    bool auto_import_keys = false;
+    bool rejected = false;
+    saku_key_cb callback = nullptr;
+    void* userdata = nullptr;
+    std::mutex mutex;
+
+    zypp::KeyRingReport::KeyTrust answer(const std::string& json, bool allow_temporary) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto_import_keys) {
+            return zypp::KeyRingReport::KEY_TRUST_AND_IMPORT;
+        }
+        if (callback == nullptr) {
+            rejected = true;
+            return zypp::KeyRingReport::KEY_DONT_TRUST;
+        }
+        switch (callback(json.c_str(), userdata)) {
+        case 1:
+            if (allow_temporary) {
+                return zypp::KeyRingReport::KEY_TRUST_TEMPORARILY;
+            }
+            break;
+        case 2:
+            return zypp::KeyRingReport::KEY_TRUST_AND_IMPORT;
+        default:
+            break;
+        }
+        rejected = true;
+        return zypp::KeyRingReport::KEY_DONT_TRUST;
+    }
+
+    bool rejection_seen() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return rejected;
+    }
+};
+
+struct KeyRingReceiver : public zypp::callback::ReceiveReport<zypp::KeyRingReport> {
+    KeyRingBridge* bridge = nullptr;
+
+    zypp::KeyRingReport::KeyTrust askUserToAcceptKey(
+        const zypp::PublicKey& key, const zypp::KeyContext& context) override {
+        if (bridge == nullptr) {
+            return zypp::KeyRingReport::KEY_DONT_TRUST;
+        }
+        return bridge->answer(key_request_json(key, context, true), true);
+    }
+
+    void report(const zypp::callback::UserData& data) override {
+        if (data.type() != zypp::ContentType(zypp::KeyRingReport::ACCEPT_PACKAGE_KEY_REQUEST)) {
+            return;
+        }
+        if (!data.hasvalue("PublicKey") || !data.hasvalue("KeyContext")) {
+            return;
+        }
+        const zypp::PublicKey& key = data.get<zypp::PublicKey>("PublicKey");
+        const zypp::KeyContext& context = data.get<zypp::KeyContext>("KeyContext");
+        const zypp::KeyRingReport::KeyTrust trust =
+            bridge != nullptr
+                ? bridge->answer(key_request_json(key, context, false), false)
+                : zypp::KeyRingReport::KEY_DONT_TRUST;
+        data.set("TrustKey", trust == zypp::KeyRingReport::KEY_TRUST_AND_IMPORT);
     }
 };
 
@@ -287,6 +355,8 @@ struct saku_ctx {
     zypp::ZYpp::Ptr zypp;
     std::unique_ptr<zypp::RepoManager> repo_manager;
     saku_detail::ProgressBridge progress;
+    saku_detail::KeyRingBridge key_bridge;
+    saku_detail::KeyRingReceiver key_receiver;
     saku_detail::PreloadReceiver preload_receiver;
     saku_detail::InstallReceiver install_receiver;
     saku_detail::RemoveReceiver remove_receiver;
@@ -438,6 +508,31 @@ std::string safe_repo_url(const zypp::RepoInfo& info) {
     } catch (...) {
         return std::string();
     }
+}
+
+std::string key_request_json(const zypp::PublicKey& key,
+                             const zypp::KeyContext& context,
+                             bool allow_temporary) {
+    std::ostringstream out;
+    out << "{\"id\":" << json_escape(key.id())
+        << ",\"name\":" << json_escape(key.name())
+        << ",\"fingerprint\":" << json_escape(key.fingerprint())
+        << ",\"algorithm\":" << json_escape(key.algoName())
+        << ",\"created\":" << json_escape(key.created().asString())
+        << ",\"expires\":" << json_escape(key.expiresAsString())
+        << ",\"expired\":" << json_bool(key.expired())
+        << ",\"rpm_name\":" << json_escape(key.rpmName())
+        << ",\"repo\":";
+    if (context.empty()) {
+        out << "null";
+    } else {
+        const zypp::RepoInfo info = context.repoInfo();
+        out << "{\"alias\":" << json_escape(info.alias())
+            << ",\"name\":" << json_escape(info.name())
+            << ",\"url\":" << json_escape(safe_repo_url(info)) << "}";
+    }
+    out << ",\"allow_temporary\":" << json_bool(allow_temporary) << "}";
+    return out.str();
 }
 
 std::string safe_repo_gpgkey(const zypp::RepoInfo& info) {
@@ -873,8 +968,8 @@ std::string download_settings_json(const saku_ctx& ctx) {
 
 /// Refresh from a local directory that mirrors the repository. Only the
 /// location differs, so libzypp applies the repository's own gpg settings.
-bool refresh_from_staging(zypp::RepoManager& manager, const zypp::RepoInfo& repo,
-                          const std::string& directory) {
+bool refresh_from_staging(saku_ctx& ctx, zypp::RepoManager& manager,
+                          const zypp::RepoInfo& repo, const std::string& directory) {
     try {
         zypp::RepoInfo staged(repo);
         staged.setBaseUrl(zypp::Pathname(directory).asDirUrl());
@@ -893,6 +988,11 @@ bool refresh_from_staging(zypp::RepoManager& manager, const zypp::RepoInfo& repo
         manager.refreshMetadata(staged, zypp::RepoManager::RefreshForced);
         return true;
     } catch (const zypp::Exception&) {
+        // Do not retry over the network when the user rejected the key: that
+        // would ask the same question again.
+        if (ctx.key_bridge.rejection_seen()) {
+            throw;
+        }
         return false;
     }
 }
@@ -1331,6 +1431,25 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
     return plan_json(ctx, ctx.pending_transaction, ctx.pending_plan_id, requested_names, warnings);
 }
 
+struct ScopedKeyCallback {
+    saku_detail::KeyRingBridge& bridge;
+
+    ScopedKeyCallback(saku_detail::KeyRingBridge& bridge_r, saku_key_cb callback,
+                      void* userdata)
+        : bridge(bridge_r) {
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.callback = callback;
+        bridge.userdata = userdata;
+        bridge.rejected = false;
+    }
+
+    ~ScopedKeyCallback() {
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.callback = nullptr;
+        bridge.userdata = nullptr;
+    }
+};
+
 } // namespace
 
 extern "C" {
@@ -1339,12 +1458,13 @@ const char* saku_bridge_version(void) {
     return "0.2.0";
 }
 
-saku_ctx* saku_open(const char* root, char** error_out) {
+saku_ctx* saku_open(const char* root, int gpg_auto_import_keys, char** error_out) {
     clear_error(error_out);
 
     try {
         auto ctx = std::make_unique<saku_ctx>();
         ctx->root = (root != nullptr && *root != '\0') ? root : "/";
+        ctx->key_bridge.auto_import_keys = gpg_auto_import_keys != 0;
         const auto start = Clock::now();
         zypp::ZConfig::instance().announceSystemRoot(zypp::Pathname(ctx->root));
 
@@ -1356,10 +1476,11 @@ saku_ctx* saku_open(const char* root, char** error_out) {
         static_cast<void>(zypp::Target::distributionFlavor(zypp::Pathname(ctx->root)));
         static_cast<void>(zypp::Target::anonymousUniqueId(zypp::Pathname(ctx->root)));
 
-        zypp::KeyRing::setDefaultAccept(zypp::KeyRing::TRUST_AND_IMPORT_KEY);
         ctx->zypp = zypp::ZYppFactory::instance().getZYpp();
         ctx->repo_manager = std::make_unique<zypp::RepoManager>(
             zypp::RepoManagerOptions(zypp::Pathname(ctx->root)));
+        ctx->key_receiver.bridge = &ctx->key_bridge;
+        ctx->key_receiver.connect();
         ctx->preload_receiver.bridge = &ctx->progress;
         ctx->install_receiver.bridge = &ctx->progress;
         ctx->remove_receiver.bridge = &ctx->progress;
@@ -1496,12 +1617,14 @@ char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t ali
 }
 
 char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged, int force,
+                            saku_key_cb key_callback, void* key_userdata,
                             char** error_out) {
     return guarded(error_out, [&]() {
         const auto start = Clock::now();
+        ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = *ctx->repo_manager;
         const zypp::RepoInfo repo = refresh_targets(*ctx, &alias, 1).front();
-        if (staged == nullptr || !refresh_from_staging(manager, repo, staged)) {
+        if (staged == nullptr || !refresh_from_staging(*ctx, manager, repo, staged)) {
             manager.refreshMetadata(repo, force != 0
                                               ? zypp::RepoManager::RefreshForced
                                               : zypp::RepoManager::RefreshIfNeededIgnoreDelay);
@@ -1511,9 +1634,11 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
     });
 }
 
-char* saku_load_repo(saku_ctx* ctx, const char* alias, char** error_out) {
+char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
+                     void* key_userdata, char** error_out) {
     return guarded(error_out, [&]() {
         const auto start = Clock::now();
+        ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = *ctx->repo_manager;
         const zypp::RepoInfo repo = refresh_targets(*ctx, &alias, 1).front();
         manager.buildCache(repo, zypp::RepoManager::BuildIfNeeded);
@@ -1736,8 +1861,8 @@ char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
 }
 
 char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_only,
-                  const char* download_mode, saku_progress_cb callback, void* userdata,
-                  char** error_out) {
+                  const char* download_mode, saku_key_cb key_callback, void* key_userdata,
+                  saku_progress_cb callback, void* userdata, char** error_out) {
     (void)callback;
     (void)userdata;
 
@@ -1746,6 +1871,7 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         if (requested.empty() || requested != ctx->pending_plan_id) {
             throw zypp::Exception("transaction plan not found: " + requested);
         }
+        ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
 
         const size_t actions = ctx->pending_transaction.actionSize();
         const unsigned long download_bytes = ctx->pending_download_bytes;

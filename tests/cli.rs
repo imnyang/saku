@@ -46,6 +46,15 @@ fn repos_json_lists_seeded_repositories() {
 }
 
 #[test]
+fn gpg_auto_import_keys_option_is_global() {
+    let before = saku(&["--json", "--gpg-auto-import-keys", "repos"]);
+    assert!(before["repos"].is_array());
+
+    let after = saku(&["--json", "repos", "--gpg-auto-import-keys"]);
+    assert!(after["repos"].is_array());
+}
+
+#[test]
 fn repos_export_writes_zypper_style_repo_file() {
     let target = std::env::temp_dir().join(format!("saku-export-test-{}.repo", std::process::id()));
     let value = saku(&["--json", "repos", "--export", target.to_str().unwrap()]);

@@ -21,9 +21,9 @@ use crate::error::{Error, Result};
 /// The libzypp operations a refresh needs, one repository at a time.
 pub trait RepoImporter {
     /// Verify and import new metadata, from `staged` or else from the network.
-    fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()>;
+    fn import(&self, alias: &str, staged: Option<&Path>, sink: &mut dyn EventSink) -> Result<()>;
     /// Load the repository, returning its number of packages.
-    fn load(&self, alias: &str) -> Result<usize>;
+    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<usize>;
     /// A process that builds the solv cache ahead of `load`. If it fails,
     /// `load` builds the cache and reports the problem.
     fn cache_builder(&self, alias: &str) -> Option<Command>;
@@ -93,7 +93,7 @@ pub fn run(
                 (index, staged)
             }
             Some(Step::CacheBuilt(index)) => {
-                let loaded = importer.load(&repos[index].0);
+                let loaded = importer.load(&repos[index].0, sink);
                 finish(
                     &mut results[index],
                     &repos[index].0,
@@ -118,11 +118,15 @@ pub fn run(
                     .and_then(|file| file.set_modified(std::time::SystemTime::now()));
                 Ok(())
             }
-            Staged::Ready(dir) => importer.import(alias, Some(dir.path())),
-            Staged::Skipped(reason) => importer.import(alias, None).map_err(|err| match reason {
-                Some(reason) => Error::Backend(format!("{} ({reason})", describe(&err))),
-                None => err,
-            }),
+            Staged::Ready(dir) => importer.import(alias, Some(dir.path()), sink),
+            Staged::Skipped(reason) => {
+                importer
+                    .import(alias, None, sink)
+                    .map_err(|err| match reason {
+                        Some(reason) => Error::Backend(format!("{} ({reason})", describe(&err))),
+                        None => err,
+                    })
+            }
         };
         if let Err(err) = imported {
             finish(&mut results[index], alias, false, Err(err), sink);
@@ -204,7 +208,12 @@ mod tests {
     struct FakeImporter(RefCell<Vec<String>>);
 
     impl RepoImporter for FakeImporter {
-        fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()> {
+        fn import(
+            &self,
+            alias: &str,
+            staged: Option<&Path>,
+            _sink: &mut dyn EventSink,
+        ) -> Result<()> {
             assert!(staged.is_none());
             self.0.borrow_mut().push(alias.to_string());
             match alias {
@@ -212,7 +221,7 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn load(&self, _alias: &str) -> Result<usize> {
+        fn load(&self, _alias: &str, _sink: &mut dyn EventSink) -> Result<usize> {
             Ok(7)
         }
         fn cache_builder(&self, alias: &str) -> Option<Command> {

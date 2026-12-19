@@ -28,6 +28,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub details: bool,
 
+    /// Automatically trust and import new repository signing keys
+    #[arg(long = "gpg-auto-import-keys", global = true)]
+    pub gpg_auto_import_keys: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }

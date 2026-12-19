@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use crate::backend::refresh::{self, RepoImporter};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, Package, PackageFilter, PackageKind, PlanActionGroup,
-    PlanRequest, RefreshReport, Repo, ResolverProblem, TransactionPlan,
+    DownloadMode, Event, EventSink, KeyTrust, Package, PackageFilter, PackageKind, PlanActionGroup,
+    PlanRequest, RefreshReport, Repo, ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::config::Config;
 use crate::download::metadata::RepoSet;
@@ -28,11 +28,18 @@ type ProgressCallback =
 type ProblemCallback =
     Option<unsafe extern "C" fn(json: *const c_char, userdata: *mut c_void) -> c_int>;
 
+type KeyCallback =
+    Option<unsafe extern "C" fn(json: *const c_char, userdata: *mut c_void) -> c_int>;
+
 // Keep this block in sync with bridge/include/saku_zypp.h.
 unsafe extern "C" {
     fn saku_bridge_version() -> *const c_char;
 
-    fn saku_open(root: *const c_char, error_out: *mut *mut c_char) -> *mut SakuCtx;
+    fn saku_open(
+        root: *const c_char,
+        gpg_auto_import_keys: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut SakuCtx;
     fn saku_close(ctx: *mut SakuCtx);
 
     fn saku_repos(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
@@ -64,11 +71,15 @@ unsafe extern "C" {
         alias: *const c_char,
         staged: *const c_char,
         force: c_int,
+        key_callback: KeyCallback,
+        key_userdata: *mut c_void,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_load_repo(
         ctx: *mut SakuCtx,
         alias: *const c_char,
+        key_callback: KeyCallback,
+        key_userdata: *mut c_void,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_build_cache(
@@ -124,6 +135,8 @@ unsafe extern "C" {
         dry_run: c_int,
         download_only: c_int,
         download_mode: *const c_char,
+        key_callback: KeyCallback,
+        key_userdata: *mut c_void,
         callback: ProgressCallback,
         userdata: *mut c_void,
         error_out: *mut *mut c_char,
@@ -175,7 +188,13 @@ impl ZyppBackend {
     pub fn open(config: &Config) -> Result<Self> {
         let root = cstring(&config.root.to_string_lossy())?;
         let mut error = ptr::null_mut();
-        let ctx = unsafe { saku_open(root.as_ptr(), &mut error) };
+        let ctx = unsafe {
+            saku_open(
+                root.as_ptr(),
+                config.gpg_auto_import_keys as c_int,
+                &mut error,
+            )
+        };
 
         if ctx.is_null() {
             return Err(unsafe { take_error(error) });
@@ -390,7 +409,7 @@ impl Backend for ZyppBackend {
         }
         let download_mode = cstring(download_mode.as_str())?;
         let mut error = ptr::null_mut();
-        let mut forwarder = ProgressForwarder { sink };
+        let forwarder = SinkForwarder::new(sink);
         let output = unsafe {
             saku_commit(
                 self.ctx,
@@ -398,8 +417,10 @@ impl Backend for ZyppBackend {
                 0,
                 download_only as c_int,
                 download_mode.as_ptr(),
+                Some(key_callback),
+                &forwarder as *const _ as *mut c_void,
                 Some(progress_callback),
-                &mut forwarder as *mut _ as *mut c_void,
+                &forwarder as *const _ as *mut c_void,
                 &mut error,
             )
         };
@@ -471,18 +492,21 @@ struct ZyppImporter<'a> {
 }
 
 impl RepoImporter for ZyppImporter<'_> {
-    fn import(&self, alias: &str, staged: Option<&Path>) -> Result<()> {
+    fn import(&self, alias: &str, staged: Option<&Path>, sink: &mut dyn EventSink) -> Result<()> {
         let alias = cstring(alias)?;
         let staged = staged
             .map(|dir| cstring(&dir.to_string_lossy()))
             .transpose()?;
         let mut error = ptr::null_mut();
+        let forwarder = SinkForwarder::new(sink);
         let output = unsafe {
             saku_refresh_metadata(
                 self.backend.ctx,
                 alias.as_ptr(),
                 staged.as_ref().map_or(ptr::null(), |dir| dir.as_ptr()),
                 self.force as c_int,
+                Some(key_callback),
+                &forwarder as *const _ as *mut c_void,
                 &mut error,
             )
         };
@@ -490,14 +514,23 @@ impl RepoImporter for ZyppImporter<'_> {
         Ok(())
     }
 
-    fn load(&self, alias: &str) -> Result<usize> {
+    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<usize> {
         #[derive(serde::Deserialize)]
         struct Loaded {
             packages: usize,
         }
         let alias = cstring(alias)?;
         let mut error = ptr::null_mut();
-        let output = unsafe { saku_load_repo(self.backend.ctx, alias.as_ptr(), &mut error) };
+        let forwarder = SinkForwarder::new(sink);
+        let output = unsafe {
+            saku_load_repo(
+                self.backend.ctx,
+                alias.as_ptr(),
+                Some(key_callback),
+                &forwarder as *const _ as *mut c_void,
+                &mut error,
+            )
+        };
         let loaded: Loaded = parse_output(output, error)?;
         Ok(loaded.packages)
     }
@@ -523,8 +556,18 @@ fn cstring(value: &str) -> Result<CString> {
         .map_err(|_| Error::Backend("argument contains an interior NUL byte".to_string()))
 }
 
-struct ProgressForwarder<'a> {
-    sink: &'a mut dyn EventSink,
+struct SinkForwarder<'a> {
+    sink: *mut (dyn EventSink + 'a),
+    lock: std::sync::Mutex<()>,
+}
+
+impl<'a> SinkForwarder<'a> {
+    fn new(sink: &'a mut dyn EventSink) -> Self {
+        Self {
+            sink: sink as *mut (dyn EventSink + 'a),
+            lock: std::sync::Mutex::new(()),
+        }
+    }
 }
 
 struct ConflictForwarder<'a> {
@@ -549,21 +592,52 @@ unsafe extern "C" fn conflict_callback(json: *const c_char, userdata: *mut c_voi
     }
 }
 
+/// Trampoline from the C++ bridge for signing-key decisions.
+unsafe extern "C" fn key_callback(json: *const c_char, userdata: *mut c_void) -> c_int {
+    if json.is_null() || userdata.is_null() {
+        return 0;
+    }
+
+    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+    let Ok(key) = serde_json::from_str::<SigningKey>(&text) else {
+        return 0;
+    };
+
+    let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
+    let _guard = forwarder
+        .lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sink = unsafe { &mut *forwarder.sink };
+    match sink.ask_key_trust(&key) {
+        KeyTrust::Reject => 0,
+        KeyTrust::Temporarily => 1,
+        KeyTrust::Always => 2,
+    }
+}
+
 /// Trampoline from the C++ bridge into the Rust `EventSink`.
 ///
-/// The bridge invokes this synchronously for the duration of
-/// `saku_commit`, so the borrowed sink in `userdata` is valid for the whole
-/// callback.
+/// The bridge invokes this synchronously for the duration of the libzypp
+/// operation, so the sink behind `userdata` is valid for the whole callback.
+/// Progress and key callbacks may arrive from different threads; the shared
+/// lock keeps access to the sink exclusive.
 unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdata: *mut c_void) {
     if json.is_null() || userdata.is_null() {
         return;
     }
 
-    let forwarder = unsafe { &mut *(userdata as *mut ProgressForwarder<'static>) };
     let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return;
     };
+
+    let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
+    let _guard = forwarder
+        .lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sink = unsafe { &mut *forwarder.sink };
 
     match kind {
         2 => {
@@ -571,7 +645,7 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
             let received = value["received"].as_u64().unwrap_or(0);
             let total = value["total"].as_u64().unwrap_or(0);
             if total > 0 || received > 0 {
-                forwarder.sink.emit(&Event::DownloadProgress {
+                sink.emit(&Event::DownloadProgress {
                     percent,
                     received,
                     total,
@@ -580,14 +654,14 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
         }
         5 => {
             if let Some(name) = value["file"].as_str() {
-                forwarder.sink.emit(&Event::DownloadFileStarted {
+                sink.emit(&Event::DownloadFileStarted {
                     name: name.to_string(),
                 });
             }
         }
         6 => {
             if let Some(name) = value["file"].as_str() {
-                forwarder.sink.emit(&Event::DownloadFileFinished {
+                sink.emit(&Event::DownloadFileFinished {
                     name: name.to_string(),
                 });
             }
@@ -597,7 +671,7 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
             let current = value["current"].as_u64().unwrap_or(0) as usize;
             let total = value["total"].as_u64().unwrap_or(0) as usize;
             let name = value["name"].as_str().unwrap_or("").to_string();
-            forwarder.sink.emit(&Event::InstallProgress {
+            sink.emit(&Event::InstallProgress {
                 percent,
                 current,
                 total,
@@ -609,7 +683,7 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
             let current = value["current"].as_u64().unwrap_or(0) as usize;
             let total = value["total"].as_u64().unwrap_or(0) as usize;
             let name = value["name"].as_str().unwrap_or("").to_string();
-            forwarder.sink.emit(&Event::RemoveProgress {
+            sink.emit(&Event::RemoveProgress {
                 percent,
                 current,
                 total,

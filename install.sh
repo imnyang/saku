@@ -3,7 +3,7 @@
 #
 #   ./install.sh                  install to /usr/local
 #   PREFIX=/usr ./install.sh      install somewhere else
-#   VERSION=0.1.0 ./install.sh    install a certain version
+#   VERSION=0.1.1 ./install.sh    install a certain version
 #   ./install.sh --uninstall      remove it again (same PREFIX)
 set -eu
 
@@ -50,14 +50,18 @@ main() {
     for tool in curl tar gzip sha256sum; do
         command -v "$tool" >/dev/null || die "$tool is required, try: sudo zypper install $tool"
     done
-    [ "$(uname -m)" = x86_64 ] || die "there are only x86_64 releases, please build from source"
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64|aarch64) ;;
+        *) die "no $arch releases, please build from source" ;;
+    esac
 
     if [ -n "$VERSION" ]; then
         url=$RELEASES/download/v${VERSION#v}
     else
         url=$RELEASES/latest/download
     fi
-    archive=saku-x86_64.tar.gz
+    archive=saku-$arch.tar.gz
 
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT

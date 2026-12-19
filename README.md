@@ -27,7 +27,7 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.1.0 and only tested on Tumbleweed.
+This is version 0.1.1 and only tested on Tumbleweed.
 
 ## Benchmarks
 
@@ -67,7 +67,7 @@ start from the Tumbleweed `20261216` snapshot; everything else uses the current 
 
 ## Installation
 
-On openSUSE Tumbleweed, x86_64:
+On openSUSE Tumbleweed, x86_64 or aarch64:
 
 ```sh
 curl -fsSL https://imnya.ng/saku.sh | sh

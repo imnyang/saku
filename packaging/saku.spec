@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.1.0
+Version:        0.1.1
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later
@@ -45,5 +45,7 @@ install -d %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/saku.1*
 
 %changelog
+* Sat Dec 19 2026 imnyang <imnyang@pm.me> - 0.1.1-0
+- Add aarch64 release builds and speed up common commands
 * Fri Dec 11 2026 imnyang <imnyang@example.com> - 0.1.0-0
 - Initial package

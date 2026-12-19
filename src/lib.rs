@@ -31,6 +31,11 @@ pub fn run(cli: Cli) -> Result<()> {
 
     let config = Config::resolve(cli.root.clone(), cli.gpg_auto_import_keys);
     let backend = backend::create(&config)?;
+    if !cli.repo.is_empty() {
+        let repos = backend.repos()?;
+        let aliases = commands::resolve_repo_specs(&repos, &cli.repo)?;
+        backend.set_repo_filter(&aliases)?;
+    }
     let mut printer = Printer::new(cli.json, cli.verbose, cli.details);
 
     if printer.verbose() > 0 {

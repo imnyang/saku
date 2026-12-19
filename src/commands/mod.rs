@@ -4,11 +4,61 @@ use serde_json::json;
 
 use crate::backend::{
     AddRepoRequest, Backend, CleanRequest, ConflictResolver, DownloadMode, PackageFilter,
-    PackageKind, PlanActionGroup, PlanRequest, ResolverProblem,
+    PackageKind, PlanActionGroup, PlanRequest, Repo, ResolverProblem,
 };
 use crate::cli::Command;
 use crate::error::{Error, Result};
 use crate::output::Printer;
+
+/// Resolve repository specs (alias, name, number or URI) to aliases.
+pub fn resolve_repo_specs(repos: &[Repo], specs: &[String]) -> Result<Vec<String>> {
+    let mut aliases: Vec<String> = Vec::new();
+    for spec in specs {
+        let Some((index, repo)) = repos
+            .iter()
+            .enumerate()
+            .find(|(index, repo)| repo_matches(repo, index + 1, spec))
+        else {
+            return Err(Error::RepoNotFound(spec.clone()));
+        };
+        let _ = index;
+        if !repo.enabled {
+            return Err(Error::Backend(format!(
+                "repository '{}' is disabled",
+                repo.alias
+            )));
+        }
+        if !aliases.contains(&repo.alias) {
+            aliases.push(repo.alias.clone());
+        }
+    }
+    Ok(aliases)
+}
+
+fn repo_matches(repo: &Repo, number: usize, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if spec == repo.alias || spec == repo.name {
+        return true;
+    }
+    let number_spec = spec.strip_prefix('#').unwrap_or(spec);
+    if number_spec
+        .parse::<usize>()
+        .is_ok_and(|value| value == number)
+    {
+        return true;
+    }
+    !repo.url.is_empty() && spec.trim_end_matches('/') == repo.url.trim_end_matches('/')
+}
+
+fn resolve_from_repos(backend: &dyn Backend, specs: &[String]) -> Result<Vec<String>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    resolve_repo_specs(&backend.repos()?, specs)
+}
 
 fn add_repo_requests(
     url: String,
@@ -198,6 +248,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
 
         Command::Install {
             specs,
+            from,
             dry_run,
             force,
             download_only,
@@ -206,6 +257,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
             no_recommends,
             yes,
         } => {
+            let from_repos = resolve_from_repos(backend, &from)?;
             apply(
                 backend,
                 out,
@@ -217,6 +269,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     no_recommends,
                     clean_deps: false,
                     force_resolution: None,
+                    from_repos,
                 },
                 dry_run,
                 download_only,
@@ -252,6 +305,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     no_recommends: false,
                     clean_deps,
                     force_resolution,
+                    from_repos: Vec::new(),
                 },
                 dry_run,
                 false,
@@ -262,6 +316,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
 
         Command::Reinstall {
             specs,
+            from,
             dry_run,
             download_only,
             download_mode,
@@ -269,6 +324,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
             no_recommends,
             yes,
         } => {
+            let from_repos = resolve_from_repos(backend, &from)?;
             apply(
                 backend,
                 out,
@@ -280,6 +336,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     no_recommends,
                     clean_deps: false,
                     force_resolution: None,
+                    from_repos,
                 },
                 dry_run,
                 download_only,
@@ -308,6 +365,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     no_recommends,
                     clean_deps: false,
                     force_resolution: None,
+                    from_repos: Vec::new(),
                 },
                 dry_run,
                 download_only,
@@ -317,12 +375,14 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
         }
 
         Command::Dup {
+            from,
             dry_run,
             download_only,
             download_mode,
             no_recommends,
             yes,
         } => {
+            let from_repos = resolve_from_repos(backend, &from)?;
             apply(
                 backend,
                 out,
@@ -334,6 +394,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     no_recommends,
                     clean_deps: false,
                     force_resolution: None,
+                    from_repos,
                 },
                 dry_run,
                 download_only,

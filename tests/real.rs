@@ -108,6 +108,51 @@ fn real_repos_chroot_lists_fixtures() {
 }
 
 #[test]
+fn real_repo_filter_hides_other_repositories() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("repo-filter");
+    let value = run_saku(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "--repo",
+        "repo-oss",
+        "repos",
+    ]);
+    let repos = value["repos"].as_array().expect("repos array");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "repo-oss");
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_unknown_from_repository_fails_early() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("from-unknown");
+    let output = run_saku_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "install",
+        "htop",
+        "--from",
+        "no-such-repo",
+        "--dry-run",
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
+
+    cleanup(&root);
+}
+
+#[test]
 fn real_addrepo_and_export_round_trip_in_chroot() {
     if !real_enabled() {
         return skip_real();

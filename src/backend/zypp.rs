@@ -43,6 +43,12 @@ unsafe extern "C" {
     fn saku_close(ctx: *mut SakuCtx);
 
     fn saku_repos(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_set_repo_filter(
+        ctx: *mut SakuCtx,
+        aliases: *const *const c_char,
+        alias_count: usize,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_add_repo(
         ctx: *mut SakuCtx,
         alias: *const c_char,
@@ -115,6 +121,8 @@ unsafe extern "C" {
         action: *const c_char,
         specs: *const *const c_char,
         spec_count: usize,
+        from_repos: *const *const c_char,
+        from_repo_count: usize,
         force: c_int,
         kind: *const c_char,
         no_recommends: c_int,
@@ -229,6 +237,17 @@ impl Backend for ZyppBackend {
         }
         let response: Repos = self.call_no_arg(saku_repos)?;
         Ok(response.repos)
+    }
+
+    fn set_repo_filter(&self, aliases: &[String]) -> Result<()> {
+        let (owned, pointers) = cstring_vec(aliases)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_set_repo_filter(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
+        };
+        drop(owned);
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
     }
 
     fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo> {
@@ -365,6 +384,7 @@ impl Backend for ZyppBackend {
         let action = cstring(action)?;
         let kind = cstring(request.kind.as_str())?;
         let (owned, pointers) = cstring_vec(&request.specs)?;
+        let (from_owned, from_pointers) = cstring_vec(&request.from_repos)?;
         let force_resolution = request
             .force_resolution
             .map(|value| value as c_int)
@@ -378,6 +398,8 @@ impl Backend for ZyppBackend {
                 action.as_ptr(),
                 pointers.as_ptr(),
                 pointers.len(),
+                from_pointers.as_ptr(),
+                from_pointers.len(),
                 request.force as c_int,
                 kind.as_ptr(),
                 request.no_recommends as c_int,
@@ -389,6 +411,7 @@ impl Backend for ZyppBackend {
             )
         };
         drop(owned);
+        drop(from_owned);
         parse_output(output, error)
     }
 

@@ -55,6 +55,119 @@ fn gpg_auto_import_keys_option_is_global() {
 }
 
 #[test]
+fn repo_filter_hides_other_repositories() {
+    let value = saku(&["--json", "--repo", "repo-oss", "repos"]);
+    let repos = value["repos"].as_array().expect("repos array");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "repo-oss");
+
+    let value = saku(&["--json", "search", "vim", "--repo", "repo-oss"]);
+    assert!(
+        value["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "vim")
+    );
+
+    let value = saku(&["--json", "search", "firefox", "--repo", "repo-oss"]);
+    assert!(value["packages"].as_array().unwrap().is_empty());
+
+    let value = saku(&["--json", "--repo", "repo-update", "packages", "--available"]);
+    let packages = value["packages"].as_array().unwrap();
+    assert!(packages.iter().any(|p| p["name"] == "firefox"));
+    assert!(packages.iter().all(|p| p["repo"] == "repo-update"));
+}
+
+#[test]
+fn repo_filter_accepts_name_number_and_uri() {
+    for spec in [
+        "repo-oss",
+        "Main Repository (OSS)",
+        "1",
+        "#1",
+        "http://download.opensuse.org/tumbleweed/repo/oss/",
+    ] {
+        let value = saku(&["--json", "--repo", spec, "repos"]);
+        let repos = value["repos"].as_array().expect("repos array");
+        assert_eq!(repos.len(), 1, "spec {spec}");
+        assert_eq!(repos[0]["alias"], "repo-oss", "spec {spec}");
+    }
+
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--repo", "no-such-repo", "repos"])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
+}
+
+#[test]
+fn from_restricts_install_candidates() {
+    let value = saku(&[
+        "--json",
+        "install",
+        "firefox",
+        "--from",
+        "repo-update",
+        "--dry-run",
+    ]);
+    let action = &value["plan"]["actions"][0];
+    assert_eq!(action["name"], "firefox");
+    assert_eq!(action["repo"], "repo-update");
+
+    let value = saku(&[
+        "--json",
+        "install",
+        "htop",
+        "--from",
+        "repo-oss",
+        "--from",
+        "repo-update",
+        "--dry-run",
+    ]);
+    let action = &value["plan"]["actions"][0];
+    assert_eq!(action["name"], "htop");
+    assert_eq!(action["repo"], "repo-oss");
+
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args([
+            "--json",
+            "install",
+            "firefox",
+            "--from",
+            "repo-oss",
+            "--dry-run",
+        ])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+    assert!(!output.status.success(), "firefox is not in repo-oss");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("firefox"));
+}
+
+#[test]
+fn from_restricts_dup_but_update_rejects_it() {
+    let value = saku(&["--json", "dup", "--from", "repo-oss", "--dry-run"]);
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    assert!(actions.iter().any(|a| a["name"] == "vim"));
+    assert!(actions.iter().all(|a| a["repo"] == "repo-oss"));
+    assert!(!actions.iter().any(|a| a["name"] == "kernel-default"));
+
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "update", "--from", "repo-oss", "--dry-run"])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--from"));
+}
+
+#[test]
 fn repos_export_writes_zypper_style_repo_file() {
     let target = std::env::temp_dir().join(format!("saku-export-test-{}.repo", std::process::id()));
     let value = saku(&["--json", "repos", "--export", target.to_str().unwrap()]);

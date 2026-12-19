@@ -32,6 +32,15 @@ pub struct Cli {
     #[arg(long = "gpg-auto-import-keys", global = true)]
     pub gpg_auto_import_keys: bool,
 
+    /// Work only with the specified repository (repeatable)
+    #[arg(
+        short = 'r',
+        long = "repo",
+        global = true,
+        value_name = "ALIAS|NAME|#|URI"
+    )]
+    pub repo: Vec<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -148,6 +157,10 @@ pub enum Command {
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
 
+        /// Select packages from the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
+
         /// Solve and print the transaction without committing
         #[arg(short = 'D', long)]
         dry_run: bool,
@@ -182,6 +195,10 @@ pub enum Command {
     Reinstall {
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
+
+        /// Select packages from the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
 
         /// Solve and print the transaction without committing
         #[arg(short = 'D', long)]
@@ -273,6 +290,10 @@ pub enum Command {
 
     /// Distribution upgrade
     Dup {
+        /// Restrict the upgrade to the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
+
         /// Solve and print the transaction without committing
         #[arg(short = 'D', long)]
         dry_run: bool,

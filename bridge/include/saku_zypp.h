@@ -48,6 +48,15 @@ void saku_close(saku_ctx* ctx);
 
 char* saku_repos(saku_ctx* ctx, char** error_out);
 
+/*
+ * Restricts the active repository set to the given aliases. Unmentioned
+ * repositories are hidden from queries, refreshes and the resolver.
+ */
+char* saku_set_repo_filter(saku_ctx* ctx,
+                           const char* const* aliases,
+                           size_t alias_count,
+                           char** error_out);
+
 char* saku_add_repo(saku_ctx* ctx,
                     const char* alias,
                     const char* name,
@@ -115,6 +124,8 @@ char* saku_resolve(saku_ctx* ctx,
                    const char* action,
                    const char* const* specs,
                    size_t spec_count,
+                   const char* const* from_repos,
+                   size_t from_repo_count,
                    int force,
                    const char* kind,
                    int no_recommends,

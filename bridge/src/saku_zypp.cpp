@@ -31,6 +31,7 @@
 #include <zypp/Pathname.h>
 #include <zypp/Patch.h>
 #include <zypp/PoolItem.h>
+#include <zypp/PoolItemBest.h>
 #include <zypp/Locks.h>
 #include <zypp/PoolQuery.h>
 #include <zypp/RepoInfo.h>
@@ -363,6 +364,8 @@ struct saku_ctx {
     bool pool_loaded = false;
     bool target_initialized = false;
     bool target_loaded = false;
+    bool has_repo_filter = false;
+    std::set<std::string> active_repos;
 
     /// Locks file inside the announced system root. `ZConfig::locksFile()`
     /// stays at the absolute default, so `--root` must be threaded through
@@ -554,6 +557,14 @@ std::string safe_repo_alias(const zypp::sat::Solvable& solv) {
     }
 }
 
+bool repo_selected(const saku_ctx& ctx, const std::string& alias) {
+    return !ctx.has_repo_filter || ctx.active_repos.count(alias) != 0;
+}
+
+const std::set<std::string>* repo_filter_for(const saku_ctx& ctx) {
+    return ctx.has_repo_filter ? &ctx.active_repos : nullptr;
+}
+
 std::string repo_json(const zypp::RepoInfo& info) {
     const std::string gpgkey = safe_repo_gpgkey(info);
     std::ostringstream out;
@@ -575,13 +586,18 @@ std::string repo_json(const zypp::RepoInfo& info) {
 }
 
 std::string package_json(const zypp::ui::Selectable& selectable,
-                         zypp::PoolItem selected = zypp::PoolItem()) {
+                         zypp::PoolItem selected = zypp::PoolItem(),
+                         const std::set<std::string>* repos = nullptr) {
     zypp::PoolItem installed = selectable.installedObj();
     if (!selected) {
         zypp::PoolItem candidate = selectable.candidateObj();
         selected = candidate ? candidate : installed;
     }
     if (!selected) {
+        return std::string();
+    }
+    if (repos != nullptr
+        && repos->find(safe_repo_alias(selected.satSolvable())) == repos->end()) {
         return std::string();
     }
 
@@ -667,6 +683,31 @@ zypp::ui::Selectable::Ptr find_selectable(const std::string& spec, bool installe
     } catch (...) {
         return installed_only ? zypp::ui::Selectable::Ptr() : exact;
     }
+}
+
+zypp::PoolItem find_from_repo_item(const std::string& spec, const zypp::ResKind& kind,
+                                   const std::set<std::string>& repos) {
+    zypp::Capability cap(spec);
+    if (!cap) {
+        return zypp::PoolItem();
+    }
+    zypp::sat::Solvable::SplitIdent splid(cap.detail().name());
+    zypp::PoolQuery query;
+    query.setMatchGlob();
+    query.setCaseSensitive(true);
+    query.addKind(kind);
+    for (const auto& repo : repos) {
+        query.addRepo(repo);
+    }
+    query.addDependency(zypp::sat::SolvAttr::name, splid.name().asString(),
+                        cap.detail().op(), cap.detail().ed(),
+                        zypp::Arch(cap.detail().arch()));
+    zypp::PoolItemBest best(query.begin(), query.end(),
+                           zypp::PoolItemBest::preferNotLocked);
+    if (best.empty()) {
+        return zypp::PoolItem();
+    }
+    return *best.begin();
 }
 
 void mark_requested(std::set<std::string>& names,
@@ -781,7 +822,7 @@ void load_repository_pool(saku_ctx& ctx) {
         const auto repos_start = Clock::now();
         zypp::RepoManager& manager = *ctx.repo_manager;
         for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            if (!it->enabled()) {
+            if (!it->enabled() || !repo_selected(ctx, it->alias())) {
                 continue;
             }
 
@@ -913,7 +954,7 @@ std::vector<zypp::RepoInfo> refresh_targets(saku_ctx& ctx, const char* const* al
     std::vector<zypp::RepoInfo> targets;
     if (alias_count == 0) {
         for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            if (it->enabled()) {
+            if (it->enabled() && repo_selected(ctx, it->alias())) {
                 targets.push_back(*it);
             }
         }
@@ -923,6 +964,9 @@ std::vector<zypp::RepoInfo> refresh_targets(saku_ctx& ctx, const char* const* al
         const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
         if (!manager.hasRepo(alias)) {
             throw zypp::Exception("repository not found: " + alias);
+        }
+        if (!repo_selected(ctx, alias)) {
+            throw zypp::Exception("repository excluded by --repo: " + alias);
         }
         targets.push_back(manager.getRepo(alias));
     }
@@ -1199,7 +1243,8 @@ bool solve_with_prompts(zypp::Resolver& resolver, SolveFn&& solve_once,
 }
 
 std::string resolve_request(saku_ctx& ctx, const std::string& action,
-                            const std::vector<std::string>& specs, bool force,
+                            const std::vector<std::string>& specs,
+                            const std::set<std::string>& from_repos, bool force,
                             const zypp::ResKind& kind, bool no_recommends,
                             bool clean_deps, int force_resolution,
                             saku_problem_cb problem_callback,
@@ -1263,6 +1308,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
 
         for (const auto& spec : specs) {
             zypp::PoolItem local_item;
+            zypp::PoolItem from_item;
             zypp::ui::Selectable::Ptr selectable;
             const auto staged = local_items.find(spec);
             if (staged != local_items.end()) {
@@ -1275,6 +1321,16 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     throw zypp::Exception("rpm package not found after staging: " + spec);
                 }
                 selectable->setCandidate(local_item, zypp::ResStatus::USER);
+            } else if (!from_repos.empty()) {
+                from_item = find_from_repo_item(spec, kind, from_repos);
+                if (!from_item) {
+                    throw zypp::Exception(
+                        "package/capability not found in specified repository: " + spec);
+                }
+                selectable = zypp::ui::Selectable::get(from_item);
+                if (!selectable) {
+                    throw zypp::Exception("package/capability not found: " + spec);
+                }
             } else {
                 selectable = find_selectable(spec, false, kind);
             }
@@ -1285,7 +1341,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
 
             zypp::PoolItem installed = selectable->installedObj();
             if (selectable->hasLocks()) {
-                zypp::PoolItem target = selectable->candidateObj();
+                zypp::PoolItem target = from_item ? from_item : selectable->candidateObj();
                 if (!target) {
                     target = installed;
                 }
@@ -1296,12 +1352,22 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             }
 
             if (installed) {
+                if (from_item && from_item->edition() < installed->edition()) {
+                    if (force) {
+                        throw zypp::Exception(
+                            "package from specified repository is older than the installed "
+                            "version: " + spec);
+                    }
+                    warnings.push_back("'" + spec
+                                       + "' is already installed (use --force to reinstall)");
+                    continue;
+                }
                 if (force) {
                     // --force on an installed package: reinstall the installed
                     // edition from a repository. setToBeInstalled() on the
                     // @System item is a no-op, so select the repo solvable
                     // explicitly. If a newer candidate exists, install it.
-                    zypp::PoolItem candidate = selectable->candidateObj();
+                    zypp::PoolItem candidate = from_item ? from_item : selectable->candidateObj();
                     if (candidate && !candidate->isSystem()
                         && candidate->edition() > installed->edition()) {
                         selectable->setOnSystem(candidate, zypp::ResStatus::USER);
@@ -1309,6 +1375,9 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     }
 
                     zypp::PoolItem repo_item;
+                    if (from_item && from_item->edition() == installed->edition()) {
+                        repo_item = from_item;
+                    }
                     if (local_item && !local_item->isSystem()
                         && local_item->edition() == installed->edition()) {
                         // Prefer the exact file given on the command line.
@@ -1342,6 +1411,16 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     continue;
                 }
 
+                if (from_item) {
+                    if (from_item->edition() <= installed->edition()) {
+                        warnings.push_back("'" + spec
+                                           + "' is already installed (use --force to reinstall)");
+                        continue;
+                    }
+                    selectable->setOnSystem(from_item, zypp::ResStatus::USER);
+                    continue;
+                }
+
                 zypp::PoolItem candidate = selectable->candidateObj();
                 if (!candidate || candidate->edition() <= installed->edition()) {
                     warnings.push_back("'" + spec
@@ -1352,7 +1431,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                 continue;
             }
 
-            zypp::PoolItem candidate = selectable->candidateObj();
+            zypp::PoolItem candidate = from_item ? from_item : selectable->candidateObj();
             if (!candidate) {
                 throw zypp::Exception("package/capability has no installable candidate: "
                                       + spec);
@@ -1417,8 +1496,22 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             }
         }
     } else if (action == "dup") {
-        if (!solve_with_prompts(*resolver, [&]() { return resolver->doUpgrade(); },
-                                problem_callback, problem_userdata)) {
+        if (!from_repos.empty()) {
+            for (const auto& alias : from_repos) {
+                zypp::Repository repo = zypp::sat::Pool::instance().reposFind(alias);
+                if (!repo) {
+                    throw zypp::Exception("repository not loaded: " + alias);
+                }
+                resolver->addUpgradeRepo(repo);
+            }
+            resolver->setIgnoreAlreadyRecommended(true);
+            if (!solve_with_prompts(*resolver,
+                                    [&]() { return resolver->resolvePool(); },
+                                    problem_callback, problem_userdata)) {
+                throw_resolution_failure(*resolver);
+            }
+        } else if (!solve_with_prompts(*resolver, [&]() { return resolver->doUpgrade(); },
+                                       problem_callback, problem_userdata)) {
             throw_resolution_failure(*resolver);
         }
     } else {
@@ -1508,7 +1601,9 @@ char* saku_repos(saku_ctx* ctx, char** error_out) {
         zypp::RepoManager& manager = *ctx->repo_manager;
         std::vector<std::string> entries;
         for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            entries.push_back(repo_json(*it));
+            if (repo_selected(*ctx, it->alias())) {
+                entries.push_back(repo_json(*it));
+            }
         }
         std::sort(entries.begin(), entries.end());
 
@@ -1524,6 +1619,25 @@ char* saku_repos(saku_ctx* ctx, char** error_out) {
         }
         out << "]}";
         return out.str();
+    });
+}
+
+char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
+                           char** error_out) {
+    return guarded(error_out, [&]() {
+        zypp::RepoManager& manager = *ctx->repo_manager;
+        std::set<std::string> active;
+        for (size_t i = 0; i < alias_count; ++i) {
+            const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
+            if (!manager.hasRepo(alias)) {
+                throw zypp::Exception("repository not found: " + alias);
+            }
+            active.insert(alias);
+        }
+        ctx->has_repo_filter = !active.empty();
+        ctx->active_repos = std::move(active);
+        ctx->pool_loaded = false;
+        return std::string("{}");
     });
 }
 
@@ -1685,7 +1799,8 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
             if (!selectable) {
                 continue;
             }
-            std::string json = package_json(*selectable);
+            std::string json = package_json(*selectable, zypp::PoolItem(),
+                                             repo_filter_for(*ctx));
             if (!json.empty()) {
                 entries.emplace_back(selectable->name(), std::move(json));
             }
@@ -1705,7 +1820,8 @@ char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_
             throw zypp::Exception("package/capability not found: " + name);
         }
 
-        std::string json = package_json(*selectable);
+        std::string json = package_json(*selectable, zypp::PoolItem(),
+                                         repo_filter_for(*ctx));
         if (json.empty()) {
             throw zypp::Exception("package not found: " + name);
         }
@@ -1744,7 +1860,8 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
                         >= 0) {
                     continue;
                 }
-                std::string json = package_json(*selectable, update);
+                std::string json = package_json(*selectable, update,
+                                                 repo_filter_for(*ctx));
                 if (!json.empty()) {
                     entries.emplace_back(selectable->name(), std::move(json));
                 }
@@ -1765,7 +1882,8 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             if (!selectable) {
                 continue;
             }
-            std::string json = package_json(*selectable);
+            std::string json = package_json(*selectable, zypp::PoolItem(),
+                                             repo_filter_for(*ctx));
             if (!json.empty()) {
                 entries.emplace_back(selectable->name(), std::move(json));
             }
@@ -1775,8 +1893,9 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
 }
 
 char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
-                   size_t spec_count, int force, const char* kind, int no_recommends,
-                   int clean_deps, int force_resolution, saku_problem_cb problem_callback,
+                   size_t spec_count, const char* const* from_repos, size_t from_repo_count,
+                   int force, const char* kind, int no_recommends, int clean_deps,
+                   int force_resolution, saku_problem_cb problem_callback,
                    void* problem_userdata, char** error_out) {
     return guarded(error_out, [&]() {
         std::vector<std::string> spec_list;
@@ -1784,8 +1903,14 @@ char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
         for (size_t i = 0; i < spec_count; ++i) {
             spec_list.emplace_back(specs[i] != nullptr ? specs[i] : "");
         }
-        return resolve_request(*ctx, action != nullptr ? action : "", spec_list, force != 0,
-                               parse_kind(kind != nullptr ? kind : "package"),
+        std::set<std::string> from_set;
+        for (size_t i = 0; i < from_repo_count; ++i) {
+            if (from_repos[i] != nullptr && *from_repos[i] != '\0') {
+                from_set.insert(from_repos[i]);
+            }
+        }
+        return resolve_request(*ctx, action != nullptr ? action : "", spec_list, from_set,
+                               force != 0, parse_kind(kind != nullptr ? kind : "package"),
                                no_recommends != 0, clean_deps != 0, force_resolution,
                                problem_callback, problem_userdata);
     });
@@ -2002,14 +2127,22 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         const zypp::Pathname geoip = zypp::ZConfig::instance().geoipCachePath();
 
         // Unlike refresh, disabled repositories are cleaned as well.
+        const bool all_repos = alias_count == 0 && !ctx->has_repo_filter;
         std::vector<zypp::RepoInfo> repos;
         if (alias_count == 0) {
-            repos.assign(manager.repoBegin(), manager.repoEnd());
+            for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
+                if (repo_selected(*ctx, it->alias())) {
+                    repos.push_back(*it);
+                }
+            }
         } else {
             for (size_t i = 0; i < alias_count; ++i) {
                 const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
                 if (!manager.hasRepo(alias)) {
                     throw zypp::Exception("repository not found: " + alias);
+                }
+                if (!repo_selected(*ctx, alias)) {
+                    throw zypp::Exception("repository excluded by --repo: " + alias);
                 }
                 repos.push_back(manager.getRepo(alias));
             }
@@ -2043,7 +2176,7 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         // Everything that may shrink, without overlaps: the freed size is the
         // difference over the whole call.
         std::vector<zypp::Pathname> measured;
-        if (alias_count == 0) {
+        if (all_repos) {
             // Includes cache directories of repositories that no longer exist.
             measured = {options.repoPackagesCachePath, options.repoSolvCachePath,
                         options.repoRawCachePath};
@@ -2088,7 +2221,7 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         if (raw_metadata != 0 && system_root) {
             zypp::filesystem::recursive_rmdir(geoip);
         }
-        if (alias_count == 0) {
+        if (all_repos) {
             manager.cleanCacheDirGarbage();
             if (metadata != 0) {
                 zypp::filesystem::recursive_rmdir(options.repoSolvCachePath / "@System");

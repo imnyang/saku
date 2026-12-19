@@ -120,6 +120,8 @@ pub trait Backend {
     fn name(&self) -> &'static str;
 
     fn repos(&self) -> Result<Vec<Repo>>;
+    /// Hide all repositories except `aliases` from repository-based commands.
+    fn set_repo_filter(&self, aliases: &[String]) -> Result<()>;
     fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo>;
     fn remove_repo(&self, alias: &str) -> Result<()>;
     fn refresh(
@@ -284,6 +286,10 @@ pub struct PlanRequest {
     pub clean_deps: bool,
     #[serde(default)]
     pub force_resolution: Option<bool>,
+    /// Restrict requested packages to these repositories; all repositories
+    /// remain visible to the solver for dependencies.
+    #[serde(default)]
+    pub from_repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]

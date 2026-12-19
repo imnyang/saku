@@ -127,7 +127,10 @@ rest.
   reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to
   trust and import new keys automatically in scripts.
 - The transaction plan does not list packages that disappear because another package replaces them.
-- There is no `--repo`, `--from`, XML output, shell mode or support for zypper plugins.
+- `--repo` hides all other repositories from queries, refreshes and the resolver. `--from`
+  restricts install/reinstall candidates and `dup` upgrades, while other repositories still
+  satisfy dependencies. `update` does not accept `--from`.
+- There is no XML output, shell mode or support for zypper plugins.
 
 ## Troubleshooting
 

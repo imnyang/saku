@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use reqwest::Url;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use super::{Checksum, FetchError, Fetcher, Job, Meter, Progress, Settings, log, runtime};
@@ -68,13 +68,17 @@ pub fn prefetch(set: PackageSet, sink: &mut dyn EventSink) -> Result<(), FetchEr
         return Ok(());
     }
     // Largest first, so that no big file is left running alone at the end. But
-    // start with some small ones, which show how fast the mirrors are.
+    // start with the smallest ones to probe mirror speeds without putting a
+    // large download at the mercy of one slow mirror.
     jobs.sort_by_key(|job| std::cmp::Reverse(job.size));
     let probes = jobs.iter().map(|job| job.urls.len()).max().unwrap_or(0);
     let probes = probes.min(jobs.len());
+    let probe_start = jobs.len() - probes;
+    jobs[probe_start..].reverse();
     jobs.rotate_right(probes);
     let count = jobs.len();
 
+    let max_connections = set.settings.max_connections.max(1);
     let fetcher = Arc::new(Fetcher::new(set.settings)?);
     let failed = runtime()?.block_on(async {
         let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -82,9 +86,14 @@ pub fn prefetch(set: PackageSet, sink: &mut dyn EventSink) -> Result<(), FetchEr
             jobs.iter().filter_map(|job| job.size).sum(),
         ));
         let mut tasks = JoinSet::new();
+        // Acquiring a lane before spawning keeps task start order deterministic:
+        // the small probe files really go first, one per mirror.
+        let lanes = Arc::new(Semaphore::new(max_connections));
         for job in jobs {
+            let permit = lanes.clone().acquire_owned().await.expect("never closed");
             let (fetcher, sender) = (fetcher.clone(), sender.clone());
             tasks.spawn(async move {
+                let _permit = permit;
                 let progress = |progress| drop(sender.send(progress));
                 fetcher.file(&job, &progress).await.is_err()
             });

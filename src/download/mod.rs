@@ -213,16 +213,20 @@ struct MirrorLoad {
 impl MirrorLoad {
     /// Latency and setup of a transfer, expressed as additional bytes.
     const FILE_OVERHEAD: u64 = 256 * 1024;
+    /// Seconds per MiB a mirror has to beat before we prefer probing an
+    /// untried one instead of reusing a mirror that already delivered.
+    const PROBE_COST: f64 = 5.0;
 
     /// Relative cost of one more transfer; lower is better. Mirrors nobody
-    /// tried yet come first, but only with one transfer at a time.
+    /// tried yet are competitive in the first wave, but once a mirror has
+    /// proven reasonably fast, reusing it beats probing yet another mirror.
     fn cost(&self) -> f64 {
         let share = (self.active + 1) as f64 * (self.failures + 1) as f64;
         if self.files == 0 {
             return if self.active + self.failures == 0 {
-                0.0
+                Self::PROBE_COST
             } else {
-                share
+                Self::PROBE_COST * share
             };
         }
         let work = self.bytes + self.files as u64 * Self::FILE_OVERHEAD;
@@ -384,6 +388,7 @@ impl Fetcher {
         progress: &(dyn Fn(Progress) + Sync),
         received: &mut u64,
     ) -> Result<(), FetchError> {
+        let started = Instant::now();
         let mut response = self.get(url).await?;
         let parent = job.target.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
@@ -415,6 +420,11 @@ impl Fetcher {
                 .set_permissions(std::fs::Permissions::from_mode(0o644))?;
         }
         partial.persist(&job.target).map_err(|err| err.error)?;
+        log(format_args!(
+            "{url}: {} bytes in {} ms",
+            *received,
+            started.elapsed().as_millis()
+        ));
         Ok(())
     }
 
@@ -422,7 +432,11 @@ impl Fetcher {
     /// speed and the transfers it is already busy with.
     fn claim_mirror(&self, urls: &[Url]) -> usize {
         let mut mirrors = self.mirrors.lock().unwrap();
-        let cost = |url: &Url| mirrors.get(url.authority()).map_or(0.0, MirrorLoad::cost);
+        let cost = |url: &Url| {
+            mirrors
+                .get(url.authority())
+                .map_or(MirrorLoad::PROBE_COST, MirrorLoad::cost)
+        };
         let index = (0..urls.len())
             .min_by(|&a, &b| cost(&urls[a]).total_cmp(&cost(&urls[b])))
             .unwrap_or(0);
@@ -630,6 +644,20 @@ mod tests {
             assert!(fetch(&job).is_err());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn reuses_a_fast_mirror_instead_of_probing_untried_ones() {
+        let fetcher = Fetcher::new(settings()).unwrap();
+        let urls: Vec<Url> = ["http://fast/a", "http://untried/a"]
+            .iter()
+            .map(|url| Url::parse(url).unwrap())
+            .collect();
+
+        assert_eq!(fetcher.claim_mirror(&urls), 0);
+        fetcher.release_mirror(&urls[0], Some((1_000_000, Duration::from_millis(20))));
+
+        assert_eq!(fetcher.claim_mirror(&urls), 0);
     }
 
     #[test]

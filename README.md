@@ -37,33 +37,33 @@ start from the Tumbleweed `20261216` snapshot; everything else uses the current 
 
 | saku command | zypper | saku | speedup |
 | --- | --- | --- | --- |
-| `repos` | 16 ms (16 ms – 20 ms) | 12 ms (11 ms – 15 ms) | 1.3x |
-| `addrepo` | 51 ms (47 ms – 53 ms) | 12 ms (12 ms – 15 ms) | 4.1x |
-| `rmrepo` | 17 ms (16 ms – 24 ms) | 12 ms (11 ms – 13 ms) | 1.5x |
-| `locks` | 16 ms (15 ms – 19 ms) | 11 ms (11 ms – 14 ms) | 1.4x |
-| `addlock` | 15 ms (14 ms – 17 ms) | 12 ms (11 ms – 14 ms) | 1.3x |
-| `removelock` | 15 ms (14 ms – 16 ms) | 12 ms (11 ms – 15 ms) | 1.2x |
-| `clean` | 21 ms (20 ms – 23 ms) | 17 ms (17 ms – 19 ms) | 1.2x |
-| `search vim` | 329 ms (326 ms – 330 ms) | 318 ms (315 ms – 322 ms) | 1.0x |
-| `search -d editor` | 384 ms (378 ms – 389 ms) | 371 ms (368 ms – 385 ms) | 1.0x |
-| `info git` | 330 ms (324 ms – 333 ms) | 318 ms (317 ms – 321 ms) | 1.0x |
-| `packages` | 740 ms (734 ms – 747 ms) | 650 ms (646 ms – 659 ms) | 1.1x |
-| `packages --installed` | 405 ms (400 ms – 409 ms) | 314 ms (311 ms – 317 ms) | 1.3x |
-| `packages --updates` | 330 ms (327 ms – 336 ms) | 395 ms (384 ms – 401 ms) | 0.8x |
-| `refresh (unchanged)` | 2.62 s (2.40 s – 3.06 s) | 592 ms (583 ms – 618 ms) | 4.4x |
-| `refresh --force` | 12.32 s (12.17 s – 13.42 s) | 1.17 s (1.16 s – 2.06 s) | 10.5x |
-| `refresh (no cache)` | 14.24 s (14.01 s – 14.75 s) | 3.37 s (3.24 s – 4.38 s) | 4.2x |
-| `install --dry-run git` | 367 ms (360 ms – 382 ms) | 331 ms (326 ms – 342 ms) | 1.1x |
-| `update --dry-run` | 372 ms (362 ms – 391 ms) | 326 ms (315 ms – 336 ms) | 1.1x |
-| `dup --dry-run` | 405 ms (399 ms – 411 ms) | 357 ms (354 ms – 374 ms) | 1.1x |
-| `install sl` | 434 ms (427 ms – 1.46 s) | 417 ms (406 ms – 425 ms) | 1.0x |
-| `install (3 packages)` | 3.81 s (3.60 s – 4.41 s) | 4.48 s (3.61 s – 5.48 s) | 0.9x |
-| `install --download-only (3 packages)` | 2.26 s (2.18 s – 2.46 s) | 2.89 s (2.45 s – 3.35 s) | 0.8x |
-| `install (3 packages, already downloaded)` | 1.95 s (1.92 s – 2.56 s) | 1.92 s (1.89 s – 1.95 s) | 1.0x |
-| `reinstall sl` | 441 ms (433 ms – 464 ms) | 413 ms (407 ms – 430 ms) | 1.1x |
-| `remove git` | 109 ms (105 ms – 112 ms) | 412 ms (405 ms – 429 ms) | 0.3x |
-| `update` | 2.15 s (1.62 s – 2.34 s) | 2.39 s (1.95 s – 3.21 s) | 0.9x |
-| `dup` | 4.10 s (4.00 s – 4.38 s) | 3.48 s (3.19 s – 6.10 s) | 1.2x |
+| `repos` | 16 ms (16 ms – 22 ms) | 13 ms (12 ms – 13 ms) | 1.3x |
+| `addrepo` | 58 ms (51 ms – 63 ms) | 13 ms (13 ms – 19 ms) | 4.5x |
+| `rmrepo` | 18 ms (17 ms – 22 ms) | 13 ms (12 ms – 17 ms) | 1.4x |
+| `locks` | 15 ms (15 ms – 17 ms) | 13 ms (12 ms – 14 ms) | 1.2x |
+| `addlock` | 16 ms (15 ms – 18 ms) | 12 ms (12 ms – 14 ms) | 1.3x |
+| `removelock` | 18 ms (15 ms – 21 ms) | 12 ms (12 ms – 16 ms) | 1.5x |
+| `clean` | 23 ms (21 ms – 26 ms) | 21 ms (20 ms – 22 ms) | 1.1x |
+| `search vim` | 339 ms (336 ms – 346 ms) | 333 ms (322 ms – 337 ms) | 1.0x |
+| `search -d editor` | 393 ms (390 ms – 419 ms) | 385 ms (379 ms – 392 ms) | 1.0x |
+| `info git` | 347 ms (337 ms – 349 ms) | 326 ms (322 ms – 350 ms) | 1.1x |
+| `packages` | 756 ms (749 ms – 786 ms) | 669 ms (662 ms – 687 ms) | 1.1x |
+| `packages --installed` | 418 ms (410 ms – 425 ms) | 334 ms (322 ms – 350 ms) | 1.3x |
+| `packages --updates` | 343 ms (338 ms – 356 ms) | 342 ms (327 ms – 351 ms) | 1.0x |
+| `refresh (unchanged)` | 2.69 s (2.41 s – 2.71 s) | 610 ms (569 ms – 912 ms) | 4.4x |
+| `refresh --force` | 13.35 s (12.90 s – 13.92 s) | 1.22 s (1.17 s – 1.86 s) | 10.9x |
+| `refresh (no cache)` | 14.99 s (14.82 s – 15.99 s) | 3.76 s (3.69 s – 4.01 s) | 4.0x |
+| `install --dry-run git` | 366 ms (364 ms – 376 ms) | 335 ms (328 ms – 345 ms) | 1.1x |
+| `update --dry-run` | 375 ms (373 ms – 381 ms) | 339 ms (335 ms – 345 ms) | 1.1x |
+| `dup --dry-run` | 406 ms (402 ms – 413 ms) | 367 ms (364 ms – 379 ms) | 1.1x |
+| `install sl` | 457 ms (448 ms – 471 ms) | 426 ms (416 ms – 433 ms) | 1.1x |
+| `install (3 packages)` | 4.07 s (3.95 s – 4.92 s) | 3.39 s (3.25 s – 4.49 s) | 1.2x |
+| `install --download-only (3 packages)` | 3.19 s (2.53 s – 3.68 s) | 2.07 s (1.95 s – 2.25 s) | 1.5x |
+| `install (3 packages, already downloaded)` | 2.05 s (2.01 s – 2.63 s) | 1.96 s (1.96 s – 2.11 s) | 1.0x |
+| `reinstall sl` | 444 ms (437 ms – 465 ms) | 424 ms (415 ms – 456 ms) | 1.0x |
+| `remove git` | 114 ms (109 ms – 119 ms) | 100 ms (98 ms – 114 ms) | 1.1x |
+| `update` | 2.61 s (2.00 s – 2.66 s) | 1.74 s (1.18 s – 2.19 s) | 1.5x |
+| `dup` | 3.05 s (2.73 s – 3.68 s) | 2.67 s (2.25 s – 2.89 s) | 1.1x |
 
 ## Installation
 

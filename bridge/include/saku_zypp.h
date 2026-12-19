@@ -57,6 +57,15 @@ char* saku_set_repo_filter(saku_ctx* ctx,
                            size_t alias_count,
                            char** error_out);
 
+/*
+ * Exclude repositories from the rest of this process, e.g. after their
+ * automatic refresh failed. This does not modify the repository configuration.
+ */
+char* saku_skip_repos(saku_ctx* ctx,
+                      const char* const* aliases,
+                      size_t alias_count,
+                      char** error_out);
+
 char* saku_add_repo(saku_ctx* ctx,
                     const char* alias,
                     const char* name,

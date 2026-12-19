@@ -49,6 +49,12 @@ unsafe extern "C" {
         alias_count: usize,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn saku_skip_repos(
+        ctx: *mut SakuCtx,
+        aliases: *const *const c_char,
+        alias_count: usize,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_add_repo(
         ctx: *mut SakuCtx,
         alias: *const c_char,
@@ -310,6 +316,43 @@ impl Backend for ZyppBackend {
             force,
         };
         refresh::run(&importer, sources, force, &self.cache_dir, sink)
+    }
+
+    fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport> {
+        let (owned, pointers) = cstring_vec(aliases)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_refresh_sources(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
+        };
+        drop(owned);
+        let mut sources: RepoSet = parse_output(output, error)?;
+        let now = std::time::SystemTime::now();
+        sources.repos.retain(|repo| {
+            refresh::is_refresh_due(&repo.metadata_dir, now, refresh::AUTO_REFRESH_DELAY)
+        });
+        if sources.repos.is_empty() {
+            return Ok(RefreshReport { repos: Vec::new() });
+        }
+        let importer = ZyppImporter {
+            backend: self,
+            force: false,
+        };
+        let report = refresh::run(&importer, sources, false, &self.cache_dir, sink)?;
+        let failed: Vec<String> = report
+            .repos
+            .iter()
+            .filter(|repo| repo.error.is_some())
+            .map(|repo| repo.alias.clone())
+            .collect();
+        if !failed.is_empty() {
+            let (owned, pointers) = cstring_vec(&failed)?;
+            let mut error = ptr::null_mut();
+            let output =
+                unsafe { saku_skip_repos(self.ctx, pointers.as_ptr(), pointers.len(), &mut error) };
+            drop(owned);
+            let _: serde_json::Value = parse_output(output, error)?;
+        }
+        Ok(report)
     }
 
     fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {

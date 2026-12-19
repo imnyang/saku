@@ -366,6 +366,7 @@ struct saku_ctx {
     bool target_loaded = false;
     bool has_repo_filter = false;
     std::set<std::string> active_repos;
+    std::set<std::string> skipped_repos;
 
     /// Locks file inside the announced system root. `ZConfig::locksFile()`
     /// stays at the absolute default, so `--root` must be threaded through
@@ -558,6 +559,9 @@ std::string safe_repo_alias(const zypp::sat::Solvable& solv) {
 }
 
 bool repo_selected(const saku_ctx& ctx, const std::string& alias) {
+    if (ctx.skipped_repos.count(alias) != 0) {
+        return false;
+    }
     return !ctx.has_repo_filter || ctx.active_repos.count(alias) != 0;
 }
 
@@ -1636,6 +1640,19 @@ char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t ali
         }
         ctx->has_repo_filter = !active.empty();
         ctx->active_repos = std::move(active);
+        ctx->pool_loaded = false;
+        return std::string("{}");
+    });
+}
+
+char* saku_skip_repos(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
+                      char** error_out) {
+    return guarded(error_out, [&]() {
+        for (size_t i = 0; i < alias_count; ++i) {
+            if (aliases[i] != nullptr && *aliases[i] != '\0') {
+                ctx->skipped_repos.insert(aliases[i]);
+            }
+        }
         ctx->pool_loaded = false;
         return std::string("{}");
     });

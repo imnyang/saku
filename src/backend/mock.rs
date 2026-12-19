@@ -215,6 +215,10 @@ impl Backend for MockBackend {
         Ok(RefreshReport { repos: reports })
     }
 
+    fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport> {
+        self.refresh(aliases, false, sink)
+    }
+
     fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {
         if kind != PackageKind::Package {
             return Ok(Vec::new());

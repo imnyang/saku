@@ -41,6 +41,10 @@ pub struct Cli {
     )]
     pub repo: Vec<String>,
 
+    /// Do not refresh repositories automatically before install, update or dup
+    #[arg(long = "no-refresh", global = true)]
+    pub no_refresh: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -358,6 +362,18 @@ pub enum Command {
         /// Package type
         #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
         kind: PackageKind,
+    },
+
+    /// Update saku itself from GitHub releases
+    #[command(alias = "selfupdate")]
+    SelfUpdate {
+        /// Install prefix (default: derived from the running binary path)
+        #[arg(long, value_name = "DIR")]
+        prefix: Option<PathBuf>,
+
+        /// Only check whether a newer release is available
+        #[arg(long)]
+        check: bool,
     },
 
     /// Generate shell completion script

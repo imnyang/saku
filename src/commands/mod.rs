@@ -110,7 +110,12 @@ fn add_repo_requests(
         .collect())
 }
 
-pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> Result<()> {
+pub fn dispatch(
+    backend: &dyn Backend,
+    command: Command,
+    out: &mut Printer,
+    no_refresh: bool,
+) -> Result<()> {
     if backend.name() == "mock"
         && !matches!(
             &command,
@@ -271,10 +276,13 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     force_resolution: None,
                     from_repos,
                 },
-                dry_run,
-                download_only,
-                download_mode,
-                yes,
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    no_refresh,
+                },
             )?;
         }
 
@@ -307,10 +315,13 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     force_resolution,
                     from_repos: Vec::new(),
                 },
-                dry_run,
-                false,
-                DownloadMode::Default,
-                yes,
+                ApplyOptions {
+                    dry_run,
+                    download_only: false,
+                    download_mode: DownloadMode::Default,
+                    yes,
+                    no_refresh,
+                },
             )?;
         }
 
@@ -338,10 +349,13 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     force_resolution: None,
                     from_repos,
                 },
-                dry_run,
-                download_only,
-                download_mode,
-                yes,
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    no_refresh,
+                },
             )?;
         }
 
@@ -367,10 +381,13 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     force_resolution: None,
                     from_repos: Vec::new(),
                 },
-                dry_run,
-                download_only,
-                download_mode,
-                yes,
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    no_refresh,
+                },
             )?;
         }
 
@@ -396,10 +413,13 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
                     force_resolution: None,
                     from_repos,
                 },
-                dry_run,
-                download_only,
-                download_mode,
-                yes,
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    no_refresh,
+                },
             )?;
         }
 
@@ -444,7 +464,7 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
             }
         }
 
-        Command::Completions { .. } | Command::Man => {
+        Command::SelfUpdate { .. } | Command::Completions { .. } | Command::Man => {
             unreachable!("handled before backend creation")
         }
     }
@@ -452,15 +472,57 @@ pub fn dispatch(backend: &dyn Backend, command: Command, out: &mut Printer) -> R
     Ok(())
 }
 
-fn apply(
-    backend: &dyn Backend,
-    out: &mut Printer,
-    request: PlanRequest,
+/// Refresh enabled repositories with autorefresh before a transaction.
+/// Failures are warnings; planning continues with the cached metadata.
+fn auto_refresh(backend: &dyn Backend, out: &mut Printer) -> Result<()> {
+    let repos = backend.repos()?;
+    let aliases: Vec<String> = repos
+        .into_iter()
+        .filter(|repo| repo.enabled && repo.autorefresh)
+        .map(|repo| repo.alias)
+        .collect();
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    match backend.auto_refresh(&aliases, out) {
+        Ok(report) => out.auto_refresh(&report),
+        Err(err) => out.note(format!(
+            "warning: automatic repository refresh failed: {err}; continuing"
+        )),
+    }
+    Ok(())
+}
+
+struct ApplyOptions {
     dry_run: bool,
     download_only: bool,
     download_mode: DownloadMode,
     yes: bool,
+    no_refresh: bool,
+}
+
+fn apply(
+    backend: &dyn Backend,
+    out: &mut Printer,
+    request: PlanRequest,
+    options: ApplyOptions,
 ) -> Result<()> {
+    let ApplyOptions {
+        dry_run,
+        download_only,
+        download_mode,
+        yes,
+        no_refresh,
+    } = options;
+    if !no_refresh
+        && matches!(
+            request.action,
+            PlanActionGroup::Install | PlanActionGroup::Update | PlanActionGroup::Dup
+        )
+    {
+        auto_refresh(backend, out)?;
+    }
+
     let allow_prompt = !out.json_mode() && !yes && std::io::stdin().is_terminal();
     let plan = {
         let mut conflicts = PromptResolver {

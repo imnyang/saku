@@ -10,6 +10,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Semaphore, mpsc};
 
@@ -27,6 +28,25 @@ pub trait RepoImporter {
     /// A process that builds the solv cache ahead of `load`. If it fails,
     /// `load` builds the cache and reports the problem.
     fn cache_builder(&self, alias: &str) -> Option<Command>;
+}
+
+/// libzypp's default `repo.refresh.delay`: automatic refreshes check each
+/// repository at most once every ten minutes.
+pub const AUTO_REFRESH_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a repository should be refreshed automatically now. A missing or
+/// unreadable index file, a timestamp older than `delay`, or a timestamp in
+/// the future all require a refresh.
+pub fn is_refresh_due(metadata_dir: &Path, now: SystemTime, delay: Duration) -> bool {
+    let index = metadata_dir.join("repodata/repomd.xml");
+    match std::fs::metadata(index)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+    {
+        Some(age) => age >= delay,
+        None => true,
+    }
 }
 
 enum Step {
@@ -134,6 +154,9 @@ pub fn run(
         }
         updated[index] =
             matches!(staged, Staged::Ready(_)) || force || before != std::fs::read(index_file).ok();
+        // Remember when this repository was last checked (also for changed
+        // metadata), so the automatic refresh delay starts now.
+        let _ = File::open(index_file).and_then(|file| file.set_modified(SystemTime::now()));
         staging.push(staged);
 
         let command = importer.cache_builder(alias);
@@ -239,6 +262,37 @@ mod tests {
                 self.0.push(repo.alias.clone());
             }
         }
+    }
+
+    #[test]
+    fn automatic_refresh_respects_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("repodata/repomd.xml");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let now = SystemTime::now();
+        let delay = Duration::from_secs(600);
+
+        // Missing metadata always needs a refresh.
+        assert!(is_refresh_due(dir.path(), now, delay));
+        std::fs::write(&index, b"index").unwrap();
+
+        File::open(&index)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(5 * 60))
+            .unwrap();
+        assert!(!is_refresh_due(dir.path(), now, delay));
+
+        File::open(&index)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(11 * 60))
+            .unwrap();
+        assert!(is_refresh_due(dir.path(), now, delay));
+
+        File::open(&index)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(60))
+            .unwrap();
+        assert!(is_refresh_due(dir.path(), now, delay));
     }
 
     #[test]

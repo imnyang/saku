@@ -323,6 +323,13 @@ impl Fetcher {
         Err(FetchError::Redirect)
     }
 
+    /// Return the final URL after redirects without reading the response body.
+    pub async fn redirected_url(&self, url: &Url) -> Result<Url, FetchError> {
+        let _permit = self.connections.acquire().await.expect("never closed");
+        let response = self.get(url).await?;
+        Ok(response.url().clone())
+    }
+
     /// Download a small file without a known checksum into memory.
     pub async fn bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, FetchError> {
         let _permit = self.connections.acquire().await.expect("never closed");

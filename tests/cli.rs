@@ -168,6 +168,18 @@ fn from_restricts_dup_but_update_rejects_it() {
 }
 
 #[test]
+fn no_refresh_option_is_global() {
+    let before = saku(&["--json", "--no-refresh", "install", "htop", "--dry-run"]);
+    assert_eq!(before["dry_run"], true);
+    let after = saku(&["--json", "install", "htop", "--dry-run", "--no-refresh"]);
+    assert_eq!(after["dry_run"], true);
+    let update = saku(&["--json", "update", "--dry-run", "--no-refresh"]);
+    assert_eq!(update["dry_run"], true);
+    let dup = saku(&["--json", "dup", "--dry-run", "--no-refresh"]);
+    assert_eq!(dup["dry_run"], true);
+}
+
+#[test]
 fn repos_export_writes_zypper_style_repo_file() {
     let target = std::env::temp_dir().join(format!("saku-export-test-{}.repo", std::process::id()));
     let value = saku(&["--json", "repos", "--export", target.to_str().unwrap()]);

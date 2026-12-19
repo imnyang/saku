@@ -131,6 +131,10 @@ pub trait Backend {
         sink: &mut dyn EventSink,
     ) -> Result<RefreshReport>;
 
+    /// Refresh the given autorefresh repositories unless they were checked
+    /// within the automatic refresh delay.
+    fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport>;
+
     fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>>;
     fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;

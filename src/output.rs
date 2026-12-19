@@ -741,6 +741,23 @@ impl Printer {
     }
 
     /// Summary after a refresh; the repositories were printed as they finished.
+    /// Finish an automatic refresh that ran before a transaction command.
+    /// It never emits a JSON document; failures become warnings and the
+    /// command continues with whatever metadata is cached.
+    pub fn auto_refresh(&mut self, report: &RefreshReport) {
+        self.finish_progress();
+        self.refresh = None;
+        for repo in &report.repos {
+            if let Some(error) = &repo.error {
+                let error = error.trim().replace('\n', "\n    ");
+                self.note(format!(
+                    "warning: repository '{}' could not be refreshed: {error}; continuing",
+                    repo.alias
+                ));
+            }
+        }
+    }
+
     pub fn refresh(&mut self, report: &RefreshReport) {
         self.finish_progress();
         let elapsed = self.refresh.take().map(|view| view.started.elapsed());

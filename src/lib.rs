@@ -8,6 +8,7 @@ pub mod metalink;
 pub mod output;
 #[allow(dead_code)]
 mod repo_file;
+pub mod self_update;
 
 use clap::CommandFactory;
 use cli::{Cli, Command};
@@ -26,6 +27,38 @@ pub fn run(cli: Cli) -> Result<()> {
             clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
             return Ok(());
         }
+        Command::SelfUpdate { prefix, check } => {
+            let printer = Printer::new(cli.json, cli.verbose, cli.details);
+            if *check {
+                let report = self_update::check()?;
+                if printer.json_mode() {
+                    printer.emit_json(&serde_json::json!({ "self_update": report }));
+                } else if report.update_available {
+                    printer.note(format!(
+                        "Update available: saku {} -> {} (run 'sudo saku self-update')",
+                        report.current_version, report.latest_version
+                    ));
+                } else {
+                    printer.note(format!("saku {} is up to date.", report.current_version));
+                }
+            } else {
+                let report = self_update::run(prefix.as_deref())?;
+                if printer.json_mode() {
+                    printer.emit_json(&serde_json::json!({ "self_update": report }));
+                } else if report.updated {
+                    printer.note(format!(
+                        "Updated saku {} to {} ({})",
+                        report.current_version, report.latest_version, report.path
+                    ));
+                } else {
+                    printer.note(format!(
+                        "saku {} is already up to date.",
+                        report.current_version
+                    ));
+                }
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -42,5 +75,5 @@ pub fn run(cli: Cli) -> Result<()> {
         printer.note(format!("backend: {}", backend.name()));
     }
 
-    commands::dispatch(backend.as_ref(), cli.command, &mut printer)
+    commands::dispatch(backend.as_ref(), cli.command, &mut printer, cli.no_refresh)
 }

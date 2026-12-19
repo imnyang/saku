@@ -74,7 +74,8 @@ curl -fsSL https://imnya.ng/saku.sh | sh
 ```
 
 This installs the latest release to `/usr/local`, including the man page and completions for bash, zsh
-and fish. Set `PREFIX` to install somewhere else, or `VERSION` to pick a release. To remove saku, run
+and fish. Set `PREFIX` to install somewhere else, or `VERSION` to pick a release. To update an
+installed copy, run `saku self-update --check` and then `sudo saku self-update`. To remove saku, run
 `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
@@ -97,6 +98,8 @@ sudo saku install vim git
 sudo saku install ./foo.rpm
 sudo saku remove vim --clean-deps
 sudo saku dup
+saku self-update --check         # check whether a newer release exists
+sudo saku self-update
 ```
 
 | Command | Alias | |
@@ -115,6 +118,7 @@ sudo saku dup
 | `locks` | `ll` | List package locks |
 | `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
+| `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 
 Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`). Use `--json` for
 machine-readable output and `--root DIR` to work on another root. See `saku help <command>` for the
@@ -122,7 +126,9 @@ rest.
 
 ## Differences from zypper
 
-- Repositories are not refreshed automatically. Run `saku refresh` before installing or upgrading.
+- Repositories with `autorefresh` enabled are refreshed automatically before `install`, `update`
+  and `dup`, at most once every 10 minutes. Use `--no-refresh` to skip this check. Failing
+  repositories are reported as warnings and the command continues with cached metadata.
 - Unknown repository and package signing keys are not trusted silently: `saku` asks whether to
   reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to
   trust and import new keys automatically in scripts.

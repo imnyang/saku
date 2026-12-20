@@ -13,7 +13,8 @@ use crate::backend::{
     ConflictResolver, DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest,
     ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense, Patch,
     PlanActionGroup, PlanDownload, PlanRequest, ProcessInfo, RefreshReport, Repo, ResolverProblem,
-    Service, SigningKey, TransactionPlan, read_requested_locales, write_requested_locales,
+    SearchOptions, Service, SigningKey, TransactionPlan, read_requested_locales,
+    write_requested_locales,
 };
 use crate::config::Config;
 use crate::download::metadata::RepoSet;
@@ -121,6 +122,9 @@ unsafe extern "C" {
         ctx: *mut SakuCtx,
         query: *const c_char,
         descriptions: c_int,
+        match_exact: c_int,
+        case_sensitive: c_int,
+        file_list: c_int,
         installed_only: c_int,
         kind: *const c_char,
         error_out: *mut *mut c_char,
@@ -129,6 +133,7 @@ unsafe extern "C" {
         ctx: *mut SakuCtx,
         specs: *const *const c_char,
         spec_count: usize,
+        match_substrings: c_int,
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
@@ -241,6 +246,16 @@ unsafe extern "C" {
         name: *const c_char,
         enabled: c_int,
         autorefresh: c_int,
+        ar_to_enable: *const *const c_char,
+        ar_to_enable_count: usize,
+        ar_to_disable: *const *const c_char,
+        ar_to_disable_count: usize,
+        rr_to_enable: *const *const c_char,
+        rr_to_enable_count: usize,
+        rr_to_disable: *const *const c_char,
+        rr_to_disable_count: usize,
+        cl_to_enable: c_int,
+        cl_to_disable: c_int,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_remove_service(
@@ -313,9 +328,8 @@ impl ZyppBackend {
     fn search_text(
         &self,
         query: &str,
-        descriptions: bool,
         kind: PackageKind,
-        installed_only: bool,
+        options: &SearchOptions,
     ) -> Result<String> {
         let query = cstring(query)?;
         let kind = cstring(kind.as_str())?;
@@ -324,8 +338,11 @@ impl ZyppBackend {
             saku_search(
                 self.ctx,
                 query.as_ptr(),
-                descriptions as c_int,
-                installed_only as c_int,
+                options.descriptions as c_int,
+                options.match_exact as c_int,
+                options.case_sensitive as c_int,
+                options.file_list as c_int,
+                options.installed_only as c_int,
                 kind.as_ptr(),
                 &mut error,
             )
@@ -333,7 +350,12 @@ impl ZyppBackend {
         take_output(output, error)
     }
 
-    fn info_text(&self, specs: &[String], kind: PackageKind) -> Result<String> {
+    fn info_text(
+        &self,
+        specs: &[String],
+        kind: PackageKind,
+        match_substrings: bool,
+    ) -> Result<String> {
         let (owned, pointers) = cstring_vec(specs)?;
         let kind = cstring(kind.as_str())?;
         let mut error = ptr::null_mut();
@@ -342,6 +364,7 @@ impl ZyppBackend {
                 self.ctx,
                 pointers.as_ptr(),
                 pointers.len(),
+                match_substrings as c_int,
                 kind.as_ptr(),
                 &mut error,
             )
@@ -550,16 +573,15 @@ impl Backend for ZyppBackend {
     fn search(
         &self,
         query: &str,
-        descriptions: bool,
         kind: PackageKind,
-        installed_only: bool,
+        options: &SearchOptions,
     ) -> Result<Vec<Package>> {
         #[derive(serde::Deserialize)]
         struct Packages {
             packages: Vec<Package>,
         }
 
-        let text = self.search_text(query, descriptions, kind, installed_only)?;
+        let text = self.search_text(query, kind, options)?;
         let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
     }
@@ -567,31 +589,35 @@ impl Backend for ZyppBackend {
     fn search_json(
         &self,
         query: &str,
-        descriptions: bool,
         kind: PackageKind,
-        installed_only: bool,
+        options: &SearchOptions,
     ) -> Result<Option<String>> {
-        Ok(Some(self.search_text(
-            query,
-            descriptions,
-            kind,
-            installed_only,
-        )?))
+        Ok(Some(self.search_text(query, kind, options)?))
     }
 
-    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>> {
+    fn info(
+        &self,
+        specs: &[String],
+        kind: PackageKind,
+        match_substrings: bool,
+    ) -> Result<Vec<Package>> {
         #[derive(serde::Deserialize)]
         struct Packages {
             packages: Vec<Package>,
         }
 
-        let text = self.info_text(specs, kind)?;
+        let text = self.info_text(specs, kind, match_substrings)?;
         let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
     }
 
-    fn info_json(&self, specs: &[String], kind: PackageKind) -> Result<Option<String>> {
-        Ok(Some(self.info_text(specs, kind)?))
+    fn info_json(
+        &self,
+        specs: &[String],
+        kind: PackageKind,
+        match_substrings: bool,
+    ) -> Result<Option<String>> {
+        Ok(Some(self.info_text(specs, kind, match_substrings)?))
     }
 
     fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>> {
@@ -912,6 +938,10 @@ impl Backend for ZyppBackend {
             Some(false) => 0,
             None => -1,
         };
+        let (ar_enable_owned, ar_enable_ptr) = cstring_vec(&request.ar_to_enable)?;
+        let (ar_disable_owned, ar_disable_ptr) = cstring_vec(&request.ar_to_disable)?;
+        let (rr_enable_owned, rr_enable_ptr) = cstring_vec(&request.rr_to_enable)?;
+        let (rr_disable_owned, rr_disable_ptr) = cstring_vec(&request.rr_to_disable)?;
         let mut error = ptr::null_mut();
         let output = unsafe {
             saku_modify_service(
@@ -920,9 +950,23 @@ impl Backend for ZyppBackend {
                 name.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
                 optional_flag(request.enabled),
                 optional_flag(request.autorefresh),
+                ar_enable_ptr.as_ptr(),
+                ar_enable_ptr.len(),
+                ar_disable_ptr.as_ptr(),
+                ar_disable_ptr.len(),
+                rr_enable_ptr.as_ptr(),
+                rr_enable_ptr.len(),
+                rr_disable_ptr.as_ptr(),
+                rr_disable_ptr.len(),
+                request.cl_to_enable as c_int,
+                request.cl_to_disable as c_int,
                 &mut error,
             )
         };
+        drop(ar_enable_owned);
+        drop(ar_disable_owned);
+        drop(rr_enable_owned);
+        drop(rr_disable_owned);
         let response: Modified = parse_output(output, error)?;
         Ok(response.service)
     }

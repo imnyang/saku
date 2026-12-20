@@ -234,6 +234,22 @@ pub enum Command {
         #[arg(short = 'd', long = "search-descriptions")]
         search_descriptions: bool,
 
+        /// Search for an exact match of the query
+        #[arg(short = 'x', long = "match-exact")]
+        match_exact: bool,
+
+        /// Search for a match to partial words (default; accepted for zypper compatibility)
+        #[arg(long = "match-substrings", conflicts_with = "match_exact")]
+        match_substrings: bool,
+
+        /// Perform a case-sensitive search
+        #[arg(short = 'C', long = "case-sensitive")]
+        case_sensitive: bool,
+
+        /// Search in package file lists
+        #[arg(short = 'f', long = "file-list")]
+        file_list: bool,
+
         /// Package type
         #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
         kind: PackageKind,
@@ -244,6 +260,10 @@ pub enum Command {
     Info {
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
+
+        /// Print information for packages partially matching the name
+        #[arg(short = 's', long = "match-substrings")]
+        match_substrings: bool,
 
         /// Package type
         #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
@@ -265,7 +285,7 @@ pub enum Command {
     #[command(alias = "pa")]
     Packages {
         /// Only show installed packages
-        #[arg(short = 'i', long)]
+        #[arg(short = 'i', long, alias = "installed-only")]
         installed: bool,
 
         /// Only show available (not installed) packages
@@ -304,7 +324,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Package type
@@ -339,7 +364,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Package type
@@ -406,7 +436,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Package type
@@ -434,7 +469,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Do not install recommended packages
@@ -452,6 +492,20 @@ pub enum Command {
         /// List all patches, not only applicable ones
         #[arg(short = 'a', long)]
         all: bool,
+
+        /// Select patches with the specified category
+        #[arg(short = 'g', long = "category", value_name = "CATEGORY")]
+        category: Option<String>,
+
+        /// Select patches referencing the specified Bugzilla issue (any when omitted)
+        #[arg(
+            short = 'b',
+            long = "bugzilla",
+            value_name = "ISSUE",
+            num_args = 0..=1,
+            default_missing_value = ""
+        )]
+        bugzilla: Option<String>,
     },
 
     /// List available updates
@@ -472,6 +526,20 @@ pub enum Command {
         /// Repository aliases, names, numbers or URIs (all repositories when omitted)
         #[arg(value_name = "REPOSITORY")]
         repos: Vec<String>,
+
+        /// Select patches with the specified category
+        #[arg(short = 'g', long = "category", value_name = "CATEGORY")]
+        category: Option<String>,
+
+        /// Select patches referencing the specified Bugzilla issue (any when omitted)
+        #[arg(
+            short = 'b',
+            long = "bugzilla",
+            value_name = "ISSUE",
+            num_args = 0..=1,
+            default_missing_value = ""
+        )]
+        bugzilla: Option<String>,
     },
 
     /// Check for applicable patches
@@ -587,7 +655,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Do not install recommended packages
@@ -689,7 +762,7 @@ pub enum Command {
         #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
         from: Vec<String>,
 
-        /// Destination directory (default: current directory)
+        /// Destination directory (default: current directory; zypper uses its package cache)
         #[arg(
             short = 'd',
             long = "directory",
@@ -699,7 +772,7 @@ pub enum Command {
         )]
         directory: PathBuf,
 
-        /// Download every matching version, not only the best candidate
+        /// Download all packages and capabilities matching the arguments
         #[arg(long = "all-matches")]
         all_matches: bool,
 
@@ -793,7 +866,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Do not install recommended packages
@@ -828,7 +906,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Do not install recommended packages
@@ -852,7 +935,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Do not install recommended packages
@@ -879,7 +967,12 @@ pub enum Command {
         download_only: bool,
 
         /// Download mode: default, only, in-advance, in-heaps, as-needed
-        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        #[arg(
+            long = "download-mode",
+            alias = "download",
+            value_enum,
+            default_value_t = DownloadMode::Default
+        )]
         download_mode: DownloadMode,
 
         /// Package type
@@ -981,6 +1074,10 @@ pub enum Command {
         /// Disable automatic refresh
         #[arg(short = 'F', long = "no-refresh")]
         no_refresh: bool,
+
+        /// Service type (always auto-detected; option is ignored)
+        #[arg(short = 't', long = "type")]
+        service_type: bool,
     },
 
     /// Modify a repository index service
@@ -1010,21 +1107,45 @@ pub enum Command {
         #[arg(short = 'f', long = "refresh")]
         refresh: bool,
 
-        /// Disable automatic refresh (the global --no-refresh is also honored)
-        #[arg(short = 'F', long = "no-autorefresh")]
-        no_refresh_service: bool,
+        /// Disable automatic refresh
+        #[arg(short = 'F', long = "no-refresh", alias = "no-autorefresh")]
+        no_refresh: bool,
 
         /// Apply changes to local services
         #[arg(long = "local")]
         local: bool,
 
         /// Apply changes to remote services
-        #[arg(long = "remote")]
+        #[arg(short = 't', long = "remote")]
         remote: bool,
 
         /// Apply changes to services of the given type
-        #[arg(long = "medium-type", value_name = "TYPE")]
+        #[arg(short = 'm', long = "medium-type", value_name = "TYPE")]
         medium_type: Option<String>,
+
+        /// Add a repository alias to the list to enable on next refresh
+        #[arg(short = 'i', long = "ar-to-enable", value_name = "ALIAS")]
+        ar_to_enable: Vec<String>,
+
+        /// Add a repository alias to the list to disable on next refresh
+        #[arg(short = 'I', long = "ar-to-disable", value_name = "ALIAS")]
+        ar_to_disable: Vec<String>,
+
+        /// Remove a repository alias from the list to enable on next refresh
+        #[arg(short = 'j', long = "rr-to-enable", value_name = "ALIAS")]
+        rr_to_enable: Vec<String>,
+
+        /// Remove a repository alias from the list to disable on next refresh
+        #[arg(short = 'J', long = "rr-to-disable", value_name = "ALIAS")]
+        rr_to_disable: Vec<String>,
+
+        /// Clear the list of repositories to enable on next refresh
+        #[arg(short = 'k', long = "cl-to-enable")]
+        cl_to_enable: bool,
+
+        /// Clear the list of repositories to disable on next refresh
+        #[arg(short = 'K', long = "cl-to-disable")]
+        cl_to_disable: bool,
     },
 
     /// Remove a repository index service

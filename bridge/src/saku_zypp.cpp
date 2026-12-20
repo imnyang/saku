@@ -653,7 +653,26 @@ std::string service_json(const zypp::ServiceInfo& info) {
         << ",\"url\":" << json_escape(url)
         << ",\"enabled\":" << json_bool(info.enabled())
         << ",\"autorefresh\":" << json_bool(info.autorefresh())
-        << ",\"type\":" << json_escape(type) << "}";
+        << ",\"type\":" << json_escape(type)
+        << ",\"repos_to_enable\":[";
+    bool first = true;
+    for (auto it = info.reposToEnableBegin(); it != info.reposToEnableEnd(); ++it) {
+        if (!first) {
+            out << ',';
+        }
+        first = false;
+        out << json_escape(*it);
+    }
+    out << "],\"repos_to_disable\":[";
+    first = true;
+    for (auto it = info.reposToDisableBegin(); it != info.reposToDisableEnd(); ++it) {
+        if (!first) {
+            out << ',';
+        }
+        first = false;
+        out << json_escape(*it);
+    }
+    out << "]}";
     return out.str();
 }
 
@@ -3337,6 +3356,7 @@ char* saku_build_cache(const char* root, const char* alias, char** error_out) {
 }
 
 char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
+                  int match_exact, int case_sensitive, int file_list,
                   int installed_only, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         const bool system_only = installed_only != 0 && !ctx->has_repo_filter;
@@ -3348,12 +3368,26 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
 
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         const std::string needle = query != nullptr ? query : "";
+        const bool glob = !match_exact
+            && (needle.find('*') != std::string::npos
+                || needle.find('?') != std::string::npos);
 
         std::unordered_set<IdentId> matched;
         const auto collect = [&](const zypp::sat::SolvAttr& attr) {
             zypp::PoolQuery pool_query;
             pool_query.addKind(res_kind);
-            pool_query.setMatchSubstring();
+            if (match_exact != 0) {
+                pool_query.setMatchExact();
+            } else if (glob) {
+                pool_query.setMatchGlob();
+            } else {
+                pool_query.setMatchSubstring();
+            }
+            pool_query.setCaseSensitive(case_sensitive != 0);
+            if (file_list != 0
+                && attr == zypp::sat::SolvAttr::filelist) {
+                pool_query.setFilesMatchFullPath(true);
+            }
             pool_query.addAttribute(attr, needle);
             for (const auto& solv : pool_query) {
                 if (solv && solv.isKind(res_kind)) {
@@ -3361,8 +3395,12 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
                 }
             }
         };
-        collect(zypp::sat::SolvAttr::name);
-        if (search_descriptions) {
+        if (file_list != 0) {
+            collect(zypp::sat::SolvAttr::filelist);
+        } else {
+            collect(zypp::sat::SolvAttr::name);
+        }
+        if (search_descriptions != 0) {
             // Separate one-attribute queries let libsolv use its attribute
             // matcher instead of falling back to scanning every attribute.
             collect(zypp::sat::SolvAttr::summary);
@@ -3402,11 +3440,60 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
 }
 
 char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
-                const char* kind, char** error_out) {
+                int match_substrings, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         load_repository_pool(*ctx, true);
 
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
+        if (match_substrings != 0) {
+            std::unordered_set<IdentId> wanted;
+            for (size_t i = 0; i < spec_count; ++i) {
+                const std::string name = specs[i] != nullptr ? specs[i] : "";
+                zypp::PoolQuery query;
+                query.addKind(res_kind);
+                if (name.find('*') != std::string::npos
+                    || name.find('?') != std::string::npos) {
+                    query.setMatchGlob();
+                } else {
+                    query.setMatchSubstring();
+                }
+                query.setCaseSensitive(false);
+                query.addAttribute(zypp::sat::SolvAttr::name, name);
+                std::vector<IdentId> idents = unique_idents(query, res_kind);
+                if (idents.empty()) {
+                    throw zypp::Exception("package/capability not found: " + name);
+                }
+                for (const IdentId ident : idents) {
+                    wanted.insert(ident);
+                }
+            }
+            if (wanted.empty()) {
+                return std::string("{\"packages\":[]}");
+            }
+            FastCatalog catalog = build_catalog(res_kind, &wanted, true);
+            const std::set<std::string>* repos = repo_filter_for(*ctx);
+            std::vector<PackageEntry> entries;
+            entries.reserve(catalog.size());
+            for (auto& [ident, entry] : catalog) {
+                (void)ident;
+                const zypp::sat::Solvable selected =
+                    entry.candidate ? entry.candidate : entry.installed;
+                if (!selected) {
+                    continue;
+                }
+                if (repos != nullptr
+                    && repos->find(safe_repo_alias(selected)) == repos->end()) {
+                    continue;
+                }
+                std::string json =
+                    package_entry_json(entry.name, res_kind, selected, entry.installed);
+                entries.emplace_back(std::move(entry.name), std::move(json));
+            }
+            if (entries.empty()) {
+                throw zypp::Exception("package/capability not found");
+            }
+            return packages_json(std::move(entries));
+        }
         std::vector<std::string> names;
         names.reserve(spec_count);
         std::vector<std::vector<IdentId>> idents_per_spec;
@@ -3660,6 +3747,7 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
             std::string category;
             std::string severity;
             std::string summary;
+            std::string references_json = "[]";
             bool reboot_required = false;
             try {
                 zypp::Patch::constPtr patch =
@@ -3668,6 +3756,22 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
                     category = patch->category();
                     severity = patch->severity();
                     reboot_required = patch->rebootSuggested();
+                    std::ostringstream refs;
+                    refs << "[";
+                    bool first_ref = true;
+                    for (auto it = patch->referencesBegin();
+                         it != patch->referencesEnd(); ++it) {
+                        if (!first_ref) {
+                            refs << ',';
+                        }
+                        first_ref = false;
+                        refs << "{\"type\":" << json_escape(it.type())
+                             << ",\"id\":" << json_escape(it.id())
+                             << ",\"title\":" << json_escape(it.title())
+                             << ",\"href\":" << json_escape(it.href()) << "}";
+                    }
+                    refs << "]";
+                    references_json = refs.str();
                 }
             } catch (...) {
             }
@@ -3702,6 +3806,7 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
                 << ",\"needed\":" << json_bool(needed)
                 << ",\"installed\":" << json_bool(installed)
                 << ",\"reboot_required\":" << json_bool(reboot_required)
+                << ",\"references\":" << references_json
                 << ",\"summary\":" << json_escape(summary) << "}";
             entries.emplace_back(selectable.name, out.str());
         }
@@ -4450,7 +4555,12 @@ char* saku_add_service(saku_ctx* ctx, const char* alias, const char* name,
 }
 
 char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
-                          int enabled, int autorefresh, char** error_out) {
+                          int enabled, int autorefresh,
+                          const char* const* ar_to_enable, size_t ar_to_enable_count,
+                          const char* const* ar_to_disable, size_t ar_to_disable_count,
+                          const char* const* rr_to_enable, size_t rr_to_enable_count,
+                          const char* const* rr_to_disable, size_t rr_to_disable_count,
+                          int cl_to_enable, int cl_to_disable, char** error_out) {
     return guarded(error_out, [&]() {
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
@@ -4466,6 +4576,32 @@ char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
         }
         if (autorefresh >= 0) {
             info.setAutorefresh(autorefresh != 0);
+        }
+        if (cl_to_enable != 0) {
+            info.clearReposToEnable();
+        }
+        if (cl_to_disable != 0) {
+            info.clearReposToDisable();
+        }
+        for (size_t i = 0; i < ar_to_enable_count; ++i) {
+            if (ar_to_enable[i] != nullptr && *ar_to_enable[i] != '\0') {
+                info.addRepoToEnable(ar_to_enable[i]);
+            }
+        }
+        for (size_t i = 0; i < ar_to_disable_count; ++i) {
+            if (ar_to_disable[i] != nullptr && *ar_to_disable[i] != '\0') {
+                info.addRepoToDisable(ar_to_disable[i]);
+            }
+        }
+        for (size_t i = 0; i < rr_to_enable_count; ++i) {
+            if (rr_to_enable[i] != nullptr && *rr_to_enable[i] != '\0') {
+                info.delRepoToEnable(rr_to_enable[i]);
+            }
+        }
+        for (size_t i = 0; i < rr_to_disable_count; ++i) {
+            if (rr_to_disable[i] != nullptr && *rr_to_disable[i] != '\0') {
+                info.delRepoToDisable(rr_to_disable[i]);
+            }
         }
         manager.modifyService(service_alias, info);
         return std::string("{\"service\":")

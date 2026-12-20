@@ -177,11 +177,15 @@ pub trait Backend {
     fn search(
         &self,
         query: &str,
-        descriptions: bool,
         kind: PackageKind,
-        installed_only: bool,
+        options: &SearchOptions,
     ) -> Result<Vec<Package>>;
-    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>>;
+    fn info(
+        &self,
+        specs: &[String],
+        kind: PackageKind,
+        match_substrings: bool,
+    ) -> Result<Vec<Package>>;
     fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
     fn patches(&self) -> Result<Vec<Patch>>;
@@ -191,13 +195,17 @@ pub trait Backend {
     fn search_json(
         &self,
         _query: &str,
-        _descriptions: bool,
         _kind: PackageKind,
-        _installed_only: bool,
+        _options: &SearchOptions,
     ) -> Result<Option<String>> {
         Ok(None)
     }
-    fn info_json(&self, _specs: &[String], _kind: PackageKind) -> Result<Option<String>> {
+    fn info_json(
+        &self,
+        _specs: &[String],
+        _kind: PackageKind,
+        _match_substrings: bool,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
     fn what_provides_json(
@@ -398,6 +406,33 @@ pub struct PackageFilter {
     pub kind: PackageKind,
 }
 
+/// Search flags shared by backends (zypper `search` options).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SearchOptions {
+    /// Also search summaries and descriptions.
+    pub descriptions: bool,
+    /// Restrict results to installed packages.
+    pub installed_only: bool,
+    /// Match the whole query exactly instead of as a substring.
+    pub match_exact: bool,
+    /// Perform a case-sensitive match.
+    pub case_sensitive: bool,
+    /// Search the package file list instead of names.
+    pub file_list: bool,
+}
+
+/// An issue reference attached to a patch (Bugzilla, CVE, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchReference {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub href: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Patch {
     pub name: String,
@@ -413,6 +448,8 @@ pub struct Patch {
     pub installed: bool,
     #[serde(default)]
     pub reboot_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<PatchReference>,
     pub summary: String,
 }
 
@@ -611,6 +648,10 @@ pub struct Service {
     pub autorefresh: bool,
     #[serde(rename = "type", default)]
     pub service_type: String,
+    #[serde(default)]
+    pub repos_to_enable: Vec<String>,
+    #[serde(default)]
+    pub repos_to_disable: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -628,6 +669,12 @@ pub struct ModifyServiceRequest {
     pub name: Option<String>,
     pub enabled: Option<bool>,
     pub autorefresh: Option<bool>,
+    pub ar_to_enable: Vec<String>,
+    pub ar_to_disable: Vec<String>,
+    pub rr_to_enable: Vec<String>,
+    pub rr_to_disable: Vec<String>,
+    pub cl_to_enable: bool,
+    pub cl_to_disable: bool,
 }
 
 /// A file a download plan will fetch.

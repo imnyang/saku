@@ -141,6 +141,15 @@ struct PackageRow<'a> {
     summary: &'a str,
 }
 
+struct UpdateRow<'a> {
+    installed: bool,
+    repo: &'a str,
+    name: &'a str,
+    current: &'a str,
+    available: &'a str,
+    arch: &'a str,
+}
+
 #[derive(Serialize)]
 struct PackagesOut<'a> {
     packages: &'a [Package],
@@ -351,6 +360,96 @@ impl Printer {
             })
             .collect();
         self.print_package_rows(&rows);
+    }
+
+    pub fn list_updates(&self, packages: &[Package]) {
+        if self.json {
+            self.emit_json(&PackagesOut { packages });
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        let rows: Vec<UpdateRow<'_>> = packages
+            .iter()
+            .map(|package| UpdateRow {
+                installed: package.is_installed(),
+                repo: &package.repo,
+                name: &package.name,
+                current: package.installed_version.as_deref().unwrap_or("-"),
+                available: &package.version,
+                arch: &package.arch,
+            })
+            .collect();
+        self.print_update_rows(&rows);
+    }
+
+    /// Print a `list-updates` table from the backend's JSON response.
+    pub fn list_updates_json(&self, raw: &str) -> Result<()> {
+        if self.json {
+            return self.emit_raw_json(raw);
+        }
+        if self.quiet {
+            return Ok(());
+        }
+        let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+        let rows: Vec<UpdateRow<'_>> = doc
+            .packages
+            .iter()
+            .map(|package| UpdateRow {
+                installed: package.installed_version.is_some(),
+                repo: package.repo.as_ref(),
+                name: package.name.as_ref(),
+                current: package.installed_version.as_deref().unwrap_or("-"),
+                available: package.version.as_ref(),
+                arch: package.arch.as_ref(),
+            })
+            .collect();
+        self.print_update_rows(&rows);
+        Ok(())
+    }
+
+    fn print_update_rows(&self, packages: &[UpdateRow<'_>]) {
+        if self.quiet {
+            return;
+        }
+        if packages.is_empty() {
+            println!("No updates found.");
+            return;
+        }
+        if self.terse {
+            for package in packages {
+                let status = if package.installed { "v" } else { "-" };
+                println!(
+                    "{status}|{}|{}|{}|{}|{}",
+                    package.repo, package.name, package.current, package.available, package.arch
+                );
+            }
+            return;
+        }
+
+        let headers = [
+            "S",
+            "Repository",
+            "Name",
+            "Current Version",
+            "Available Version",
+            "Arch",
+        ];
+        let rows: Vec<Vec<String>> = packages
+            .iter()
+            .map(|package| {
+                vec![
+                    if package.installed { "v" } else { " " }.to_string(),
+                    package.repo.to_string(),
+                    package.name.to_string(),
+                    package.current.to_string(),
+                    package.available.to_string(),
+                    package.arch.to_string(),
+                ]
+            })
+            .collect();
+        print_table(&headers, &rows);
     }
 
     /// Print a package list from the backend's JSON response without

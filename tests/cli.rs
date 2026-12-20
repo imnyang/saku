@@ -1344,6 +1344,285 @@ fn shell_runs_commands_from_stdin() {
     assert!(stream.next().is_none());
 }
 
+#[test]
+fn list_updates_human_output_uses_zypper_columns() {
+    let output = run_raw(&["lu"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("S | Repository"), "stdout: {stdout}");
+    assert!(stdout.contains("Name"), "stdout: {stdout}");
+    assert!(stdout.contains("Current Version"), "stdout: {stdout}");
+    assert!(stdout.contains("Available Version"), "stdout: {stdout}");
+    assert!(stdout.contains("Arch"), "stdout: {stdout}");
+    assert!(stdout.contains("kernel-default"), "stdout: {stdout}");
+    assert!(stdout.contains("6.12.6-1.1"), "stdout: {stdout}");
+    assert!(stdout.contains("6.12.8-1.1"), "stdout: {stdout}");
+
+    // JSON keeps the existing packages document shape.
+    let value = saku(&["--json", "lu"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(
+        packages
+            .iter()
+            .any(|package| package["name"] == "kernel-default"
+                && package["installed_version"] == "6.12.6-1.1"
+                && package["version"] == "6.12.8-1.1")
+    );
+
+    let terse = run_raw(&["--terse", "lu"]);
+    assert!(terse.status.success());
+    let terse = String::from_utf8_lossy(&terse.stdout);
+    assert!(
+        terse.contains("v|repo-update|kernel-default|6.12.6-1.1|6.12.8-1.1|x86_64"),
+        "stdout: {terse}"
+    );
+}
+
+#[test]
+fn patch_listing_filters_category_and_bugzilla() {
+    let security = saku(&["--json", "list-patches", "-g", "security"]);
+    let patches = security["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["name"], "openSUSE-2026-1");
+    assert_eq!(patches[0]["category"], "security");
+
+    let recommended = saku(&["--json", "lp", "--all", "-g", "recommended"]);
+    let patches = recommended["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["name"], "openSUSE-2026-2");
+
+    let optional = saku(&["--json", "pch", "-g", "optional"]);
+    let patches = optional["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["name"], "openSUSE-2025-99");
+
+    let any_bugzilla = saku(&["--json", "lp", "--all", "--bugzilla"]);
+    let patches = any_bugzilla["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 2);
+
+    let issue = saku(&["--json", "lp", "--all", "-b12345"]);
+    let patches = issue["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["name"], "openSUSE-2026-1");
+
+    let issue = saku(&["--json", "pch", "--bugzilla=67890"]);
+    let patches = issue["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["name"], "openSUSE-2026-2");
+
+    let none = saku(&["--json", "lp", "-g", "no-such-category"]);
+    assert!(none["patches"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn search_flags_match_exact_case_and_file_list() {
+    let exact = saku(&["--json", "search", "-x", "vim"]);
+    let names: Vec<&str> = exact["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["vim"]);
+
+    let no_partial = saku(&["--json", "search", "-x", "vi"]);
+    assert!(no_partial["packages"].as_array().unwrap().is_empty());
+
+    let case_sensitive_miss = saku(&["--json", "search", "-C", "Vim"]);
+    assert!(
+        case_sensitive_miss["packages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let case_sensitive_hit = saku(&["--json", "search", "-C", "vim"]);
+    assert!(
+        case_sensitive_hit["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "vim")
+    );
+
+    let files = saku(&["--json", "search", "-f", "/usr/bin/zypper"]);
+    assert!(
+        files["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "zypper")
+    );
+    let exact_file = saku(&["--json", "search", "-f", "-x", "/usr/bin/vim"]);
+    let names: Vec<&str> = exact_file["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["vim"]);
+    let no_file = saku(&["--json", "search", "-f", "/usr/bin/no-such-file"]);
+    assert!(no_file["packages"].as_array().unwrap().is_empty());
+
+    let wildcard = saku(&["--json", "search", "libzypp*"]);
+    let names: Vec<&str> = wildcard["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["libzypp", "libzypp-devel"]);
+
+    let substrings = saku(&["--json", "search", "--match-substrings", "zypp"]);
+    assert!(
+        substrings["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "zypper")
+    );
+}
+
+#[test]
+fn info_match_substrings_lists_partial_name_matches() {
+    let value = saku(&["--json", "info", "-s", "zypp"]);
+    let names: Vec<&str> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["libzypp", "libzypp-devel", "zypper"]);
+
+    // Exact lookup of a partial name must still fail.
+    let exact = run_raw(&["--json", "info", "zypp"]);
+    assert!(!exact.status.success());
+
+    let output = run_raw(&["--json", "info", "--match-substrings", "libzypp"]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["libzypp", "libzypp-devel"]);
+}
+
+#[test]
+fn download_all_matches_expands_capabilities_and_wildcards() {
+    let capability = saku(&[
+        "--json",
+        "download",
+        "--all-matches",
+        "firefox-esr",
+        "--dry-run",
+        "--no-refresh",
+    ]);
+    let actions = capability["plan"]["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| action["name"] == "firefox"));
+
+    let wildcard = saku(&[
+        "--json",
+        "download",
+        "--all-matches",
+        "libzypp*",
+        "--dry-run",
+        "--no-refresh",
+    ]);
+    let actions = wildcard["plan"]["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| action["name"] == "libzypp"));
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "libzypp-devel")
+    );
+
+    let directory = temp_root("download-all-matches");
+    let value = saku(&[
+        "--json",
+        "download",
+        "--all-matches",
+        "libzypp*",
+        "--directory",
+        directory.to_str().unwrap(),
+        "--no-refresh",
+    ]);
+    let downloaded: Vec<&str> = value["downloaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    assert_eq!(downloaded.len(), 2);
+    assert!(
+        downloaded
+            .iter()
+            .any(|path| path.ends_with("libzypp-17.38.17-1.1.x86_64.rpm"))
+    );
+    assert!(
+        downloaded
+            .iter()
+            .any(|path| path.ends_with("libzypp-devel-17.38.17-1.1.x86_64.rpm"))
+    );
+    for path in downloaded {
+        assert!(std::path::Path::new(path).is_file(), "missing {path}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn modifyservice_supports_ris_repository_lists() {
+    let state = temp_state("services-ris");
+    let value = run_saku(
+        &[
+            "--json",
+            "addservice",
+            "https://example.test/repo/repoindex.xml",
+            "mycap",
+            "-t",
+        ],
+        Some(&state),
+    );
+    assert_eq!(value["service"]["repos_to_enable"], serde_json::json!([]));
+
+    let value = run_saku(
+        &[
+            "--json", "ms", "mycap", "-i", "repo-a", "-i", "repo-b", "-I", "repo-c", "-m", "RIS",
+        ],
+        Some(&state),
+    );
+    assert_eq!(
+        value["service"]["repos_to_enable"],
+        serde_json::json!(["repo-a", "repo-b"])
+    );
+    assert_eq!(
+        value["service"]["repos_to_disable"],
+        serde_json::json!(["repo-c"])
+    );
+
+    let value = run_saku(
+        &["--json", "ms", "mycap", "-j", "repo-a", "-J", "repo-c"],
+        Some(&state),
+    );
+    assert_eq!(
+        value["service"]["repos_to_enable"],
+        serde_json::json!(["repo-b"])
+    );
+    assert_eq!(value["service"]["repos_to_disable"], serde_json::json!([]));
+
+    let value = run_saku(&["--json", "ms", "mycap", "-k"], Some(&state));
+    assert_eq!(value["service"]["repos_to_enable"], serde_json::json!([]));
+
+    let value = run_saku(&["--json", "ms", "mycap", "-I", "repo-d"], Some(&state));
+    assert_eq!(
+        value["service"]["repos_to_disable"],
+        serde_json::json!(["repo-d"])
+    );
+    let value = run_saku(&["--json", "ms", "mycap", "-K"], Some(&state));
+    assert_eq!(value["service"]["repos_to_disable"], serde_json::json!([]));
+    let _ = std::fs::remove_file(&state);
+}
+
 fn installed_names(value: &Value) -> Vec<String> {
     let mut names: Vec<String> = value["packages"]
         .as_array()

@@ -9,9 +9,9 @@ use crate::backend::{
     AddRepoRequest, AddServiceRequest, Backend, CleanReport, CleanRequest, CommitReport,
     ConflictResolver, DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage,
     ModifyRepoRequest, ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense,
-    Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanDownload, PlanRequest, ProcessFile,
-    ProcessInfo, RefreshReport, Repo, RepoRefresh, Service, TransactionPlan,
-    read_requested_locales, write_requested_locales,
+    Patch, PatchReference, PlanAction, PlanActionGroup, PlanActionKind, PlanDownload, PlanRequest,
+    ProcessFile, ProcessInfo, RefreshReport, Repo, RepoRefresh, SearchOptions, Service,
+    TransactionPlan, read_requested_locales, write_requested_locales,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -275,34 +275,56 @@ impl Backend for MockBackend {
     fn search(
         &self,
         query: &str,
-        descriptions: bool,
         kind: PackageKind,
-        installed_only: bool,
+        options: &SearchOptions,
     ) -> Result<Vec<Package>> {
         if kind != PackageKind::Package {
             return Ok(Vec::new());
         }
         let state = self.state.lock().unwrap();
         let allowed = self.allowed_repos();
-        let needle = query.to_lowercase();
         let mut results: Vec<Package> = state
             .catalog
             .iter()
             .filter(|package| {
-                allowed
+                if !allowed
                     .as_ref()
                     .is_none_or(|set| set.contains(&package.repo))
-                    && (package.name.to_lowercase().contains(&needle)
-                        || (descriptions && package.summary.to_lowercase().contains(&needle)))
+                {
+                    return false;
+                }
+                let primary = if options.file_list {
+                    package_file_matches(package, query, options)
+                } else {
+                    text_matches(
+                        &package.name,
+                        query,
+                        options.match_exact,
+                        options.case_sensitive,
+                    )
+                };
+                primary
+                    || (options.descriptions
+                        && text_matches(
+                            &package.summary,
+                            query,
+                            options.match_exact,
+                            options.case_sensitive,
+                        ))
             })
             .map(|package| view(package, &state.installed))
-            .filter(|package| !installed_only || package.is_installed())
+            .filter(|package| !options.installed_only || package.is_installed())
             .collect();
         results.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(results)
     }
 
-    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>> {
+    fn info(
+        &self,
+        specs: &[String],
+        kind: PackageKind,
+        match_substrings: bool,
+    ) -> Result<Vec<Package>> {
         if kind != PackageKind::Package && !specs.is_empty() {
             return Err(Error::PackageNotFound(specs[0].clone()));
         }
@@ -310,17 +332,27 @@ impl Backend for MockBackend {
         let allowed = self.allowed_repos();
         let mut results = Vec::new();
         for spec in specs {
-            let package = state
+            let mut matched: Vec<&Package> = state
                 .catalog
                 .iter()
-                .find(|package| {
-                    package.name == *spec
-                        && allowed
-                            .as_ref()
-                            .is_none_or(|set| set.contains(&package.repo))
+                .filter(|package| {
+                    allowed
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&package.repo))
+                        && if match_substrings {
+                            package.name.to_lowercase().contains(&spec.to_lowercase())
+                        } else {
+                            package.name == *spec
+                        }
                 })
-                .ok_or_else(|| Error::PackageNotFound(spec.clone()))?;
-            results.push(view(package, &state.installed));
+                .collect();
+            if matched.is_empty() {
+                return Err(Error::PackageNotFound(spec.clone()));
+            }
+            matched.sort_by(|a, b| a.name.cmp(&b.name));
+            for package in matched {
+                results.push(view(package, &state.installed));
+            }
         }
         Ok(results)
     }
@@ -452,9 +484,26 @@ impl Backend for MockBackend {
         match request.action {
             PlanActionGroup::Install => {
                 for spec in &request.specs {
-                    let Some(entry) = state.catalog.iter().find(|package| {
-                        package.name == *spec && active(package) && from_match(package)
-                    }) else {
+                    let entry = state
+                        .catalog
+                        .iter()
+                        .find(|package| {
+                            package.name == *spec && active(package) && from_match(package)
+                        })
+                        .or_else(|| {
+                            let mut providers: Vec<&Package> = state
+                                .catalog
+                                .iter()
+                                .filter(|package| {
+                                    active(package)
+                                        && from_match(package)
+                                        && provides_package(package, spec)
+                                })
+                                .collect();
+                            providers.sort_by(|a, b| a.name.cmp(&b.name));
+                            providers.into_iter().next()
+                        });
+                    let Some(entry) = entry else {
                         return Err(Error::PackageNotFound(spec.clone()));
                     };
                     let installed = state.installed.get(&entry.name).cloned();
@@ -905,6 +954,8 @@ impl Backend for MockBackend {
             enabled: request.enabled,
             autorefresh: request.autorefresh,
             service_type: "RIS".to_string(),
+            repos_to_enable: Vec::new(),
+            repos_to_disable: Vec::new(),
         };
         state.services.push(service.clone());
         self.persist(&state)?;
@@ -926,6 +977,30 @@ impl Backend for MockBackend {
         }
         if let Some(autorefresh) = request.autorefresh {
             service.autorefresh = autorefresh;
+        }
+        if request.cl_to_enable {
+            service.repos_to_enable.clear();
+        }
+        if request.cl_to_disable {
+            service.repos_to_disable.clear();
+        }
+        for alias in &request.ar_to_enable {
+            if !service.repos_to_enable.contains(alias) {
+                service.repos_to_enable.push(alias.clone());
+            }
+            service.repos_to_enable.sort();
+        }
+        for alias in &request.ar_to_disable {
+            if !service.repos_to_disable.contains(alias) {
+                service.repos_to_disable.push(alias.clone());
+            }
+            service.repos_to_disable.sort();
+        }
+        for alias in &request.rr_to_enable {
+            service.repos_to_enable.retain(|known| known != alias);
+        }
+        for alias in &request.rr_to_disable {
+            service.repos_to_disable.retain(|known| known != alias);
         }
         let result = service.clone();
         self.persist(&state)?;
@@ -1025,6 +1100,65 @@ fn has_update(package: &Package) -> bool {
         &package.installed_version,
         Some(version) if version != &package.version
     )
+}
+
+fn text_matches(haystack: &str, needle: &str, exact: bool, case_sensitive: bool) -> bool {
+    let (haystack, needle) = if case_sensitive {
+        (haystack.to_string(), needle.to_string())
+    } else {
+        (haystack.to_lowercase(), needle.to_lowercase())
+    };
+    if exact {
+        haystack == needle
+    } else if needle.contains('*') || needle.contains('?') {
+        mock_wildcard_match(&needle, &haystack)
+    } else {
+        haystack.contains(&needle)
+    }
+}
+
+fn mock_wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn package_file_matches(package: &Package, query: &str, options: &SearchOptions) -> bool {
+    let synthetic = format!("/usr/bin/{}", package.name);
+    let share = format!("/usr/share/{}", package.name);
+    let known: &[&str] = match package.name.as_str() {
+        "libzypp" => &["/usr/lib64/libzypp.so.17", "/usr/include/zypp/zypp.h"],
+        "zypper" => &["/usr/bin/zypper", "/usr/share/man/man8/zypper.8.gz"],
+        "vim" => &["/usr/bin/vim", "/usr/share/vim/vimrc"],
+        _ => &[],
+    };
+    known
+        .iter()
+        .copied()
+        .chain([synthetic.as_str(), share.as_str()])
+        .any(|path| text_matches(path, query, options.match_exact, options.case_sensitive))
 }
 
 fn provides_package(package: &Package, spec: &str) -> bool {
@@ -1156,6 +1290,7 @@ fn patch(
         needed: false,
         installed: false,
         reboot_required,
+        references: Vec::new(),
         summary: summary.to_string(),
     }
 }
@@ -1262,7 +1397,7 @@ fn seed() -> (
         ),
     ];
 
-    let patches = vec![
+    let mut patches = vec![
         patch(
             "openSUSE-2026-1",
             "1-1",
@@ -1291,6 +1426,18 @@ fn seed() -> (
             false,
         ),
     ];
+    patches[0].references.push(PatchReference {
+        kind: "bugzilla".to_string(),
+        id: "12345".to_string(),
+        title: "Kernel security issue".to_string(),
+        href: String::new(),
+    });
+    patches[1].references.push(PatchReference {
+        kind: "bugzilla".to_string(),
+        id: "67890".to_string(),
+        title: "Vim regression".to_string(),
+        href: String::new(),
+    });
 
     let mut installed = BTreeMap::new();
     installed.insert("libzypp".to_string(), "17.38.17-1.1".to_string());

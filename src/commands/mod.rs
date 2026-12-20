@@ -6,8 +6,8 @@ use serde_json::json;
 
 use crate::backend::{
     AddRepoRequest, AddServiceRequest, Backend, CleanRequest, ConflictResolver, DownloadMode,
-    ModifyRepoRequest, ModifyServiceRequest, PackageFilter, PackageKind, PlanActionGroup,
-    PlanRequest, Repo, ResolverProblem, Service,
+    ModifyRepoRequest, ModifyServiceRequest, PackageFilter, PackageKind, Patch, PlanActionGroup,
+    PlanRequest, Repo, ResolverProblem, SearchOptions, Service,
 };
 use crate::cli::Command;
 use crate::error::{Error, Result};
@@ -179,14 +179,77 @@ fn show_info(
     out: &Printer,
     specs: &[String],
     kind: PackageKind,
+    match_substrings: bool,
 ) -> Result<()> {
-    if let Some(raw) = backend.info_json(specs, kind)? {
+    if let Some(raw) = backend.info_json(specs, kind, match_substrings)? {
         out.package_details_json(&raw)?;
         return Ok(());
     }
-    let packages = backend.info(specs, kind)?;
+    let packages = backend.info(specs, kind, match_substrings)?;
     out.package_details(&packages);
     Ok(())
+}
+
+fn filter_patches(patches: &mut Vec<Patch>, category: Option<&str>, bugzilla: Option<&str>) {
+    if let Some(category) = category {
+        patches.retain(|patch| patch.category.eq_ignore_ascii_case(category));
+    }
+    if let Some(issue) = bugzilla {
+        let wanted: Vec<&str> = issue
+            .split(',')
+            .map(str::trim)
+            .map(|value| value.trim_start_matches('#'))
+            .filter(|value| !value.is_empty())
+            .collect();
+        patches.retain(|patch| {
+            patch.references.iter().any(|reference| {
+                reference.kind.eq_ignore_ascii_case("bugzilla")
+                    && (wanted.is_empty()
+                        || wanted
+                            .iter()
+                            .any(|id| *id == reference.id.trim_start_matches('#')))
+            })
+        });
+    }
+}
+
+fn expand_download_matches(
+    backend: &dyn Backend,
+    specs: &[String],
+    kind: PackageKind,
+    from_repos: &[String],
+) -> Result<Vec<String>> {
+    let mut expanded = Vec::new();
+    for spec in specs {
+        let matches = if spec.contains('*') || spec.contains('?') {
+            backend.search(
+                spec,
+                kind,
+                &SearchOptions {
+                    descriptions: false,
+                    installed_only: false,
+                    match_exact: false,
+                    case_sensitive: false,
+                    file_list: false,
+                },
+            )?
+        } else {
+            backend.what_provides(std::slice::from_ref(spec), kind)?
+        };
+        let matches: Vec<_> = matches
+            .into_iter()
+            .filter(|package| from_repos.is_empty() || from_repos.contains(&package.repo))
+            .collect();
+        if matches.is_empty() {
+            return Err(Error::PackageNotFound(spec.clone()));
+        }
+        for package in matches {
+            if !expanded.contains(&package.name) {
+                expanded.push(package.name);
+            }
+        }
+    }
+    Ok(expanded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,37 +592,49 @@ pub fn dispatch(
             installed_only,
             not_installed_only,
             search_descriptions,
+            match_exact,
+            match_substrings: _,
+            case_sensitive,
+            file_list,
             kind,
         } => {
             let query = query.join(" ");
-            if !not_installed_only
-                && let Some(raw) =
-                    backend.search_json(&query, search_descriptions, kind, installed_only)?
-            {
+            let options = SearchOptions {
+                descriptions: search_descriptions,
+                installed_only,
+                match_exact,
+                case_sensitive,
+                file_list,
+            };
+            if !not_installed_only && let Some(raw) = backend.search_json(&query, kind, &options)? {
                 out.packages_json(&raw)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let mut packages = backend.search(&query, search_descriptions, kind, installed_only)?;
+            let mut packages = backend.search(&query, kind, &options)?;
             if not_installed_only {
                 packages.retain(|package| !package.is_installed());
             }
             out.packages(&packages);
         }
 
-        Command::Info { specs, kind } => {
-            show_info(backend, out, &specs, kind)?;
+        Command::Info {
+            specs,
+            match_substrings,
+            kind,
+        } => {
+            show_info(backend, out, &specs, kind, match_substrings)?;
         }
 
         Command::PatchInfo { specs } => {
-            show_info(backend, out, &specs, PackageKind::Patch)?;
+            show_info(backend, out, &specs, PackageKind::Patch, false)?;
         }
 
         Command::PatternInfo { specs } => {
-            show_info(backend, out, &specs, PackageKind::Pattern)?;
+            show_info(backend, out, &specs, PackageKind::Pattern, false)?;
         }
 
         Command::ProductInfo { specs } => {
-            show_info(backend, out, &specs, PackageKind::Product)?;
+            show_info(backend, out, &specs, PackageKind::Product, false)?;
         }
 
         Command::WhatProvides { capabilities, kind } => {
@@ -595,7 +670,12 @@ pub fn dispatch(
                 all_updates: all,
                 kind,
             };
-            show_packages(backend, out, &filter)?;
+            if let Some(raw) = backend.packages_json(&filter)? {
+                out.list_updates_json(&raw)?;
+            } else {
+                let packages = backend.packages(&filter)?;
+                out.list_updates(&packages);
+            }
         }
 
         Command::Patterns {
@@ -832,15 +912,22 @@ pub fn dispatch(
             )?;
         }
 
-        Command::Patches { repos } => {
+        Command::Patches {
+            repos,
+            category,
+            bugzilla,
+        } => {
             apply_repo_filter(backend, &repos)?;
-            if out.json_mode()
+            if category.is_none()
+                && bugzilla.is_none()
+                && out.json_mode()
                 && let Some(raw) = backend.patches_json()?
             {
                 out.emit_raw_json(&raw)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let patches = backend.patches()?;
+            let mut patches = backend.patches()?;
+            filter_patches(&mut patches, category.as_deref(), bugzilla.as_deref());
             out.patches(&patches);
         }
 
@@ -876,8 +963,14 @@ pub fn dispatch(
             }
         }
 
-        Command::ListPatches { all } => {
+        Command::ListPatches {
+            all,
+            category,
+            bugzilla,
+        } => {
             if all
+                && category.is_none()
+                && bugzilla.is_none()
                 && out.json_mode()
                 && let Some(raw) = backend.patches_json()?
             {
@@ -885,6 +978,7 @@ pub fn dispatch(
                 return Ok(ExitCode::SUCCESS);
             }
             let mut patches = backend.patches()?;
+            filter_patches(&mut patches, category.as_deref(), bugzilla.as_deref());
             if !all {
                 patches.retain(|patch| patch.needed);
             }
@@ -1048,12 +1142,12 @@ pub fn dispatch(
             no_recommends,
             yes,
         } => {
-            if all_matches {
-                return Err(Error::Backend(
-                    "download --all-matches is not supported by this backend".into(),
-                ));
-            }
             let from_repos = resolve_from_repos(backend, &from)?;
+            let specs = if all_matches {
+                expand_download_matches(backend, &specs, kind, &from_repos)?
+            } else {
+                specs
+            };
             let request = PlanRequest {
                 action: PlanActionGroup::Install,
                 specs,
@@ -1570,6 +1664,7 @@ pub fn dispatch(
             disable,
             refresh,
             no_refresh: no_service_refresh,
+            service_type: _,
         } => {
             if enable && disable {
                 return Err(Error::Backend(
@@ -1603,10 +1698,16 @@ pub fn dispatch(
             enable,
             disable,
             refresh,
-            no_refresh_service,
+            no_refresh: no_refresh_service,
             local,
             remote,
             medium_type,
+            ar_to_enable,
+            ar_to_disable,
+            rr_to_enable,
+            rr_to_disable,
+            cl_to_enable,
+            cl_to_disable,
         } => {
             if enable && disable {
                 return Err(Error::Backend(
@@ -1633,7 +1734,13 @@ pub fn dispatch(
             } else {
                 None
             };
-            if name.is_none() && enabled.is_none() && autorefresh.is_none() {
+            let has_ris_changes = !ar_to_enable.is_empty()
+                || !ar_to_disable.is_empty()
+                || !rr_to_enable.is_empty()
+                || !rr_to_disable.is_empty()
+                || cl_to_enable
+                || cl_to_disable;
+            if name.is_none() && enabled.is_none() && autorefresh.is_none() && !has_ris_changes {
                 return Err(Error::Backend("no service changes requested".into()));
             }
             let all_services = backend.services()?;
@@ -1676,6 +1783,12 @@ pub fn dispatch(
                     name: name.clone(),
                     enabled,
                     autorefresh,
+                    ar_to_enable: ar_to_enable.clone(),
+                    ar_to_disable: ar_to_disable.clone(),
+                    rr_to_enable: rr_to_enable.clone(),
+                    rr_to_disable: rr_to_disable.clone(),
+                    cl_to_enable,
+                    cl_to_disable,
                 };
                 modified.push(backend.modify_service(&request)?);
             }

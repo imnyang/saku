@@ -59,10 +59,7 @@ jobs:
           rm -rf /var/cache/zypp/raw /var/cache/zypp/solv
           cargo run --locked --quiet -- refresh
       - name: Build the test rpm
-        run: |
-          rpmbuild -bb --define "_rpmdir $PWD/tests/fixtures/rpms" \
-            --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
-            tests/fixtures/saku-fixture.spec
+        run: tests/fixtures/build-fixture-rpm.sh
       - name: Real libzypp tests
         # As root every saku process takes libzypp's global lock.
         run: cargo test --locked --test real -- --test-threads=1

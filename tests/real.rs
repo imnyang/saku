@@ -567,14 +567,31 @@ fn local_rpm_fixture() -> PathBuf {
     ))
 }
 
+/// Returns the local rpm fixture, or `None` after printing a clear skip
+/// message when it has not been built yet.
+fn local_rpm_fixture_or_skip(test: &str) -> Option<PathBuf> {
+    let rpm = local_rpm_fixture();
+    if rpm.is_file() {
+        return Some(rpm);
+    }
+    eprintln!(
+        "skipped {test}: fixture rpm not found at {}; build it with \
+         tests/fixtures/build-fixture-rpm.sh (requires rpm-build)",
+        rpm.display()
+    );
+    None
+}
+
 #[test]
 fn real_local_rpm_dry_run_resolves_staged_plan() {
     if !real_enabled() {
         return skip_real();
     }
+    let Some(rpm) = local_rpm_fixture_or_skip("real_local_rpm_dry_run_resolves_staged_plan") else {
+        return;
+    };
     assert!(!saku_fixture_installed(), "fixture must not be installed");
 
-    let rpm = local_rpm_fixture();
     let value = run_saku(&["--json", "install", "--dry-run", rpm.to_str().unwrap()]);
 
     assert!(value["result"].is_null(), "dry-run must not commit");

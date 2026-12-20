@@ -1,4 +1,6 @@
 # Dummy package for the local rpm tests in tests/real.rs. Build it with:
+#   tests/fixtures/build-fixture-rpm.sh
+# or directly with:
 #   rpmbuild -bb --define "_rpmdir $PWD/tests/fixtures/rpms" \
 #     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
 #     tests/fixtures/saku-fixture.spec

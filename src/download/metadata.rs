@@ -422,6 +422,24 @@ mod tests {
     }
 
     #[test]
+    fn staging_root_removes_only_stale_directories() {
+        let cache = tempfile::tempdir().unwrap();
+        let fresh = cache.path().join("refresh-fresh");
+        let stale = cache.path().join("refresh-stale");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        assert_eq!(staging_root(cache.path()), cache.path());
+        assert!(fresh.is_dir(), "recent staging directory must survive");
+        assert!(!stale.exists(), "stale staging directory must be removed");
+    }
+
+    #[test]
     fn unavailable_signature_or_bad_metadata_is_left_to_libzypp() {
         let cache = tempfile::tempdir().unwrap();
         let (url, _) = serve(vec![

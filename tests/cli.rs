@@ -405,6 +405,92 @@ fn batch_queries_return_all_requested_items() {
 }
 
 #[test]
+fn zypper_compatible_commands_and_aliases() {
+    let updates = saku(&["--json", "packages", "--updates"]);
+    let lu = saku(&["--json", "lu", "-a"]);
+    assert_eq!(lu["packages"], updates["packages"]);
+    let list_updates = saku(&["--json", "list-updates", "-a"]);
+    assert_eq!(list_updates["packages"], updates["packages"]);
+
+    let value = saku(&["--json", "show", "vim"]);
+    assert_eq!(value["packages"][0]["name"], "vim");
+
+    let patches = saku(&["--json", "list-patches", "--all"]);
+    let pch = saku(&["--json", "pch"]);
+    assert_eq!(pch["patches"], patches["patches"]);
+
+    let output = run_raw(&["pchk"]);
+    assert_eq!(output.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("patches needed"));
+
+    for args in [
+        &["--json", "pt"][..],
+        &["--json", "patterns"],
+        &["--json", "pd"],
+        &["--json", "products"],
+    ] {
+        let value = saku(args);
+        assert!(value["packages"].is_array(), "{args:?}");
+    }
+
+    let value = saku(&["--json", "nr", "repo-oss", "renamed-oss"]);
+    assert_eq!(value["renamed"]["from"], "repo-oss");
+    assert_eq!(value["renamed"]["to"], "renamed-oss");
+
+    let value = saku(&["--json", "--no-refresh", "dist-upgrade", "--dry-run"]);
+    assert_eq!(value["dry_run"], true);
+}
+
+#[test]
+fn zypper_compatible_short_options_and_global_flags() {
+    let installed = saku(&["--json", "search", "-i", "vim"]);
+    assert!(
+        installed["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|package| package["installed_version"].is_string())
+    );
+    let not_installed = saku(&["--json", "search", "-u", "git"]);
+    assert!(
+        not_installed["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|package| package["installed_version"].is_null())
+    );
+    let installed = saku(&["--json", "pa", "-i"]);
+    assert!(!installed["packages"].as_array().unwrap().is_empty());
+
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-noninteractive-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+    let value = run_saku(
+        &["--json", "-n", "install", "htop", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(value["result"]["actions"], 1);
+    let _ = std::fs::remove_file(&state);
+
+    let root = std::env::temp_dir().join(format!("saku-mock-root-{}", std::process::id()));
+    let value = saku(&["--json", "-R", root.to_str().unwrap(), "needs-rebooting"]);
+    assert_eq!(value["reboot_required"], false);
+    let value = saku(&[
+        "--json",
+        "--installroot",
+        root.to_str().unwrap(),
+        "needs-rebooting",
+    ]);
+    assert_eq!(value["reboot_required"], false);
+}
+
+#[test]
 fn search_json_finds_packages() {
     let value = saku(&["--json", "search", "vim"]);
     let packages = value["packages"].as_array().expect("packages array");

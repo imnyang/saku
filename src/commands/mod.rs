@@ -79,6 +79,40 @@ fn normalize_priority(priority: Option<i32>) -> Option<i32> {
     })
 }
 
+fn apply_repo_filter(backend: &dyn Backend, specs: &[String]) -> Result<()> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let repos = backend.repos()?;
+    let aliases = resolve_repo_specs(&repos, specs)?;
+    backend.set_repo_filter(&aliases)
+}
+
+fn show_packages(backend: &dyn Backend, out: &Printer, filter: &PackageFilter) -> Result<()> {
+    if let Some(raw) = backend.packages_json(filter)? {
+        out.packages_json(&raw)?;
+        return Ok(());
+    }
+    let packages = backend.packages(filter)?;
+    out.packages(&packages);
+    Ok(())
+}
+
+fn show_info(
+    backend: &dyn Backend,
+    out: &Printer,
+    specs: &[String],
+    kind: PackageKind,
+) -> Result<()> {
+    if let Some(raw) = backend.info_json(specs, kind)? {
+        out.package_details_json(&raw)?;
+        return Ok(());
+    }
+    let packages = backend.info(specs, kind)?;
+    out.package_details(&packages);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_repo_requests(
     url: String,
@@ -147,6 +181,7 @@ pub fn dispatch(
     command: Command,
     out: &mut Printer,
     no_refresh: bool,
+    non_interactive: bool,
     auto_agree_with_licenses: bool,
     auto_agree_with_product_licenses: bool,
 ) -> Result<ExitCode> {
@@ -358,6 +393,42 @@ pub fn dispatch(
             }
         }
 
+        Command::RenameRepo { repo, new_alias } => {
+            let repos = backend.repos()?;
+            let old_alias = resolve_repo_specs(&repos, std::slice::from_ref(&repo))?[0].clone();
+            if repos.iter().any(|known| known.alias == new_alias) {
+                return Err(Error::RepoAlreadyExists(new_alias));
+            }
+            let Some(old) = repos.into_iter().find(|known| known.alias == old_alias) else {
+                return Err(Error::RepoNotFound(old_alias));
+            };
+            let request = AddRepoRequest {
+                url: old.url,
+                alias: Some(new_alias.clone()),
+                name: Some(old.name),
+                enabled: old.enabled,
+                gpg_check: old.gpg_check,
+                gpgkey: old.gpgkey,
+                priority: Some(old.priority),
+                autorefresh: old.autorefresh,
+                keeppackages: old.keeppackages,
+            };
+            backend.add_repo(&request)?;
+            if let Err(err) = backend.remove_repo(&old_alias) {
+                let _ = backend.remove_repo(&new_alias);
+                return Err(err);
+            }
+            if out.json_mode() {
+                out.emit_json(&json!({
+                    "renamed": { "from": old_alias, "to": new_alias }
+                }));
+            } else {
+                out.note(format!(
+                    "Repository '{old_alias}' renamed to '{new_alias}'."
+                ));
+            }
+        }
+
         Command::Refresh { repos, force } => {
             let report = backend.refresh(&repos, force, out)?;
             out.refresh(&report);
@@ -377,27 +448,39 @@ pub fn dispatch(
         Command::Search {
             query,
             installed_only,
+            not_installed_only,
             search_descriptions,
             kind,
         } => {
             let query = query.join(" ");
-            if let Some(raw) =
-                backend.search_json(&query, search_descriptions, kind, installed_only)?
+            if !not_installed_only
+                && let Some(raw) =
+                    backend.search_json(&query, search_descriptions, kind, installed_only)?
             {
                 out.packages_json(&raw)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let packages = backend.search(&query, search_descriptions, kind, installed_only)?;
+            let mut packages = backend.search(&query, search_descriptions, kind, installed_only)?;
+            if not_installed_only {
+                packages.retain(|package| !package.is_installed());
+            }
             out.packages(&packages);
         }
 
         Command::Info { specs, kind } => {
-            if let Some(raw) = backend.info_json(&specs, kind)? {
-                out.package_details_json(&raw)?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            let packages = backend.info(&specs, kind)?;
-            out.package_details(&packages);
+            show_info(backend, out, &specs, kind)?;
+        }
+
+        Command::PatchInfo { specs } => {
+            show_info(backend, out, &specs, PackageKind::Patch)?;
+        }
+
+        Command::PatternInfo { specs } => {
+            show_info(backend, out, &specs, PackageKind::Pattern)?;
+        }
+
+        Command::ProductInfo { specs } => {
+            show_info(backend, out, &specs, PackageKind::Product)?;
         }
 
         Command::WhatProvides { capabilities, kind } => {
@@ -421,12 +504,48 @@ pub fn dispatch(
                 updates_only: updates,
                 kind,
             };
-            if let Some(raw) = backend.packages_json(&filter)? {
-                out.packages_json(&raw)?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            let packages = backend.packages(&filter)?;
-            out.packages(&packages);
+            show_packages(backend, out, &filter)?;
+        }
+
+        Command::ListUpdates { all, kind } => {
+            let _ = all;
+            let filter = PackageFilter {
+                installed_only: false,
+                available_only: false,
+                updates_only: true,
+                kind,
+            };
+            show_packages(backend, out, &filter)?;
+        }
+
+        Command::Patterns {
+            installed_only,
+            not_installed_only,
+            repos,
+        } => {
+            apply_repo_filter(backend, &repos)?;
+            let filter = PackageFilter {
+                installed_only,
+                available_only: not_installed_only,
+                updates_only: false,
+                kind: PackageKind::Pattern,
+            };
+            show_packages(backend, out, &filter)?;
+        }
+
+        Command::Products {
+            installed_only,
+            not_installed_only,
+            repos,
+        } => {
+            apply_repo_filter(backend, &repos)?;
+            let filter = PackageFilter {
+                installed_only,
+                available_only: not_installed_only,
+                updates_only: false,
+                kind: PackageKind::Product,
+            };
+            show_packages(backend, out, &filter)?;
         }
 
         Command::Install {
@@ -460,6 +579,7 @@ pub fn dispatch(
                     download_only,
                     download_mode,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
@@ -502,6 +622,7 @@ pub fn dispatch(
                     download_only: false,
                     download_mode: DownloadMode::Default,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
@@ -539,6 +660,7 @@ pub fn dispatch(
                     download_only,
                     download_mode,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
@@ -576,6 +698,7 @@ pub fn dispatch(
                     download_only,
                     download_mode,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
@@ -609,11 +732,56 @@ pub fn dispatch(
                     download_only,
                     download_mode,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
                 },
             )?;
+        }
+
+        Command::Patches { repos } => {
+            apply_repo_filter(backend, &repos)?;
+            if out.json_mode()
+                && let Some(raw) = backend.patches_json()?
+            {
+                out.emit_raw_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let patches = backend.patches()?;
+            out.patches(&patches);
+        }
+
+        Command::PatchCheck { with_optional, .. } => {
+            let patches = backend.patches()?;
+            let needed: Vec<_> = patches
+                .iter()
+                .filter(|patch| patch.needed && (with_optional || patch.category != "optional"))
+                .collect();
+            let security = needed
+                .iter()
+                .filter(|patch| patch.category == "security")
+                .count();
+            if out.json_mode() {
+                out.emit_json(&json!({
+                    "patch_check": {
+                        "needed": needed.len(),
+                        "security": security,
+                    }
+                }));
+            } else {
+                println!(
+                    "{} patches needed ({} security patches)",
+                    needed.len(),
+                    security
+                );
+            }
+            if security > 0 {
+                return Ok(ExitCode::from(101));
+            }
+            if !needed.is_empty() {
+                return Ok(ExitCode::from(100));
+            }
         }
 
         Command::ListPatches { all } => {
@@ -659,6 +827,7 @@ pub fn dispatch(
                     download_only,
                     download_mode,
                     yes,
+                    non_interactive,
                     no_refresh,
                     auto_agree_with_licenses,
                     auto_agree_with_product_licenses,
@@ -758,6 +927,7 @@ struct ApplyOptions {
     download_only: bool,
     download_mode: DownloadMode,
     yes: bool,
+    non_interactive: bool,
     no_refresh: bool,
     auto_agree_with_licenses: bool,
     auto_agree_with_product_licenses: bool,
@@ -774,10 +944,12 @@ fn apply(
         download_only,
         download_mode,
         yes,
+        non_interactive,
         no_refresh,
         auto_agree_with_licenses,
         auto_agree_with_product_licenses,
     } = options;
+    let yes = yes || non_interactive;
     let mut request = request;
     request.plan_only = dry_run;
     if !no_refresh
@@ -845,6 +1017,7 @@ fn apply(
     let interactive_prompt = !dry_run
         && !download_only
         && !yes
+        && !non_interactive
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
     out.plan(&plan, interactive_prompt);
@@ -860,7 +1033,7 @@ fn apply(
 
     // Non-interactive runs check licenses before the plan prompt so they fail
     // with a clear license error rather than a generic missing --yes error.
-    let interactive = std::io::stdin().is_terminal();
+    let interactive = !non_interactive && std::io::stdin().is_terminal();
     if !interactive
         && !out.confirm_licenses(
             &plan.licenses,

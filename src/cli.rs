@@ -13,8 +13,18 @@ use crate::backend::{DownloadMode, PackageKind};
 )]
 pub struct Cli {
     /// Operate on a different root directory (chroot-style)
-    #[arg(long, global = true, value_name = "DIR")]
+    #[arg(
+        short = 'R',
+        long,
+        global = true,
+        value_name = "DIR",
+        alias = "installroot"
+    )]
     pub root: Option<PathBuf>,
+
+    /// Do not ask anything; use default answers automatically
+    #[arg(short = 'n', long = "non-interactive")]
+    pub non_interactive: bool,
 
     /// Emit machine-readable JSON
     #[arg(long, global = true)]
@@ -185,8 +195,16 @@ pub enum Command {
         query: Vec<String>,
 
         /// Only show installed packages
-        #[arg(long)]
+        #[arg(short = 'i', long, conflicts_with = "not_installed_only")]
         installed_only: bool,
+
+        /// Only show packages which are not installed
+        #[arg(
+            short = 'u',
+            long = "not-installed-only",
+            conflicts_with = "installed_only"
+        )]
+        not_installed_only: bool,
 
         /// Also search summaries and descriptions (like zypper -d)
         #[arg(short = 'd', long = "search-descriptions")]
@@ -198,7 +216,7 @@ pub enum Command {
     },
 
     /// Show detailed package information
-    #[command(alias = "if")]
+    #[command(aliases = ["if", "show"])]
     Info {
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
@@ -223,11 +241,11 @@ pub enum Command {
     #[command(alias = "pa")]
     Packages {
         /// Only show installed packages
-        #[arg(long)]
+        #[arg(short = 'i', long)]
         installed: bool,
 
         /// Only show available (not installed) packages
-        #[arg(long)]
+        #[arg(short = 'u', long, alias = "not-installed-only")]
         available: bool,
 
         /// Only show installed packages with an update candidate
@@ -328,7 +346,7 @@ pub enum Command {
         kind: PackageKind,
 
         /// Also remove dependencies that become unneeded
-        #[arg(long = "clean-deps")]
+        #[arg(short = 'u', long = "clean-deps")]
         clean_deps: bool,
 
         /// Force the solver to remove dependent packages automatically
@@ -412,7 +430,125 @@ pub enum Command {
         all: bool,
     },
 
+    /// List available updates
+    #[command(alias = "lu")]
+    ListUpdates {
+        /// List all packages with newer versions, even if not installable
+        #[arg(short = 'a', long)]
+        all: bool,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// List all available patches
+    #[command(alias = "pch")]
+    Patches {
+        /// Repository aliases, names, numbers or URIs (all repositories when omitted)
+        #[arg(value_name = "REPOSITORY")]
+        repos: Vec<String>,
+    },
+
+    /// Check for applicable patches
+    #[command(name = "patch-check", alias = "pchk")]
+    PatchCheck {
+        /// Consider only patches affecting the package manager
+        #[arg(long)]
+        updatestack_only: bool,
+
+        /// Treat optional patches as needed
+        #[arg(long)]
+        with_optional: bool,
+
+        /// Exclude optional patches (default)
+        #[arg(long)]
+        without_optional: bool,
+    },
+
+    /// List all available patterns
+    #[command(alias = "pt")]
+    Patterns {
+        /// Only show installed patterns
+        #[arg(
+            short = 'i',
+            long = "installed-only",
+            conflicts_with = "not_installed_only"
+        )]
+        installed_only: bool,
+
+        /// Only show patterns that are not installed
+        #[arg(
+            short = 'u',
+            long = "not-installed-only",
+            conflicts_with = "installed_only"
+        )]
+        not_installed_only: bool,
+
+        /// Repository aliases, names, numbers or URIs (all repositories when omitted)
+        #[arg(value_name = "REPOSITORY")]
+        repos: Vec<String>,
+    },
+
+    /// List all available products
+    #[command(alias = "pd")]
+    Products {
+        /// Only show installed products
+        #[arg(
+            short = 'i',
+            long = "installed-only",
+            conflicts_with = "not_installed_only"
+        )]
+        installed_only: bool,
+
+        /// Only show products that are not installed
+        #[arg(
+            short = 'u',
+            long = "not-installed-only",
+            conflicts_with = "installed_only"
+        )]
+        not_installed_only: bool,
+
+        /// Repository aliases, names, numbers or URIs (all repositories when omitted)
+        #[arg(value_name = "REPOSITORY")]
+        repos: Vec<String>,
+    },
+
+    /// Show detailed information for patches
+    #[command(name = "patch-info")]
+    PatchInfo {
+        #[arg(required = true, num_args = 1.., value_name = "PATCH")]
+        specs: Vec<String>,
+    },
+
+    /// Show detailed information for patterns
+    #[command(name = "pattern-info")]
+    PatternInfo {
+        #[arg(required = true, num_args = 1.., value_name = "PATTERN")]
+        specs: Vec<String>,
+    },
+
+    /// Show detailed information for products
+    #[command(name = "product-info")]
+    ProductInfo {
+        #[arg(required = true, num_args = 1.., value_name = "PRODUCT")]
+        specs: Vec<String>,
+    },
+
+    /// Rename a repository
+    #[command(name = "renamerepo", alias = "nr")]
+    RenameRepo {
+        /// Repository alias, name, number or URI
+        #[arg(value_name = "ALIAS|#|URI")]
+        repo: String,
+
+        /// New repository alias
+        #[arg(value_name = "NEW_ALIAS")]
+        new_alias: String,
+    },
+
     /// Distribution upgrade
+    #[command(alias = "dist-upgrade")]
     Dup {
         /// Restrict the upgrade to the specified repository (repeatable)
         #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]

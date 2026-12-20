@@ -112,16 +112,22 @@ sudo saku self-update
 | `reinstall` | `ri` | Reinstall packages |
 | `remove` | `rm` | Remove packages |
 | `update` | `up` | Update installed packages |
+| `list-updates` | `lu` | List available updates (`-a` for all) |
 | `patch` | `p` | Install needed patches |
 | `list-patches` | `lp` | List applicable patches (`--all` for every patch) |
-| `dup` | | Upgrade the distribution |
+| `patches` | `pch` | List all available patches |
+| `patch-check` | `pchk` | Report needed patches (exit 100/101 like zypper) |
+| `dup` | `dist-upgrade` | Upgrade the distribution |
 | `search` | `se` | Search packages |
-| `info` | `if` | Show package details |
+| `info` | `if`, `show` | Show package details |
+| `patch-info`, `pattern-info`, `product-info` | | Show details for patches, patterns or products |
 | `what-provides` | `wp` | Find packages providing a capability |
 | `packages` | `pa` | List packages (`--installed`, `--available`, `--updates`) |
+| `patterns` | `pt` | List available patterns |
+| `products` | `pd` | List available products |
 | `refresh` | `ref` | Refresh repository metadata |
 | `repos` | `lr` | List repositories, or save them with `--export` |
-| `addrepo`, `modifyrepo`, `rmrepo` | `ar`, `mr`, `rr` | Add, modify or remove a repository |
+| `addrepo`, `modifyrepo`, `rmrepo`, `renamerepo` | `ar`, `mr`, `rr`, `nr` | Add, modify, remove or rename a repository |
 | `locks` | `ll` | List package locks |
 | `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
 | `ps` | | List running processes using deleted files (`-s`, `--print`) |
@@ -129,9 +135,10 @@ sudo saku self-update
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
 | `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 
-Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`). Use `--json` for
-machine-readable output and `--root DIR` to work on another root. See `saku help <command>` for the
-rest.
+Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`). The global
+`-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is accepted as a shortcut for `--root`.
+Use `--json` for machine-readable output and `--root DIR` to work on another root. See
+`saku help <command>` for the rest.
 
 ## Differences from zypper
 
@@ -148,8 +155,7 @@ Real differences from zypper:
 
 - The transaction plan does not list packages that disappear because another package replaces them.
 - Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`). There is no shell
-  mode or support for zypper plugins.
-- `--root` has no `-R` shortcut.
+  mode or support for zypper plugins or services.
 - Repository metadata and packages are downloaded by saku's Rust downloader rather than libzypp's,
   which is why `refresh` is faster. Set `SAKU_DOWNLOADER=libzypp` to use libzypp's downloader.
 

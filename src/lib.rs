@@ -88,6 +88,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         cli.command,
         &mut printer,
         cli.no_refresh,
+        cli.non_interactive,
         cli.auto_agree_with_licenses,
         cli.auto_agree_with_product_licenses,
     )

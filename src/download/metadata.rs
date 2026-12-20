@@ -14,6 +14,7 @@ use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
+use super::mirrorlist;
 use super::repomd::Repomd;
 use super::{FetchError, Fetcher, Job, Progress, Settings, log};
 
@@ -33,8 +34,14 @@ pub struct RepoSet {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoSource {
     pub alias: String,
-    /// `None` if only libzypp can access this repository.
-    pub url: Option<String>,
+    /// Plain HTTP(S) base URLs, in configured order. Empty when the repository
+    /// is only reachable through a mirrorlist or only libzypp supports it.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Optional mirrorlist or metalink URL. If fetching it fails while base
+    /// URLs are present, the base URLs are used as fallback.
+    #[serde(default)]
+    pub mirrorlist: Option<String>,
     /// libzypp's cached metadata of this repository.
     pub metadata_dir: PathBuf,
     /// Configured signing keys; `None` if only libzypp can access one.
@@ -185,25 +192,34 @@ async fn stage_repo(
     repo: &RepoSource,
     report: &(impl Fn(Message) + Clone + Send + Sync + 'static),
 ) -> Result<Staged, FetchError> {
-    let url = repo
-        .url
-        .as_deref()
-        .ok_or(FetchError::Unsupported("repository URL"))?;
-    let base =
-        Url::parse(&format!("{}/", url.trim_end_matches('/'))).map_err(|_| FetchError::NoUrl)?;
-    let resolve = |path: &str| base.join(path).map_err(|_| FetchError::NoUrl);
+    if repo.urls.is_empty() && repo.mirrorlist.is_none() {
+        return Err(FetchError::Unsupported("repository URL"));
+    }
+    let bases =
+        mirrorlist::origins(&stager.fetcher, &repo.urls, repo.mirrorlist.as_deref()).await?;
+    let resolve_all = |path: &str| -> Result<Vec<Url>, FetchError> {
+        let urls: Vec<Url> = bases
+            .iter()
+            .filter_map(|base| base.join(path).ok())
+            .collect();
+        if urls.is_empty() {
+            Err(FetchError::NoUrl)
+        } else {
+            Ok(urls)
+        }
+    };
 
-    let index_url = resolve("repodata/repomd.xml")?;
+    let index_urls = resolve_all("repodata/repomd.xml")?;
     let cached_index = repo.metadata_dir.join("repodata/repomd.xml");
     let index = if stager.force {
-        stager.fetcher.bytes(&index_url, INDEX_LIMIT).await?
+        stager.fetcher.bytes_from(&index_urls, INDEX_LIMIT).await?
     } else {
         let modified = std::fs::metadata(&cached_index)
             .and_then(|metadata| metadata.modified())
             .ok();
         let Some(index) = stager
             .fetcher
-            .bytes_if_modified_since(&index_url, INDEX_LIMIT, modified)
+            .bytes_if_modified_since_from(&index_urls, INDEX_LIMIT, modified)
             .await?
         else {
             return Ok(Staged::Unchanged);
@@ -236,10 +252,10 @@ async fn stage_repo(
     .map(str::to_string)
     .chain(repomd.key_files);
     for path in optional {
-        let (stager, url) = (stager.clone(), resolve(&path)?);
+        let (stager, urls) = (stager.clone(), resolve_all(&path)?);
         let target = staging.path().join(&path);
         tasks.spawn(async move {
-            match stager.fetcher.bytes(&url, INDEX_LIMIT).await {
+            match stager.fetcher.bytes_from(&urls, INDEX_LIMIT).await {
                 Ok(data) => {
                     std::fs::create_dir_all(target.parent().expect("inside staging"))?;
                     Ok(std::fs::write(target, data)?)
@@ -260,7 +276,7 @@ async fn stage_repo(
                 repo.alias,
                 file.href.rsplit('/').next().unwrap_or(&file.href)
             ),
-            urls: vec![resolve(&file.href)?],
+            urls: resolve_all(&file.href)?,
             target,
             checksum: file.checksum,
             size: file.size,
@@ -324,7 +340,8 @@ mod tests {
     fn source(alias: &str, url: &Url, cache: &Path) -> RepoSource {
         RepoSource {
             alias: alias.into(),
-            url: Some(url.to_string()),
+            urls: vec![url.to_string()],
+            mirrorlist: None,
             metadata_dir: cache.join("raw"),
             gpg_keys: Vec::new(),
         }
@@ -503,5 +520,141 @@ mod tests {
         // Nothing may be left behind.
         let staging = cache.path().join("staging");
         assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    }
+    fn stage_repos(repos: Vec<RepoSource>, cache: &Path, force: bool) -> Vec<Staged> {
+        let set = RepoSet {
+            settings: settings(),
+            locales: Vec::new(),
+            repos,
+        };
+        stage(set, force, &cache.join("staging"))
+    }
+
+    fn source_with(
+        alias: &str,
+        urls: Vec<String>,
+        mirrorlist: Option<String>,
+        cache: &Path,
+    ) -> RepoSource {
+        RepoSource {
+            alias: alias.into(),
+            urls,
+            mirrorlist,
+            metadata_dir: cache.join("raw"),
+            gpg_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn multiple_base_urls_fall_back_to_working_mirror() {
+        let (bad, bad_requests) = serve(vec![]);
+        let (good, good_requests) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let repo = source_with(
+            "repo",
+            vec![bad.to_string(), good.to_string()],
+            None,
+            cache.path(),
+        );
+
+        let staged = stage_repos(vec![repo], cache.path(), false);
+        let Staged::Ready(dir) = &staged[0] else {
+            panic!("expected staged metadata");
+        };
+        assert_eq!(
+            std::fs::read(dir.path().join("repodata/p.gz")).unwrap(),
+            b"primary"
+        );
+        assert!(
+            good_requests
+                .lock()
+                .unwrap()
+                .contains(&"/repodata/repomd.xml".to_string())
+        );
+        assert!(!bad_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn metalink_mirrorlist_is_fetched_once_and_honors_priority() {
+        let (wrong, _) = serve(vec![("/repodata/repomd.xml", 200, b"<garbage/>".to_vec())]);
+        let (good, _) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let wrong_url = wrong.join("repodata/repomd.xml").unwrap();
+        let good_url = good.join("repodata/repomd.xml").unwrap();
+        let metalink = format!(
+            r#"<?xml version="1.0"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="repomd.xml">
+    <url priority="100">{wrong_url}</url>
+    <url priority="1">{good_url}</url>
+  </file>
+</metalink>"#
+        );
+        let (list, list_requests) = serve(vec![("/list.metalink", 200, metalink.into_bytes())]);
+        let mirrorlist = list.join("list.metalink").unwrap().to_string();
+        let cache = tempfile::tempdir().unwrap();
+        let repo = source_with("repo", Vec::new(), Some(mirrorlist), cache.path());
+
+        let staged = stage_repos(vec![repo], cache.path(), false);
+        let Staged::Ready(dir) = &staged[0] else {
+            panic!("expected staged metadata");
+        };
+        assert_eq!(
+            std::fs::read(dir.path().join("repodata/p.gz")).unwrap(),
+            b"primary"
+        );
+        assert_eq!(*list_requests.lock().unwrap(), ["/list.metalink"]);
+    }
+
+    #[test]
+    fn text_mirrorlist_is_used_for_metadata() {
+        let (mirror, requests) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let content = format!("# mirrors\n{}\n", mirror);
+        let (list, list_requests) = serve(vec![("/list.txt", 200, content.into_bytes())]);
+        let mirrorlist = list.join("list.txt").unwrap().to_string();
+        let cache = tempfile::tempdir().unwrap();
+        let repo = source_with("repo", Vec::new(), Some(mirrorlist), cache.path());
+
+        let staged = stage_repos(vec![repo], cache.path(), false);
+        assert!(matches!(staged[0], Staged::Ready(_)));
+        assert_eq!(*list_requests.lock().unwrap(), ["/list.txt"]);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .contains(&"/repodata/repomd.xml".to_string())
+        );
+    }
+
+    #[test]
+    fn mirrorlist_failure_falls_back_to_base_urls_or_libzypp() {
+        let (good, _) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let (list, _) = serve(vec![]);
+        let mirrorlist = list.join("missing.txt").unwrap().to_string();
+        let cache = tempfile::tempdir().unwrap();
+
+        let with_base = source_with(
+            "with-base",
+            vec![good.to_string()],
+            Some(mirrorlist.clone()),
+            cache.path(),
+        );
+        let staged = stage_repos(vec![with_base], cache.path(), false);
+        assert!(matches!(staged[0], Staged::Ready(_)));
+
+        let mirrorlist_only = source_with("only-list", Vec::new(), Some(mirrorlist), cache.path());
+        let staged = stage_repos(vec![mirrorlist_only], cache.path(), false);
+        assert!(matches!(staged[0], Staged::Skipped(Some(_))));
     }
 }

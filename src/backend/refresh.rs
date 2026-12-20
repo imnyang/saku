@@ -326,7 +326,8 @@ mod tests {
         std::fs::write(slow_metadata.join("repodata/repomd.xml"), b"old").unwrap();
         let source = |alias: &str, url: Option<String>, metadata_dir: &Path| RepoSource {
             alias: alias.into(),
-            url,
+            urls: url.into_iter().collect(),
+            mirrorlist: None,
             metadata_dir: metadata_dir.to_path_buf(),
             gpg_keys: Vec::new(),
         };

@@ -1,9 +1,8 @@
 //! Metalink (RFC 5854, `application/metalink4+xml`) parsing.
 //!
-//! Not used by `crate::download` yet, which gets its mirrors from libzypp. This module exists as the data model for
-//! future mirror-aware download work (mirror ordering, MirrorCache responses),
-//! so that the mirror ranking rules live in saku rather than being reinvented
-//! later inside the download layer.
+//! Used by [`crate::download::mirrorlist`] to turn repository metalink files
+//! into ordered mirror candidates. Keeping the parser and ranking rules here
+//! means saku's download layer and future MirrorCache support share one model.
 //!
 //! References:
 //! - <https://datatracker.ietf.org/doc/html/rfc5854>
@@ -90,10 +89,23 @@ impl Metalink {
         let Some(entry) = self.files.iter().find(|entry| entry.name == file) else {
             return Vec::new();
         };
-        let mut mirrors = entry.mirrors.iter().collect::<Vec<_>>();
-        mirrors.sort_by_key(|mirror| mirror.rank());
-        mirrors
+        ranked(entry)
     }
+
+    /// Mirrors of the first `<file>` entry, best-first.
+    ///
+    /// libzypp's metalink parser ignores files after the first one and uses
+    /// its URLs as repository origins; mirroring that keeps saku's metadata
+    /// and package origins consistent with libzypp.
+    pub fn first_file_mirrors_by_priority(&self) -> Vec<&Mirror> {
+        self.files.first().map(ranked).unwrap_or_default()
+    }
+}
+
+fn ranked(entry: &MetalinkFile) -> Vec<&Mirror> {
+    let mut mirrors = entry.mirrors.iter().collect::<Vec<_>>();
+    mirrors.sort_by_key(|mirror| mirror.rank());
+    mirrors
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,5 +210,37 @@ mod tests {
     #[test]
     fn rejects_invalid_xml() {
         assert!(Metalink::parse("<metalink><file>").is_err());
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn first_file_mirrors_ignore_later_files() {
+        let xml = r#"<?xml version="1.0"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="repomd.xml">
+    <url priority="2">http://second.example/repomd.xml</url>
+    <url priority="1">http://first.example/repomd.xml</url>
+  </file>
+  <file name="other.xml">
+    <url>http://other.example/other.xml</url>
+  </file>
+</metalink>"#;
+        let metalink = Metalink::parse(xml).unwrap();
+        let urls: Vec<&str> = metalink
+            .first_file_mirrors_by_priority()
+            .iter()
+            .map(|mirror| mirror.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://first.example/repomd.xml",
+                "http://second.example/repomd.xml"
+            ]
+        );
     }
 }

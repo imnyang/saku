@@ -2133,6 +2133,10 @@ bool refresh_from_staging(saku_ctx& ctx, zypp::RepoManager& manager,
     try {
         zypp::RepoInfo staged(repo);
         staged.setBaseUrl(zypp::Pathname(directory).asDirUrl());
+        // The staged metadata already holds everything; do not let libzypp
+        // contact the original mirrorlist/metalink while importing it.
+        staged.setMirrorlistUrl(zypp::Url());
+        staged.setMetalinkUrl(zypp::Url());
         // libzypp fetches the configured keys on every refresh; use the copies
         // downloaded from the same URLs where there are any.
         std::list<zypp::Url> keys;
@@ -3224,12 +3228,44 @@ char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t ali
         out << "],\"repos\":[";
         first = true;
         for (const auto& repo : refresh_targets(*ctx, aliases, alias_count)) {
-            // Mirror lists and signature plugins are libzypp's business.
-            const bool plain = repo.baseUrlsSize() == 1 && !repo.mirrorListUrl().isValid()
-                && repo.path().emptyOrRoot() && !repo.hasExtraValue("repo_sigcheck_plugin")
-                && is_plain_http(repo.url());
+            // Plain base URLs (possibly several) and a plain mirrorlist/metalink
+            // URL can be handled by the Rust downloader. Repositories with a
+            // sub-path, signature plugins or libzypp-only URL features stay on
+            // libzypp's own refresh path.
+            std::vector<zypp::Url> base_urls;
+            bool plain = repo.path().emptyOrRoot()
+                && !repo.hasExtraValue("repo_sigcheck_plugin");
+            bool has_base_url = false;
+            if (plain) {
+                for (const auto& url : repo.baseUrls()) {
+                    has_base_url = true;
+                    if (!is_plain_http(url)) {
+                        plain = false;
+                        break;
+                    }
+                    base_urls.push_back(nearest_url(url));
+                }
+            }
+            const zypp::Url mirror = repo.mirrorListUrl();
+            const bool has_mirror = mirror.isValid() && !mirror.asString().empty();
+            if (has_mirror && !is_plain_http(mirror)) {
+                plain = false;
+            }
+            if (!has_base_url && !has_mirror) {
+                plain = false;
+            }
+            if (!plain) {
+                base_urls.clear();
+            }
             out << (first ? "" : ",") << "{\"alias\":" << json_escape(repo.alias())
-                << ",\"url\":" << (plain ? json_escape(nearest_url(repo.url()).asString()) : "null")
+                << ",\"urls\":[";
+            if (plain) {
+                for (size_t i = 0; i < base_urls.size(); ++i) {
+                    out << (i > 0 ? "," : "") << json_escape(base_urls[i].asString());
+                }
+            }
+            out << "],\"mirrorlist\":"
+                << (plain && has_mirror ? json_escape(mirror.asString()) : "null")
                 << ",\"metadata_dir\":" << json_escape(repo.metadataPath().asString())
                 << ",\"gpg_keys\":[";
             first = false;
@@ -3706,11 +3742,16 @@ char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
             throw zypp::Exception("transaction plan not found: " + requested);
         }
 
-        // Base URLs per repository; looking them up may query a mirror list.
-        std::map<std::string, std::vector<zypp::Url>> repo_urls;
-        std::ostringstream out;
-        out << "{\"settings\":" << download_settings_json(*ctx) << ",\"files\":[";
-        bool first = true;
+        struct RepoDownloadInfo {
+            // Base origins already with repo.path() appended.
+            std::vector<zypp::Url> bases;
+            // Plain mirrorlist/metalink URL for Rust to resolve, if any.
+            std::string mirrorlist;
+            // Repository path below each mirror origin.
+            std::string path;
+        };
+        std::map<std::string, RepoDownloadInfo> repo_info;
+        std::vector<std::string> files;
         for (const auto& step : ctx->pending_transaction.action()) {
             if (step.stepType() != zypp::sat::Transaction::TRANSACTION_INSTALL
                 && step.stepType() != zypp::sat::Transaction::TRANSACTION_MULTIINSTALL) {
@@ -3729,39 +3770,78 @@ char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
             }
 
             const zypp::RepoInfo repo = solv.repoInfo();
-            auto urls = repo_urls.find(repo.alias());
-            if (urls == repo_urls.end()) {
+            auto info = repo_info.find(repo.alias());
+            if (info == repo_info.end()) {
+                RepoDownloadInfo computed;
+                computed.path = repo.path().asString();
+                const zypp::Url mirror = repo.mirrorListUrl();
+                const bool has_mirror = mirror.isValid() && !mirror.asString().empty();
                 std::vector<zypp::Url> usable;
-                for (const auto& origin : repo.repoOrigins()) {
-                    for (const auto& endpoint : origin) {
-                        if (is_plain_http(endpoint.url())) {
-                            usable.push_back(nearest_url(endpoint.url()));
+                if (has_mirror && is_plain_http(mirror)) {
+                    // Let Rust fetch the mirrorlist once and append its mirrors.
+                    computed.mirrorlist = mirror.asString();
+                    for (const auto& base : repo.baseUrls()) {
+                        if (is_plain_http(base)) {
+                            usable.push_back(nearest_url(base));
                             usable.back().appendPathName(repo.path());
                         }
                     }
+                } else {
+                    // Base URLs and any libzypp-resolved mirrors; looking them
+                    // up may query a mirror list libzypp has to handle itself.
+                    for (const auto& origin : repo.repoOrigins()) {
+                        for (const auto& endpoint : origin) {
+                            if (is_plain_http(endpoint.url())) {
+                                usable.push_back(nearest_url(endpoint.url()));
+                                usable.back().appendPathName(repo.path());
+                            }
+                        }
+                    }
                 }
-                urls = repo_urls.emplace(repo.alias(), std::move(usable)).first;
+                computed.bases = std::move(usable);
+                info = repo_info.emplace(repo.alias(), std::move(computed)).first;
             }
-            if (urls->second.empty()) {
+            if (info->second.bases.empty() && info->second.mirrorlist.empty()) {
                 continue;
             }
 
             const zypp::Pathname relative =
                 zypp::repo::RepoMediaAccess::mapToCachePath(repo, location);
-            out << (first ? "" : ",")
-                << "{\"name\":" << json_escape(location.filename().basename())
-                << ",\"urls\":[";
-            first = false;
-            for (size_t i = 0; i < urls->second.size(); ++i) {
-                zypp::Url url = urls->second[i];
+            std::ostringstream entry;
+            entry << "{\"name\":" << json_escape(location.filename().basename())
+                  << ",\"urls\":[";
+            for (size_t i = 0; i < info->second.bases.size(); ++i) {
+                zypp::Url url = info->second.bases[i];
                 url.appendPathName(location.filename());
-                out << (i > 0 ? "," : "") << json_escape(url.asString());
+                entry << (i > 0 ? "," : "") << json_escape(url.asString());
             }
-            out << "],\"cached\":" << json_escape((repo.packagesPath() / relative).asString())
-                << ",\"target\":" << json_escape((repo.predownloadPath() / relative).asString())
-                << ",\"checksum_type\":" << json_escape(checksum_type(checksum))
-                << ",\"checksum\":" << json_escape(checksum_value(checksum))
-                << ",\"size\":" << static_cast<long long>(location.downloadSize()) << "}";
+            entry << "],\"repo\":" << json_escape(repo.alias())
+                  << ",\"location\":" << json_escape(location.filename().asString())
+                  << ",\"cached\":"
+                  << json_escape((repo.packagesPath() / relative).asString())
+                  << ",\"target\":"
+                  << json_escape((repo.predownloadPath() / relative).asString())
+                  << ",\"checksum_type\":" << json_escape(checksum_type(checksum))
+                  << ",\"checksum\":" << json_escape(checksum_value(checksum))
+                  << ",\"size\":" << static_cast<long long>(location.downloadSize()) << "}";
+            files.push_back(entry.str());
+        }
+        std::ostringstream out;
+        out << "{\"settings\":" << download_settings_json(*ctx) << ",\"repos\":{";
+        bool first_repo = true;
+        for (const auto& [alias, info] : repo_info) {
+            out << (first_repo ? "" : ",") << json_escape(alias) << ":{\"mirrorlist\":";
+            if (info.mirrorlist.empty()) {
+                out << "null";
+            } else {
+                out << json_escape(info.mirrorlist);
+            }
+            out << ",\"path\":" << json_escape(info.path) << "}";
+            first_repo = false;
+        }
+        out << "},\"files\":[";
+        for (size_t i = 0; i < files.size(); ++i) {
+            out << (i > 0 ? "," : "") << files[i];
         }
         out << "]}";
         return out.str();

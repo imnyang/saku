@@ -100,7 +100,9 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out);
 /*
  * Describes where the metadata of the given (default: all enabled) repositories
  * comes from, so that the caller can download it ahead of
- * saku_refresh_metadata().
+ * saku_refresh_metadata(). Repositories with multiple plain HTTP(S) base URLs
+ * and/or a plain mirrorlist/metalink URL are reported with all their origins;
+ * the downloader resolves the mirrorlist and falls back to libzypp on failure.
  */
 char* saku_refresh_sources(saku_ctx* ctx,
                            const char* const* aliases,
@@ -179,7 +181,11 @@ char* saku_resolve(saku_ctx* ctx,
                    void* problem_userdata,
                    char** error_out);
 
-/* Lists the packages the plan needs to download. */
+/*
+ * Lists the packages the plan needs to download, together with plain base URLs
+ * and, where available, repository mirrorlist/metalink URLs so the downloader
+ * can resolve mirrors ahead of libzypp. Checksum information stays mandatory.
+ */
 char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out);
 
 char* saku_commit(saku_ctx* ctx,

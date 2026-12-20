@@ -7,6 +7,7 @@
 //! fatal to a command.
 
 pub mod metadata;
+pub mod mirrorlist;
 pub mod package;
 pub mod repomd;
 
@@ -177,6 +178,8 @@ pub enum FetchError {
     NoUrl,
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    #[error("invalid mirrorlist: {0}")]
+    Invalid(String),
 }
 
 impl FetchError {
@@ -326,11 +329,26 @@ impl Fetcher {
         Ok(response.url().clone())
     }
 
+    async fn bytes_once(
+        &self,
+        url: &Url,
+        extra_headers: &[(&str, &str)],
+        limit: usize,
+        accept_not_modified: bool,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        let _permit = self.connections.acquire().await.expect("never closed");
+        let response = self.get(url, extra_headers).await?;
+        if accept_not_modified && response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        read_limited(response, limit).await.map(Some)
+    }
+
     /// Download a small file without a known checksum into memory.
     pub async fn bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, FetchError> {
-        let _permit = self.connections.acquire().await.expect("never closed");
-        let response = self.get(url, &[]).await?;
-        read_limited(response, limit).await
+        self.bytes_once(url, &[], limit, false)
+            .await?
+            .ok_or(FetchError::NoUrl)
     }
 
     /// Like [`Fetcher::bytes`], but sends `If-Modified-Since` when a cached
@@ -341,17 +359,102 @@ impl Fetcher {
         limit: usize,
         modified: Option<SystemTime>,
     ) -> Result<Option<Vec<u8>>, FetchError> {
-        let _permit = self.connections.acquire().await.expect("never closed");
         let date = modified.and_then(http_date);
         let headers: Vec<(&str, &str)> = date
             .as_deref()
             .map(|date| vec![("if-modified-since", date)])
             .unwrap_or_default();
-        let response = self.get(url, &headers).await?;
-        if response.status() == StatusCode::NOT_MODIFIED {
-            return Ok(None);
+        self.bytes_once(url, &headers, limit, true).await
+    }
+
+    /// Try equivalent mirrors for a small file without a known checksum.
+    pub async fn bytes_from(&self, urls: &[Url], limit: usize) -> Result<Vec<u8>, FetchError> {
+        self.bytes_from_inner(urls, limit, &[], false)
+            .await?
+            .ok_or(FetchError::NoUrl)
+    }
+
+    /// Like [`Fetcher::bytes_from`], with `If-Modified-Since` support.
+    pub async fn bytes_if_modified_since_from(
+        &self,
+        urls: &[Url],
+        limit: usize,
+        modified: Option<SystemTime>,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        let date = modified.and_then(http_date);
+        let headers: Vec<(&str, &str)> = date
+            .as_deref()
+            .map(|date| vec![("if-modified-since", date)])
+            .unwrap_or_default();
+        self.bytes_from_inner(urls, limit, &headers, true).await
+    }
+
+    async fn bytes_from_inner(
+        &self,
+        urls: &[Url],
+        limit: usize,
+        extra_headers: &[(&str, &str)],
+        accept_not_modified: bool,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        if urls.is_empty() {
+            return Err(FetchError::NoUrl);
         }
-        read_limited(response, limit).await.map(Some)
+        let mut remaining = urls.to_vec();
+        let mut retry = Vec::new();
+        let mut retried = Vec::new();
+        // A definite error (HTTP status, oversized response) must not be hidden
+        // by another mirror's 404. An unreachable mirror, on the other hand, is
+        // just unavailable: a 404 from a reachable one is authoritative.
+        let mut hard_error: Option<FetchError> = None;
+        let mut transport_error: Option<FetchError> = None;
+        let mut not_found = false;
+        loop {
+            if remaining.is_empty() {
+                remaining = std::mem::take(&mut retry);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            let url = remaining.remove(self.claim_mirror(&remaining));
+            let started = Instant::now();
+            let result = self
+                .bytes_once(&url, extra_headers, limit, accept_not_modified)
+                .await;
+            let delivered = result.as_ref().ok().map(|data| {
+                (
+                    data.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                    started.elapsed(),
+                )
+            });
+            self.release_mirror(&url, delivered);
+            match result {
+                Ok(data) => return Ok(data),
+                Err(err) => {
+                    log(format_args!("{url}: {err}"));
+                    if matches!(&err, FetchError::NotFound) {
+                        not_found = true;
+                    } else if matches!(&err, FetchError::Http(_)) && !retried.contains(&url) {
+                        retried.push(url.clone());
+                        retry.push(url);
+                    } else if matches!(&err, FetchError::Http(_)) {
+                        if transport_error.is_none() {
+                            transport_error = Some(err);
+                        }
+                    } else if hard_error.is_none() {
+                        hard_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = hard_error {
+            Err(err)
+        } else if not_found {
+            Err(FetchError::NotFound)
+        } else if let Some(err) = transport_error {
+            Err(err)
+        } else {
+            Err(FetchError::NoUrl)
+        }
     }
 
     /// Download a file, trying its mirrors until one delivers the right content.
@@ -1198,5 +1301,23 @@ mod tests {
             Some("Thu, 01 Jan 1970 00:00:00 GMT")
         );
         assert_eq!(http_date(UNIX_EPOCH - Duration::from_secs(1)), None);
+    }
+    #[test]
+    fn mirror_404_wins_over_unreachable_mirror_for_optional_files() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let (base, _) = serve(vec![]);
+        let urls = vec![
+            Url::parse(&format!("{dead}repomd.xml.asc")).unwrap(),
+            base.join("repomd.xml.asc").unwrap(),
+        ];
+        let result = runtime().unwrap().block_on(async {
+            Fetcher::new(settings())
+                .unwrap()
+                .bytes_from(&urls, 1024)
+                .await
+        });
+        assert!(matches!(result, Err(FetchError::NotFound)));
     }
 }

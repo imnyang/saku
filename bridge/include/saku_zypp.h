@@ -151,6 +151,7 @@ char* saku_packages(saku_ctx* ctx,
                     int installed_only,
                     int available_only,
                     int updates_only,
+                    int all_updates,
                     const char* kind,
                     char** error_out);
 
@@ -202,6 +203,8 @@ char* saku_clean(saku_ctx* ctx,
                  char** error_out);
 
 char* saku_locks(saku_ctx* ctx, char** error_out);
+char* saku_system_architecture(char** error_out);
+char* saku_target_os(const char* root, char** error_out);
 char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
 char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
 

@@ -502,17 +502,18 @@ pub fn dispatch(
                 installed_only: installed,
                 available_only: available,
                 updates_only: updates,
+                all_updates: false,
                 kind,
             };
             show_packages(backend, out, &filter)?;
         }
 
         Command::ListUpdates { all, kind } => {
-            let _ = all;
             let filter = PackageFilter {
                 installed_only: false,
                 available_only: false,
                 updates_only: true,
+                all_updates: all,
                 kind,
             };
             show_packages(backend, out, &filter)?;
@@ -528,6 +529,7 @@ pub fn dispatch(
                 installed_only,
                 available_only: not_installed_only,
                 updates_only: false,
+                all_updates: false,
                 kind: PackageKind::Pattern,
             };
             show_packages(backend, out, &filter)?;
@@ -543,6 +545,7 @@ pub fn dispatch(
                 installed_only,
                 available_only: not_installed_only,
                 updates_only: false,
+                all_updates: false,
                 kind: PackageKind::Product,
             };
             show_packages(backend, out, &filter)?;
@@ -872,6 +875,57 @@ pub fn dispatch(
             out.needs_rebooting(reboot_required);
             if reboot_required {
                 return Ok(ExitCode::from(EXIT_REBOOT_NEEDED));
+            }
+        }
+
+        Command::VersionCmp {
+            match_release,
+            version1,
+            version2,
+        } => {
+            use std::cmp::Ordering;
+            let order = crate::version::compare(&version1, &version2, match_release);
+            if out.json_mode() {
+                out.emit_json(&json!({
+                    "versioncmp": {
+                        "version1": version1,
+                        "version2": version2,
+                        "result": match order {
+                            Ordering::Less => "older",
+                            Ordering::Equal => "same",
+                            Ordering::Greater => "newer",
+                        },
+                    }
+                }));
+            } else {
+                match order {
+                    Ordering::Less => println!("{version1} is older than {version2}"),
+                    Ordering::Equal => println!("{version1} matches {version2}"),
+                    Ordering::Greater => println!("{version1} is newer than {version2}"),
+                }
+            }
+            return Ok(match order {
+                Ordering::Less => ExitCode::from(12),
+                Ordering::Equal => ExitCode::SUCCESS,
+                Ordering::Greater => ExitCode::from(11),
+            });
+        }
+
+        Command::TargetOs => {
+            let target_os = backend.target_os()?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "target_os": target_os }));
+            } else {
+                println!("{target_os}");
+            }
+        }
+
+        Command::SystemArchitecture => {
+            let architecture = backend.system_architecture()?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "architecture": architecture }));
+            } else {
+                println!("{architecture}");
             }
         }
 

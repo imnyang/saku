@@ -132,6 +132,9 @@ sudo saku self-update
 | `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
 | `ps` | | List running processes using deleted files (`-s`, `--print`) |
 | `needs-rebooting` | | Check for the reboot-needed flag (exit code 102 when set) |
+| `versioncmp` | `vcmp` | Compare two version strings (exit 0/11/12) |
+| `targetos` | `tos` | Print the target operating system ID |
+| `system-architecture` | | Print the detected system architecture |
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
 | `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 

@@ -203,6 +203,10 @@ pub trait Backend {
     fn processes(&self) -> Result<Vec<ProcessInfo>>;
     /// Whether a reboot is suggested (zypper `needs-rebooting`).
     fn needs_rebooting(&self) -> Result<bool>;
+    /// Detected system architecture (zypper `system-architecture`).
+    fn system_architecture(&self) -> Result<String>;
+    /// Target operating system ID string (zypper `targetos`).
+    fn target_os(&self) -> Result<String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +332,9 @@ pub struct PackageFilter {
     pub installed_only: bool,
     pub available_only: bool,
     pub updates_only: bool,
+    /// Include newer available versions even when they are not installable
+    /// candidates (zypper `list-updates --all`).
+    pub all_updates: bool,
     pub kind: PackageKind,
 }
 

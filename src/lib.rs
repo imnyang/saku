@@ -9,6 +9,7 @@ pub mod output;
 #[allow(dead_code)]
 mod repo_file;
 pub mod self_update;
+pub mod version;
 
 use std::process::ExitCode;
 

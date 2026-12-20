@@ -764,6 +764,14 @@ impl Backend for MockBackend {
     fn needs_rebooting(&self) -> Result<bool> {
         Ok(self.root.join("run/reboot-needed").exists())
     }
+
+    fn system_architecture(&self) -> Result<String> {
+        Ok(std::env::consts::ARCH.to_string())
+    }
+
+    fn target_os(&self) -> Result<String> {
+        Ok(format!("mock-{}", std::env::consts::ARCH))
+    }
 }
 
 fn active_repo(allowed: &Option<HashSet<String>>, repo: &str) -> bool {

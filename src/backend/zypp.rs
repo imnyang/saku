@@ -142,6 +142,7 @@ unsafe extern "C" {
         installed_only: c_int,
         available_only: c_int,
         updates_only: c_int,
+        all_updates: c_int,
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
@@ -192,6 +193,8 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     fn saku_locks(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_system_architecture(error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_target_os(root: *const c_char, error_out: *mut *mut c_char) -> *mut c_char;
     fn saku_add_lock(
         ctx: *mut SakuCtx,
         spec: *const c_char,
@@ -325,6 +328,7 @@ impl ZyppBackend {
                 filter.installed_only as c_int,
                 filter.available_only as c_int,
                 filter.updates_only as c_int,
+                filter.all_updates as c_int,
                 kind.as_ptr(),
                 &mut error,
             )
@@ -725,6 +729,31 @@ impl Backend for ZyppBackend {
 
     fn needs_rebooting(&self) -> Result<bool> {
         Ok(self.root.join("run/reboot-needed").exists())
+    }
+
+    fn system_architecture(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Architecture {
+            architecture: String,
+        }
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_system_architecture(&mut error) };
+        let text = take_output(output, error)?;
+        let parsed: Architecture = serde_json::from_str(&text)?;
+        Ok(parsed.architecture)
+    }
+
+    fn target_os(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct TargetOs {
+            target_os: String,
+        }
+        let root = cstring(&self.root.to_string_lossy())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_target_os(root.as_ptr(), &mut error) };
+        let text = take_output(output, error)?;
+        let parsed: TargetOs = serde_json::from_str(&text)?;
+        Ok(parsed.target_os)
     }
 }
 

@@ -634,6 +634,28 @@ pub enum Command {
         kind: PackageKind,
     },
 
+    /// Compare two version strings
+    #[command(name = "versioncmp", alias = "vcmp")]
+    VersionCmp {
+        /// Treat a missing release number as matching any release
+        #[arg(short = 'm', long = "match")]
+        match_release: bool,
+
+        #[arg(value_name = "VERSION1")]
+        version1: String,
+
+        #[arg(value_name = "VERSION2")]
+        version2: String,
+    },
+
+    /// Print the target operating system ID string
+    #[command(name = "targetos", alias = "tos")]
+    TargetOs,
+
+    /// Print the detected system architecture
+    #[command(name = "system-architecture")]
+    SystemArchitecture,
+
     /// Update saku itself from GitHub releases
     #[command(alias = "selfupdate")]
     SelfUpdate {

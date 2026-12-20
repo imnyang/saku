@@ -713,6 +713,7 @@ struct FastPackageEntry {
     zypp::sat::Solvable available_best;
     zypp::sat::Solvable preferred;
     zypp::sat::Solvable same_arch;
+    zypp::sat::Solvable highest_available;
     zypp::sat::Solvable candidate;
     bool available_best_black = false;
     bool preferred_black = false;
@@ -732,6 +733,11 @@ struct FastPackageEntry {
             || available_before(solv, black, available_best, available_best_black)) {
             available_best = solv;
             available_best_black = black;
+        }
+        if (!black
+            && (!highest_available
+                || solv.edition() > highest_available.edition())) {
+            highest_available = solv;
         }
         if (!need_candidates || !installed) {
             return;
@@ -3324,7 +3330,7 @@ char* saku_what_provides(saku_ctx* ctx, const char* const* specs, size_t spec_co
 }
 
 char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int updates_only,
-                    const char* kind, char** error_out) {
+                    int all_updates, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         const bool allow_vendor_change =
@@ -3359,10 +3365,20 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             std::vector<PackageJsonRef> refs;
             for (auto& [ident, entry] : catalog) {
                 (void)ident;
-                const zypp::sat::Solvable update =
-                    entry.update_candidate(allow_vendor_change);
-                if (!update) {
-                    continue;
+                zypp::sat::Solvable update;
+                if (all_updates != 0) {
+                    if (!entry.installed || !entry.highest_available
+                        || zypp::sat::compareByNVRA(entry.installed,
+                                                   entry.highest_available)
+                               >= 0) {
+                        continue;
+                    }
+                    update = entry.highest_available;
+                } else {
+                    update = entry.update_candidate(allow_vendor_change);
+                    if (!update) {
+                        continue;
+                    }
                 }
                 if (repos != nullptr
                     && repos->find(safe_repo_alias(update)) == repos->end()) {
@@ -3855,10 +3871,24 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
     });
 }
 
+char* saku_system_architecture(char** error_out) {
+    return guarded(error_out, []() {
+        return std::string("{\"architecture\":")
+            + json_escape(zypp::Arch::detectSystemArchitecture().asString()) + "}";
+    });
+}
+
+char* saku_target_os(const char* root, char** error_out) {
+    return guarded(error_out, [&]() {
+        const zypp::Pathname root_path((root != nullptr && *root != '\0') ? root : "/");
+        return std::string("{\"target_os\":")
+            + json_escape(zypp::Target::targetDistribution(root_path)) + "}";
+    });
+}
+
 char* saku_locks(saku_ctx* ctx, char** error_out) {
     (void)ctx;
-    return guarded(error_out, [&]() {
-        zypp::Locks& locks = zypp::Locks::instance();
+    return guarded(error_out, [&]() {        zypp::Locks& locks = zypp::Locks::instance();
         locks.read(ctx->locks_file());
         std::ostringstream out;
         out << "{\"locks\":[";

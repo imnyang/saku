@@ -491,6 +491,34 @@ fn zypper_compatible_short_options_and_global_flags() {
 }
 
 #[test]
+fn zypper_versioncmp_and_platform_commands() {
+    let newer = run_raw(&["versioncmp", "2.0", "1.0"]);
+    assert_eq!(newer.status.code(), Some(11));
+    assert!(String::from_utf8_lossy(&newer.stdout).contains("is newer than"));
+
+    let older = run_raw(&["vcmp", "1.0-1", "1.0-2"]);
+    assert_eq!(older.status.code(), Some(12));
+    assert!(String::from_utf8_lossy(&older.stdout).contains("is older than"));
+
+    let same = run_raw(&["versioncmp", "1.0", "1.0"]);
+    assert_eq!(same.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&same.stdout).contains("matches"));
+
+    let matched = run_raw(&["versioncmp", "-m", "1.0", "1.0-5"]);
+    assert_eq!(matched.status.code(), Some(0));
+
+    let value = saku(&["--json", "system-architecture"]);
+    assert_eq!(value["architecture"], std::env::consts::ARCH);
+
+    let value = saku(&["--json", "targetos"]);
+    assert!(
+        value["target_os"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+}
+
+#[test]
 fn search_json_finds_packages() {
     let value = saku(&["--json", "search", "vim"]);
     let packages = value["packages"].as_array().expect("packages array");

@@ -26,9 +26,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     container: registry.opensuse.org/opensuse/tumbleweed:latest
-    env:
-      # Baked into saku for self-update signature verification.
-      SAKU_MINISIGN_PUBKEY: ${{ vars.SAKU_MINISIGN_PUBKEY }}
     steps:
       - name: Install build dependencies
         run: |
@@ -36,30 +33,13 @@ jobs:
           # The image may be older than the repositories; avoid a partial upgrade.
           zypper -n dup --no-recommends
           zypper -n install --no-recommends \
-            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build minisign
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}
-      - name: Check release signing configuration
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          test -n "$SAKU_MINISIGN_PUBKEY" || {
-            echo "Repository variable SAKU_MINISIGN_PUBKEY is not set" >&2
-            exit 1
-          }
-          test -n "$MINISIGN_SECRET_KEY" || {
-            echo "Repository secret MINISIGN_SECRET_KEY is not set" >&2
-            exit 1
-          }
-          test -n "$MINISIGN_PASSWORD" || {
-            echo "Repository secret MINISIGN_PASSWORD is not set" >&2
-            exit 1
-          }
       - name: Check that the tag matches Cargo.toml and the RPM spec
         run: |
           grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
@@ -87,19 +67,6 @@ jobs:
           cp LICENSE dist/
           tar -czf "dist/release/saku-$ARCH.tar.gz" --owner=0 --group=0 -C dist LICENSE bin share
           (cd dist/release && sha256sum "saku-$ARCH.tar.gz" > "saku-$ARCH.tar.gz.sha256")
-      - name: Sign the archive
-        env:
-          ARCH: ${{ matrix.arch }}
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
-          chmod 600 "$key"
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          printf '%s\n' "$MINISIGN_PASSWORD" |
-            minisign -S -s "$key" -m "dist/release/saku-$ARCH.tar.gz" \
-              -x "dist/release/saku-$ARCH.tar.gz.minisig"
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.arch }}

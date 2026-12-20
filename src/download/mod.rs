@@ -43,6 +43,11 @@ pub struct Settings {
     /// Headers libzypp sends to openSUSE's redirectors for mirror selection.
     #[serde(default)]
     pub opensuse_headers: HashMap<String, String>,
+    /// Honor proxy environment variables. The refresh/package downloader only
+    /// runs when no proxy is configured, so only small standalone fetches
+    /// (like `.repo` files) opt in.
+    #[serde(default)]
+    pub honor_proxy: bool,
 }
 
 impl Settings {
@@ -243,14 +248,16 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn new(settings: Settings) -> Result<Self, FetchError> {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(concat!("saku/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(STALL_TIMEOUT)
             // Redirects are followed by `get`, which controls what is sent on.
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        if !settings.honor_proxy {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
         Ok(Self {
             client,
             connections: Semaphore::new(settings.max_connections.max(1)),

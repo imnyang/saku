@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use crate::backend::Repo;
+use crate::download::{Fetcher, Settings, runtime};
 use crate::error::{Error, Result};
 
 /// zypper/libzypp default priority.
@@ -77,28 +77,26 @@ pub fn load_source(source: &str) -> Result<Option<Vec<Repo>>> {
     Ok(Some(repos))
 }
 
+/// Upper bound for a downloaded `.repo` file.
+const MAX_REPO_FILE: usize = 16 * 1024 * 1024;
+
 fn fetch(url: &str) -> Result<String> {
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "--max-time",
-            "60",
-            url,
-        ])
-        .output()?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(Error::Backend(if detail.is_empty() {
-            format!("failed to download .repo file: {url}")
-        } else {
-            format!("failed to download .repo file {url}: {detail}")
-        }));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| Error::Backend(format!("invalid .repo URL {url}: {err}")))?;
+    let runtime = runtime()?;
+    let data = runtime.block_on(async {
+        let fetcher = Fetcher::new(Settings {
+            max_connections: 1,
+            honor_proxy: true,
+            ..Settings::default()
+        })
+        .map_err(|err| Error::Backend(format!("cannot initialize downloader: {err}")))?;
+        fetcher
+            .bytes(&parsed, MAX_REPO_FILE)
+            .await
+            .map_err(|err| Error::Backend(format!("failed to download .repo file {url}: {err}")))
+    })?;
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 pub fn parse(content: &str) -> Vec<Repo> {

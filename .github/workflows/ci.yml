@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Tumbleweed and libzypp change without a commit here.
+    # Tumbleweed, Leap and libzypp change without a commit here.
     - cron: "0 3 * * 1"
 
 permissions:
@@ -74,3 +74,25 @@ jobs:
           rpm -q sl
           cargo run --locked --quiet -- remove sl --yes
           ! rpm -q sl
+
+  leap:
+    name: libzypp backend (Leap 16.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: registry.opensuse.org/opensuse/leap:16.0
+    steps:
+      - name: Install build dependencies
+        run: |
+          zypper -n --gpg-auto-import-keys refresh
+          zypper -n install --no-recommends \
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar
+      - name: Mark the workspace as a safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      # Leap runs offline checks only: compiling against Leap's libzypp, the
+      # libzypp-backend tests (real-backend tests are skipped without
+      # SAKU_REAL=1) and the mock CLI suite. Live refresh, real-backend and
+      # install/remove tests stay on Tumbleweed above.
+      - run: cargo test --locked
+      - run: cargo test --locked --no-default-features --features mock

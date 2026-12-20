@@ -27,7 +27,8 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.2.0 and only tested on Tumbleweed.
+This is version 0.2.0. It is developed and primarily tested on openSUSE Tumbleweed; CI
+also builds and runs the offline libzypp and mock tests on openSUSE Leap.
 
 ## Benchmarks
 
@@ -133,21 +134,23 @@ rest.
 
 ## Differences from zypper
 
-- Repositories with `autorefresh` enabled are refreshed automatically before `install`, `update`,
-  `dup` and `patch`, at most once every 10 minutes. Use `--no-refresh` to skip this check. Failing
-  repositories are reported as warnings and the command continues with cached metadata.
-- Unknown repository and package signing keys are not trusted silently: `saku` asks whether to
-  reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to
-  trust and import new keys automatically in scripts.
-- Packages and products with license agreements are shown before downloading or committing, and
-  `saku` asks for acceptance. `--yes` does not accept licenses; pass `--auto-agree-with-licenses`
-  for packages and products (or `--auto-agree-with-product-licenses` for products only) in
-  unattended mode.
+Like zypper, `saku` refreshes `autorefresh` repositories before `install`, `update`, `dup` and
+`patch`, following `repo.refresh.delay` in `zypp.conf` (use `--no-refresh` to skip this check;
+failing repositories are reported as warnings and the command continues with cached metadata).
+It also matches zypper's signing-key handling: unknown repository or package signing keys are not
+trusted silently (reject the key, trust it temporarily, or trust and import it;
+`--gpg-auto-import-keys` trusts and imports new keys automatically), and packages or products with
+license agreements must be accepted before commit (`--yes` does not accept licenses; use
+`--auto-agree-with-licenses`, or `--auto-agree-with-product-licenses` for products only).
+
+Real differences from zypper:
+
 - The transaction plan does not list packages that disappear because another package replaces them.
-- `--repo` hides all other repositories from queries, refreshes and the resolver. `--from`
-  restricts install/reinstall/update candidates and `dup` upgrades, while other repositories
-  still satisfy dependencies.
-- There is no XML output, shell mode or support for zypper plugins.
+- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`). There is no shell
+  mode or support for zypper plugins.
+- `--root` has no `-R` shortcut.
+- Repository metadata and packages are downloaded by saku's Rust downloader rather than libzypp's,
+  which is why `refresh` is faster. Set `SAKU_DOWNLOADER=libzypp` to use libzypp's downloader.
 
 ## Troubleshooting
 

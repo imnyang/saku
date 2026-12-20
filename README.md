@@ -172,6 +172,7 @@ The tests in `tests/real.rs` read the running system and are skipped unless `SAK
 also need a test package; the command to build it is at the top of `tests/fixtures/saku-fixture.spec`.
 
 The C++ code that talks to libzypp is in `bridge/`, the downloader in `src/download/`.
+Release notes for a tag live in `release-notes/<tag>.md` and are used by the release workflow.
 
 ## License
 

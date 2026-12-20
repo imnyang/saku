@@ -691,12 +691,11 @@ struct FastPackageEntry {
     zypp::sat::Solvable available_best;
     zypp::sat::Solvable preferred;
     zypp::sat::Solvable same_arch;
-    zypp::sat::Solvable highest_available;
-    zypp::sat::Solvable highest_available_any;
     zypp::sat::Solvable candidate;
     bool available_best_black = false;
     bool preferred_black = false;
     bool same_arch_black = false;
+    bool candidate_black = false;
 
     void add_installed(const zypp::sat::Solvable& solv) {
         if (!installed || installed_before(solv, installed)) {
@@ -711,16 +710,6 @@ struct FastPackageEntry {
             || available_before(solv, black, available_best, available_best_black)) {
             available_best = solv;
             available_best_black = black;
-        }
-        if (!black) {
-            if (!highest_available
-                || solv.edition() > highest_available.edition()) {
-                highest_available = solv;
-            }
-        }
-        if (!highest_available_any
-            || solv.edition() > highest_available_any.edition()) {
-            highest_available_any = solv;
         }
         if (!need_candidates || !installed) {
             return;
@@ -746,19 +735,41 @@ struct FastPackageEntry {
     void finish(bool allow_vendor_change) {
         if (!available_best) {
             candidate = zypp::sat::Solvable();
+            candidate_black = false;
             return;
         }
         if (!installed) {
             candidate = available_best;
+            candidate_black = available_best_black;
             return;
         }
         if (!allow_vendor_change && preferred) {
             candidate = preferred;
+            candidate_black = preferred_black;
         } else if (same_arch) {
             candidate = same_arch;
+            candidate_black = same_arch_black;
         } else {
             candidate = available_best;
+            candidate_black = available_best_black;
         }
+    }
+
+    zypp::sat::Solvable update_candidate(bool allow_vendor_change) const {
+        if (!installed || !candidate || candidate_black) {
+            return zypp::sat::Solvable();
+        }
+        if (!allow_vendor_change
+            && !zypp::VendorAttr::instance().equivalent(installed, candidate)) {
+            return zypp::sat::Solvable();
+        }
+        if (!arch_compatible(installed.arch(), candidate.arch())) {
+            return zypp::sat::Solvable();
+        }
+        if (candidate.edition() <= installed.edition()) {
+            return zypp::sat::Solvable();
+        }
+        return candidate;
     }
 };
 
@@ -1002,13 +1013,7 @@ struct Selection {
                   [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
                       return installed_before(lhs.satSolvable(), rhs.satSolvable());
                   });
-        std::sort(sel.available.begin(), sel.available.end(),
-                  [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
-                      const zypp::sat::Solvable l = lhs.satSolvable();
-                      const zypp::sat::Solvable r = rhs.satSolvable();
-                      return available_before(l, fast_blacklisted(l), r,
-                                              fast_blacklisted(r));
-                  });
+        sort_available_items(sel.available);
         return sel;
     }
 
@@ -1029,13 +1034,27 @@ struct Selection {
                   [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
                       return installed_before(lhs.satSolvable(), rhs.satSolvable());
                   });
-        std::sort(available.begin(), available.end(),
-                  [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
-                      const zypp::sat::Solvable l = lhs.satSolvable();
-                      const zypp::sat::Solvable r = rhs.satSolvable();
-                      return available_before(l, fast_blacklisted(l), r,
-                                              fast_blacklisted(r));
+        sort_available_items(available);
+    }
+
+    static void sort_available_items(std::vector<zypp::PoolItem>& available) {
+        struct Entry {
+            zypp::PoolItem item;
+            bool black;
+        };
+        std::vector<Entry> entries;
+        entries.reserve(available.size());
+        for (const auto& item : available) {
+            entries.push_back({item, fast_blacklisted(item.satSolvable())});
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const Entry& lhs, const Entry& rhs) {
+                      return available_before(lhs.item.satSolvable(), lhs.black,
+                                              rhs.item.satSolvable(), rhs.black);
                   });
+        for (size_t i = 0; i < entries.size(); ++i) {
+            available[i] = entries[i].item;
+        }
     }
 
     zypp::PoolItem installed_obj() const {
@@ -3286,6 +3305,8 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
                     const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
+        const bool allow_vendor_change =
+            zypp::ZConfig::instance().solver_allowVendorChange();
 
         // Installed-only listing only needs the system repository.
         if (installed_only != 0 && available_only == 0 && updates_only == 0
@@ -3312,18 +3333,13 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             if (available_only && !installed_only) {
                 return std::string("{\"packages\":[]}");
             }
-            FastCatalog catalog = build_catalog(res_kind, nullptr, false);
+            FastCatalog catalog = build_catalog(res_kind, nullptr, true);
             std::vector<PackageJsonRef> refs;
             for (auto& [ident, entry] : catalog) {
                 (void)ident;
-                if (!entry.installed) {
-                    continue;
-                }
-                const zypp::sat::Solvable update = entry.highest_available
-                    ? entry.highest_available
-                    : entry.highest_available_any;
-                if (!update
-                    || zypp::sat::compareByNVRA(entry.installed, update) >= 0) {
+                const zypp::sat::Solvable update =
+                    entry.update_candidate(allow_vendor_change);
+                if (!update) {
                     continue;
                 }
                 if (repos != nullptr

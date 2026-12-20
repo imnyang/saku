@@ -1771,7 +1771,7 @@ struct ScopedKeyCallback {
 extern "C" {
 
 const char* saku_bridge_version(void) {
-    return "0.2.0";
+    return "0.3.0";
 }
 
 saku_ctx* saku_open(const char* root, int gpg_auto_import_keys, char** error_out) {

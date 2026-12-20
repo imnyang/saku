@@ -369,6 +369,21 @@ fn what_provides_lists_packages_for_capabilities() {
 }
 
 #[test]
+fn search_installed_only_filters_results() {
+    let value = saku(&["--json", "search", "vim", "--installed-only"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(packages.iter().any(|package| package["name"] == "vim"));
+    assert!(
+        packages
+            .iter()
+            .all(|package| package["installed_version"].is_string())
+    );
+
+    let value = saku(&["--json", "search", "git", "--installed-only"]);
+    assert!(value["packages"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn search_json_finds_packages() {
     let value = saku(&["--json", "search", "vim"]);
     let packages = value["packages"].as_array().expect("packages array");

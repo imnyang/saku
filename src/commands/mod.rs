@@ -380,10 +380,8 @@ pub fn dispatch(
             search_descriptions,
             kind,
         } => {
-            let mut packages = backend.search(&query.join(" "), search_descriptions, kind)?;
-            if installed_only {
-                packages.retain(|package| package.is_installed());
-            }
+            let query = query.join(" ");
+            let packages = backend.search(&query, search_descriptions, kind, installed_only)?;
             out.packages(&packages);
         }
 

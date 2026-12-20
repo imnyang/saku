@@ -134,6 +134,7 @@ char* saku_build_cache(const char* root, const char* alias, char** error_out);
 char* saku_search(saku_ctx* ctx,
                   const char* query,
                   int search_descriptions,
+                  int installed_only,
                   const char* kind,
                   char** error_out);
 char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);

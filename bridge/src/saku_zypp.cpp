@@ -1832,6 +1832,21 @@ void load_repository_pool(saku_ctx& ctx, bool read_only = false,
     load_target_resolvables(ctx);
 }
 
+/// Load only the installed system repository for installed-only queries.
+void load_system_only(saku_ctx& ctx) {
+    if (ctx.target_loaded) {
+        return;
+    }
+    const auto start = Clock::now();
+    if (load_system_repo_fast(ctx, false)) {
+        ctx.target_loaded = true;
+    } else {
+        ensure_target(ctx);
+        ensure_target_loaded(ctx);
+    }
+    timing("load_target", start);
+}
+
 /// Whether a spec refers to an rpm file on disk, mirroring zypper's
 /// looks_like_rpm_file(): ends with .rpm or starts with ./ or ../.
 bool looks_like_rpm_file(const std::string& spec) {
@@ -3082,9 +3097,14 @@ char* saku_build_cache(const char* root, const char* alias, char** error_out) {
 }
 
 char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
-                  const char* kind, char** error_out) {
+                  int installed_only, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
-        load_repository_pool(*ctx, true);
+        const bool system_only = installed_only != 0 && !ctx->has_repo_filter;
+        if (system_only) {
+            load_system_only(*ctx);
+        } else {
+            load_repository_pool(*ctx, true);
+        }
 
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         const std::string needle = query != nullptr ? query : "";
@@ -3113,13 +3133,19 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
         }
 
         FastCatalog catalog = build_catalog(res_kind, &matched, true);
-        const std::set<std::string>* repos = repo_filter_for(*ctx);
+        const std::set<std::string>* repos =
+            system_only ? nullptr : repo_filter_for(*ctx);
         std::vector<PackageEntry> entries;
         entries.reserve(catalog.size());
         for (auto& [ident, entry] : catalog) {
             (void)ident;
+            if (installed_only != 0 && !entry.installed) {
+                continue;
+            }
             const zypp::sat::Solvable selected =
-                entry.candidate ? entry.candidate : entry.installed;
+                system_only
+                    ? entry.installed
+                    : (entry.candidate ? entry.candidate : entry.installed);
             if (!selected) {
                 continue;
             }
@@ -3236,9 +3262,25 @@ char* saku_what_provides(saku_ctx* ctx, const char* spec, const char* kind,
 char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int updates_only,
                     const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
-        load_repository_pool(*ctx, true);
-
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
+
+        // Installed-only listing only needs the system repository.
+        if (installed_only != 0 && available_only == 0 && updates_only == 0
+            && !ctx->has_repo_filter) {
+            load_system_only(*ctx);
+            FastCatalog catalog = build_catalog(res_kind, nullptr, false);
+            std::vector<PackageJsonRef> refs;
+            for (auto& [ident, entry] : catalog) {
+                (void)ident;
+                if (!entry.installed) {
+                    continue;
+                }
+                refs.push_back({&entry.name, entry.installed, entry.installed});
+            }
+            return packages_json_refs(res_kind, refs);
+        }
+
+        load_repository_pool(*ctx, true);
         const std::set<std::string>* repos = repo_filter_for(*ctx);
 
         // Walk the pool directly for updates instead of building a
@@ -3289,7 +3331,9 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
                 continue;
             }
             const zypp::sat::Solvable selected =
-                entry.candidate ? entry.candidate : entry.installed;
+                installed_only != 0 && !ctx->has_repo_filter
+                    ? entry.installed
+                    : (entry.candidate ? entry.candidate : entry.installed);
             if (!selected) {
                 continue;
             }

@@ -137,7 +137,13 @@ pub trait Backend {
     /// within the automatic refresh delay.
     fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport>;
 
-    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>>;
+    fn search(
+        &self,
+        query: &str,
+        descriptions: bool,
+        kind: PackageKind,
+        installed_only: bool,
+    ) -> Result<Vec<Package>>;
     fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
     fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;

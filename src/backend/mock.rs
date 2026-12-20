@@ -255,7 +255,13 @@ impl Backend for MockBackend {
         self.refresh(aliases, false, sink)
     }
 
-    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {
+    fn search(
+        &self,
+        query: &str,
+        descriptions: bool,
+        kind: PackageKind,
+        installed_only: bool,
+    ) -> Result<Vec<Package>> {
         if kind != PackageKind::Package {
             return Ok(Vec::new());
         }
@@ -273,6 +279,7 @@ impl Backend for MockBackend {
                         || (descriptions && package.summary.to_lowercase().contains(&needle)))
             })
             .map(|package| view(package, &state.installed))
+            .filter(|package| !installed_only || package.is_installed())
             .collect();
         results.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(results)

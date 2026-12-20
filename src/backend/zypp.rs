@@ -119,6 +119,7 @@ unsafe extern "C" {
         ctx: *mut SakuCtx,
         query: *const c_char,
         descriptions: c_int,
+        installed_only: c_int,
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
@@ -412,7 +413,13 @@ impl Backend for ZyppBackend {
         Ok(report)
     }
 
-    fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>> {
+    fn search(
+        &self,
+        query: &str,
+        descriptions: bool,
+        kind: PackageKind,
+        installed_only: bool,
+    ) -> Result<Vec<Package>> {
         #[derive(serde::Deserialize)]
         struct Packages {
             packages: Vec<Package>,
@@ -426,6 +433,7 @@ impl Backend for ZyppBackend {
                 self.ctx,
                 query.as_ptr(),
                 descriptions as c_int,
+                installed_only as c_int,
                 kind.as_ptr(),
                 &mut error,
             )

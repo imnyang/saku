@@ -30,13 +30,10 @@ pub trait RepoImporter {
     fn cache_builder(&self, alias: &str) -> Option<Command>;
 }
 
-/// libzypp's default `repo.refresh.delay`: automatic refreshes check each
-/// repository at most once every ten minutes.
-pub const AUTO_REFRESH_DELAY: Duration = Duration::from_secs(10 * 60);
-
 /// Whether a repository should be refreshed automatically now. A missing or
 /// unreadable index file, a timestamp older than `delay`, or a timestamp in
-/// the future all require a refresh.
+/// the future all require a refresh. A zero delay always refreshes, matching
+/// libzypp's `repo.refresh.delay = 0`.
 pub fn is_refresh_due(metadata_dir: &Path, now: SystemTime, delay: Duration) -> bool {
     let index = metadata_dir.join("repodata/repomd.xml");
     match std::fs::metadata(index)
@@ -224,6 +221,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::config::DEFAULT_AUTO_REFRESH_DELAY;
     use crate::download::metadata::RepoSource;
     use crate::download::testing::{serve, settings};
 
@@ -270,7 +268,7 @@ mod tests {
         let index = dir.path().join("repodata/repomd.xml");
         std::fs::create_dir_all(index.parent().unwrap()).unwrap();
         let now = SystemTime::now();
-        let delay = Duration::from_secs(600);
+        let delay = DEFAULT_AUTO_REFRESH_DELAY;
 
         // Missing metadata always needs a refresh.
         assert!(is_refresh_due(dir.path(), now, delay));
@@ -281,6 +279,8 @@ mod tests {
             .set_modified(now - Duration::from_secs(5 * 60))
             .unwrap();
         assert!(!is_refresh_due(dir.path(), now, delay));
+        // `repo.refresh.delay = 0` means always check.
+        assert!(is_refresh_due(dir.path(), now, Duration::ZERO));
 
         File::open(&index)
             .unwrap()

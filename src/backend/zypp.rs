@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
@@ -193,6 +194,7 @@ pub struct ZyppBackend {
     ctx: *mut SakuCtx,
     root: PathBuf,
     cache_dir: PathBuf,
+    auto_refresh_delay: Duration,
 }
 
 // libzypp owns a single session per process; the CLI drives one command at a
@@ -220,6 +222,7 @@ impl ZyppBackend {
             ctx,
             root: config.root.clone(),
             cache_dir: config.cache_dir.clone(),
+            auto_refresh_delay: config.auto_refresh_delay,
         })
     }
 
@@ -330,7 +333,7 @@ impl Backend for ZyppBackend {
         let mut sources: RepoSet = parse_output(output, error)?;
         let now = std::time::SystemTime::now();
         sources.repos.retain(|repo| {
-            refresh::is_refresh_due(&repo.metadata_dir, now, refresh::AUTO_REFRESH_DELAY)
+            refresh::is_refresh_due(&repo.metadata_dir, now, self.auto_refresh_delay)
         });
         if sources.repos.is_empty() {
             return Ok(RefreshReport { repos: Vec::new() });

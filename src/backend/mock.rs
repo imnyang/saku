@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,15 @@ impl MockBackend {
             locks = persisted.locks;
         }
 
+        let cache_dir =
+            if std::env::var_os("SAKU_CACHE_DIR").is_some() || config.root != Path::new("/") {
+                config.cache_dir.clone()
+            } else {
+                // The mock backend is used by non-root test/development runs. Keep
+                // its fabricated package downloads out of the system cache.
+                std::env::temp_dir().join(format!("saku-mock-cache-{}", std::process::id()))
+            };
+
         Ok(Self {
             state: Mutex::new(MockState {
                 repos,
@@ -86,7 +95,7 @@ impl MockBackend {
             state_file,
             repo_filter: Mutex::new(None),
             root: config.root.clone(),
-            cache_dir: config.cache_dir.clone(),
+            cache_dir,
         })
     }
 
@@ -717,16 +726,16 @@ impl Backend for MockBackend {
                 }
                 let path = self.cache_dir.join("mock").join(mock_rpm_name(action));
                 if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    fs::create_dir_all(parent)?;
                 }
-                let _ = fs::write(
+                fs::write(
                     path,
                     format!(
                         "mock rpm: {} {}\n",
                         action.name,
                         action.version_after.as_deref().unwrap_or("")
                     ),
-                );
+                )?;
             }
         }
 

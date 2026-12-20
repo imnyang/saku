@@ -193,16 +193,26 @@ async fn stage_repo(
         Url::parse(&format!("{}/", url.trim_end_matches('/'))).map_err(|_| FetchError::NoUrl)?;
     let resolve = |path: &str| base.join(path).map_err(|_| FetchError::NoUrl);
 
-    let index = stager
-        .fetcher
-        .bytes(&resolve("repodata/repomd.xml")?, INDEX_LIMIT)
-        .await?;
-    if !stager.force
-        && std::fs::read(repo.metadata_dir.join("repodata/repomd.xml"))
-            .is_ok_and(|cached| cached == index)
-    {
-        return Ok(Staged::Unchanged);
-    }
+    let index_url = resolve("repodata/repomd.xml")?;
+    let cached_index = repo.metadata_dir.join("repodata/repomd.xml");
+    let index = if stager.force {
+        stager.fetcher.bytes(&index_url, INDEX_LIMIT).await?
+    } else {
+        let modified = std::fs::metadata(&cached_index)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let Some(index) = stager
+            .fetcher
+            .bytes_if_modified_since(&index_url, INDEX_LIMIT, modified)
+            .await?
+        else {
+            return Ok(Staged::Unchanged);
+        };
+        if std::fs::read(&cached_index).is_ok_and(|cached| cached == index) {
+            return Ok(Staged::Unchanged);
+        }
+        index
+    };
     let text =
         std::str::from_utf8(&index).map_err(|_| FetchError::Unsupported("repomd.xml encoding"))?;
     let repomd = Repomd::parse(text, &stager.locales)?;
@@ -419,6 +429,36 @@ mod tests {
             stage_one(&url, cache.path(), true),
             Staged::Ready(_)
         ));
+    }
+
+    #[test]
+    fn conditional_get_uses_cached_mtime_and_accepts_not_modified() {
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let date = super::super::http_date(modified).unwrap();
+        let (url, requests) = serve_with(vec![(
+            "/repodata/repomd.xml",
+            TestRoute::new(200, index(b"primary"))
+                .header("Last-Modified", &date)
+                .not_modified_if_since(&date),
+        )]);
+        let cache = tempfile::tempdir().unwrap();
+        let raw = cache.path().join("raw/repodata");
+        std::fs::create_dir_all(&raw).unwrap();
+        let cached = raw.join("repomd.xml");
+        std::fs::write(&cached, index(b"primary")).unwrap();
+        std::fs::File::open(&cached)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+
+        assert!(matches!(
+            stage_one(&url, cache.path(), false),
+            Staged::Unchanged
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/repodata/repomd.xml");
+        assert_eq!(requests[0].header("if-modified-since"), Some(date.as_str()));
     }
 
     #[test]

@@ -12,10 +12,10 @@ pub mod repomd;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::{StatusCode, Url, header};
 use serde::Deserialize;
@@ -43,38 +43,18 @@ pub struct Settings {
     /// Headers libzypp sends to openSUSE's redirectors for mirror selection.
     #[serde(default)]
     pub opensuse_headers: HashMap<String, String>,
-    /// Honor proxy environment variables. The refresh/package downloader only
-    /// runs when no proxy is configured, so only small standalone fetches
-    /// (like `.repo` files) opt in.
-    #[serde(default)]
-    pub honor_proxy: bool,
 }
 
 impl Settings {
     /// Whether this layer may run at all. Setups it does not implement
-    /// (proxies, bandwidth limits) are left entirely to libzypp.
+    /// (bandwidth limits) are left entirely to libzypp.
     pub fn enabled(&self) -> bool {
-        !self.throttled
-            && std::env::var_os("SAKU_DOWNLOADER").is_none_or(|value| value != "libzypp")
-            && !proxy_configured()
+        self.enabled_with(std::env::var_os("SAKU_DOWNLOADER").as_deref())
     }
-}
 
-fn proxy_configured() -> bool {
-    let from_env = ["http_proxy", "https_proxy", "all_proxy"]
-        .iter()
-        .flat_map(|name| [name.to_string(), name.to_uppercase()])
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    from_env
-        || std::fs::read_to_string("/etc/sysconfig/proxy")
-            .is_ok_and(|content| sysconfig_proxy_enabled(&content))
-}
-
-fn sysconfig_proxy_enabled(content: &str) -> bool {
-    content
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("PROXY_ENABLED="))
-        .any(|value| value.trim_matches(['"', '\'']).eq_ignore_ascii_case("yes"))
+    fn enabled_with(&self, downloader_override: Option<&std::ffi::OsStr>) -> bool {
+        !self.throttled && downloader_override != Some(std::ffi::OsStr::new("libzypp"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,15 +228,12 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn new(settings: Settings) -> Result<Self, FetchError> {
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(concat!("saku/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(STALL_TIMEOUT)
             // Redirects are followed by `get`, which controls what is sent on.
             .redirect(reqwest::redirect::Policy::none());
-        if !settings.honor_proxy {
-            builder = builder.no_proxy();
-        }
         let client = builder.build()?;
         Ok(Self {
             client,
@@ -268,11 +245,20 @@ impl Fetcher {
 
     /// GET following redirects. The openSUSE headers carry an anonymous system
     /// id, so they are sent to openSUSE's redirectors only, never to mirrors.
-    async fn get(&self, url: &Url) -> Result<reqwest::Response, FetchError> {
+    /// `extra_headers` (conditional requests, ranges) are also sent after a
+    /// redirect, because they describe the file, not the host.
+    async fn get(
+        &self,
+        url: &Url,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response, FetchError> {
         let mut url = url.clone();
         let mut backoff = BUSY_BACKOFF.iter();
         for _ in 0..=MAX_REDIRECTS {
             let mut request = self.client.get(url.clone());
+            for (name, value) in extra_headers {
+                request = request.header(*name, *value);
+            }
             if matches!(
                 url.host_str(),
                 Some("download.opensuse.org" | "cdn.opensuse.org")
@@ -298,6 +284,9 @@ impl Fetcher {
                     url.host_str().unwrap_or_default(),
                     started.elapsed().as_millis()
                 ));
+            }
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(response);
             }
             if status.is_success() {
                 return Ok(response);
@@ -333,22 +322,36 @@ impl Fetcher {
     /// Return the final URL after redirects without reading the response body.
     pub async fn redirected_url(&self, url: &Url) -> Result<Url, FetchError> {
         let _permit = self.connections.acquire().await.expect("never closed");
-        let response = self.get(url).await?;
+        let response = self.get(url, &[]).await?;
         Ok(response.url().clone())
     }
 
     /// Download a small file without a known checksum into memory.
     pub async fn bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, FetchError> {
         let _permit = self.connections.acquire().await.expect("never closed");
-        let mut response = self.get(url).await?;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if data.len() + chunk.len() > limit {
-                return Err(FetchError::TooLarge);
-            }
-            data.extend_from_slice(&chunk);
+        let response = self.get(url, &[]).await?;
+        read_limited(response, limit).await
+    }
+
+    /// Like [`Fetcher::bytes`], but sends `If-Modified-Since` when a cached
+    /// copy has `modified` and returns `Ok(None)` for HTTP 304 Not Modified.
+    pub async fn bytes_if_modified_since(
+        &self,
+        url: &Url,
+        limit: usize,
+        modified: Option<SystemTime>,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        let _permit = self.connections.acquire().await.expect("never closed");
+        let date = modified.and_then(http_date);
+        let headers: Vec<(&str, &str)> = date
+            .as_deref()
+            .map(|date| vec![("if-modified-since", date)])
+            .unwrap_or_default();
+        let response = self.get(url, &headers).await?;
+        if response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(None);
         }
-        Ok(data)
+        read_limited(response, limit).await.map(Some)
     }
 
     /// Download a file, trying its mirrors until one delivers the right content.
@@ -375,15 +378,18 @@ impl Fetcher {
             }
             let url = remaining.remove(self.claim_mirror(&remaining));
             let mut received = 0;
+            let mut counted = 0;
             let started = Instant::now();
-            result = self.attempt(job, &url, progress, &mut received).await;
+            result = self
+                .attempt(job, &url, progress, &mut received, &mut counted)
+                .await;
             let delivered = result.is_ok().then(|| (received, started.elapsed()));
             self.release_mirror(&url, delivered);
             match &result {
                 Ok(()) => break,
                 Err(err) => {
                     log(format_args!("{url}: {err}"));
-                    progress(Progress::Discarded(received));
+                    progress(Progress::Discarded(counted));
                     if matches!(err, FetchError::Http(_)) && !retried.contains(&url) {
                         retried.push(url.clone());
                         retry.push(url);
@@ -401,9 +407,9 @@ impl Fetcher {
         url: &Url,
         progress: &(dyn Fn(Progress) + Sync),
         received: &mut u64,
+        counted: &mut u64,
     ) -> Result<(), FetchError> {
         let started = Instant::now();
-        let mut response = self.get(url).await?;
         let parent = job.target.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
         // Removed on drop unless persisted below.
@@ -411,23 +417,107 @@ impl Fetcher {
             .prefix(".saku-")
             .tempfile_in(parent)?;
         let mut hasher = job.checksum.hasher();
+        let mut written = 0u64;
+        let mut resumes = 0u8;
+        // Consecutive mid-stream failures may resume as long as the server
+        // keeps making progress, but never in an unbounded loop.
+        const MAX_RESUMES: u8 = 2;
 
-        // Buffered writes cut syscalls for large downloads. Hashing and
-        // page-cache writes of one network chunk take microseconds, so they
-        // run inline on the multi-threaded runtime.
-        {
-            let mut writer = BufWriter::with_capacity(256 * 1024, partial.as_file_mut());
-            while let Some(chunk) = response.chunk().await? {
-                *received += chunk.len() as u64;
-                progress(Progress::Received(chunk.len() as u64));
-                if job.size.is_some_and(|size| *received > size) {
-                    return Err(FetchError::TooLarge);
+        loop {
+            let range = (written > 0).then(|| format!("bytes={written}-"));
+            let headers: Vec<(&str, &str)> = range
+                .as_deref()
+                .map(|range| vec![("range", range)])
+                .unwrap_or_default();
+            let mut response = match self.get(url, &headers).await {
+                Ok(response) => response,
+                Err(FetchError::Status(StatusCode::RANGE_NOT_SATISFIABLE)) if written > 0 => {
+                    // Our partial file no longer matches the remote file.
+                    reset_partial(
+                        &mut partial,
+                        &mut hasher,
+                        job,
+                        &mut written,
+                        counted,
+                        progress,
+                    )?;
+                    continue;
                 }
-                hasher.update(&chunk);
-                writer.write_all(&chunk)?;
+                Err(err) => return Err(err),
+            };
+
+            if written > 0 {
+                let status = response.status();
+                // A server that ignores Range answers 200 with the whole file.
+                // A 206 with a different start offset is unusable as a resume.
+                let valid_partial = status == StatusCode::PARTIAL_CONTENT
+                    && partial_response_matches(&response, written);
+                if !valid_partial {
+                    if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+                        return Err(FetchError::Status(status));
+                    }
+                    reset_partial(
+                        &mut partial,
+                        &mut hasher,
+                        job,
+                        &mut written,
+                        counted,
+                        progress,
+                    )?;
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        // Ask again without Range for a full response.
+                        continue;
+                    }
+                }
             }
-            writer.flush()?;
+
+            // Buffered writes cut syscalls for large downloads. Hashing and
+            // page-cache writes of one network chunk take microseconds, so they
+            // run inline on the multi-threaded runtime.
+            let streamed = {
+                let mut writer = BufWriter::with_capacity(256 * 1024, partial.as_file_mut());
+                let mut result = Ok(());
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            *received += chunk.len() as u64;
+                            *counted += chunk.len() as u64;
+                            progress(Progress::Received(chunk.len() as u64));
+                            if job
+                                .size
+                                .is_some_and(|size| written + chunk.len() as u64 > size)
+                            {
+                                result = Err(FetchError::TooLarge);
+                                break;
+                            }
+                            hasher.update(&chunk);
+                            written += chunk.len() as u64;
+                            if let Err(err) = writer.write_all(&chunk) {
+                                result = Err(FetchError::Io(err));
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            result = Err(FetchError::Http(err));
+                            break;
+                        }
+                    }
+                }
+                // Persist even after a failed transfer so it can be resumed.
+                let flushed = writer.flush().map_err(FetchError::Io);
+                if result.is_ok() { flushed } else { result }
+            };
+            match streamed {
+                Ok(()) => break,
+                Err(FetchError::Http(_)) if written > 0 && resumes < MAX_RESUMES => {
+                    resumes += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
+
         if hasher.finish() != job.checksum.hex {
             return Err(FetchError::Checksum);
         }
@@ -480,6 +570,87 @@ impl Fetcher {
             None => load.failures += 1,
         }
     }
+}
+
+/// Truncate a partial download and forget its hasher, reporting the bytes that
+/// are no longer part of the transfer.
+fn reset_partial(
+    partial: &mut tempfile::NamedTempFile,
+    hasher: &mut Hasher,
+    job: &Job,
+    written: &mut u64,
+    counted: &mut u64,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> std::io::Result<()> {
+    partial.as_file_mut().set_len(0)?;
+    partial.as_file_mut().seek(SeekFrom::Start(0))?;
+    *hasher = job.checksum.hasher();
+    *written = 0;
+    if *counted > 0 {
+        progress(Progress::Discarded(*counted));
+        *counted = 0;
+    }
+    Ok(())
+}
+
+fn partial_response_matches(response: &reqwest::Response, offset: u64) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes "))
+        .and_then(|value| value.split_once('-'))
+        .and_then(|(start, _)| start.parse::<u64>().ok())
+        == Some(offset)
+}
+
+/// Read at most `limit` bytes of a response body.
+async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, FetchError> {
+    if response.status() == StatusCode::NOT_MODIFIED {
+        return Err(FetchError::Status(StatusCode::NOT_MODIFIED));
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if data.len() + chunk.len() > limit {
+            return Err(FetchError::TooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// Format a timestamp as an HTTP-date (`If-Modified-Since`).
+fn http_date(time: SystemTime) -> Option<String> {
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
+    Some(format!(
+        "{weekday}, {day:02} {month_name} {year:04} {:02}:{:02}:{:02} GMT",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    ))
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (year + i64::from(month <= 2), month, day)
 }
 
 /// Runtime for one batch of transfers.
@@ -543,51 +714,267 @@ pub(crate) mod testing {
     use std::sync::Arc;
 
     pub type Requests = Arc<Mutex<Vec<String>>>;
+    pub type RequestLog = Arc<Mutex<Vec<TestRequest>>>;
+
+    #[derive(Debug, Clone)]
+    pub struct TestRequest {
+        pub path: String,
+        pub headers: HashMap<String, String>,
+    }
+
+    impl TestRequest {
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+        }
+    }
+
+    /// One response served by [`serve_with`]. Chain the builder methods to
+    /// enable ranges, conditional requests or a mid-stream disconnect.
+    #[derive(Debug, Clone)]
+    pub struct TestRoute {
+        status: u16,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        support_range: bool,
+        not_modified_if_since: Option<String>,
+        drop_after: Option<usize>,
+        drop_remaining: usize,
+    }
+
+    impl TestRoute {
+        pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status,
+                body: body.into(),
+                headers: Vec::new(),
+                support_range: false,
+                not_modified_if_since: None,
+                drop_after: None,
+                drop_remaining: 0,
+            }
+        }
+
+        pub fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_string(), value.to_string()));
+            self
+        }
+
+        pub fn ranges(mut self) -> Self {
+            self.support_range = true;
+            self
+        }
+
+        /// Answer 304 when the request carries exactly this `If-Modified-Since`.
+        pub fn not_modified_if_since(mut self, date: &str) -> Self {
+            self.not_modified_if_since = Some(date.to_string());
+            self
+        }
+
+        /// Send only `bytes` bytes with the full `Content-Length` and close the
+        /// connection, up to `times` requests.
+        pub fn drop_after(mut self, bytes: usize, times: usize) -> Self {
+            self.drop_after = Some(bytes);
+            self.drop_remaining = times;
+            self
+        }
+    }
+
+    struct RouteState {
+        status: u16,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+        support_range: bool,
+        not_modified_if_since: Option<String>,
+        drop_after: Option<usize>,
+        drop_remaining: usize,
+    }
 
     /// Serves fixed `path -> (status, body)` responses on localhost. For
     /// redirects the body is the target location.
     pub fn serve(files: Vec<(&str, u16, Vec<u8>)>) -> (Url, Requests) {
-        let files: Arc<HashMap<String, (u16, Vec<u8>)>> = Arc::new(
+        let routes = files
+            .into_iter()
+            .map(|(path, status, body)| (path, TestRoute::new(status, body)))
+            .collect();
+        let requests = Requests::default();
+        let url = serve_inner(routes, Some(requests.clone()), None);
+        (url, requests)
+    }
+
+    /// Like [`serve`], but routes can configure headers, ranges, conditional
+    /// requests and failures, and the returned log includes request headers.
+    pub fn serve_with(files: Vec<(&str, TestRoute)>) -> (Url, RequestLog) {
+        let requests = RequestLog::default();
+        let url = serve_inner(files, None, Some(requests.clone()));
+        (url, requests)
+    }
+
+    fn serve_inner(
+        files: Vec<(&str, TestRoute)>,
+        paths: Option<Requests>,
+        log: Option<RequestLog>,
+    ) -> Url {
+        let states: Arc<HashMap<String, Arc<Mutex<RouteState>>>> = Arc::new(
             files
                 .into_iter()
-                .map(|(path, status, body)| (path.to_string(), (status, body)))
+                .map(|(path, route)| {
+                    let state = RouteState {
+                        status: route.status,
+                        body: route.body,
+                        headers: route.headers,
+                        support_range: route.support_range,
+                        not_modified_if_since: route.not_modified_if_since,
+                        drop_after: route.drop_after,
+                        drop_remaining: route.drop_remaining,
+                    };
+                    (path.to_string(), Arc::new(Mutex::new(state)))
+                })
                 .collect(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let requests = Requests::default();
-        let log = requests.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (files, log) = (files.clone(), log.clone());
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let path = line.split(' ').nth(1).unwrap_or("/").to_string();
-                    while line.trim() != "" {
-                        line.clear();
-                        reader.read_line(&mut line).unwrap();
-                    }
-                    let missing = (404, Vec::new());
-                    let (status, body) = files.get(&path).unwrap_or(&missing);
-                    log.lock().unwrap().push(path);
-                    let location = match status {
-                        300..=399 => format!("Location: {}\r\n", String::from_utf8_lossy(body)),
-                        _ => String::new(),
-                    };
-                    let mut stream = reader.into_inner();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\n\
-                         Connection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(body);
-                });
+                let (states, paths, log) = (states.clone(), paths.clone(), log.clone());
+                std::thread::spawn(move || handle(&states, paths, log, stream));
             }
         });
-        (Url::parse(&url).unwrap(), requests)
+        Url::parse(&url).unwrap()
+    }
+
+    fn handle(
+        states: &HashMap<String, Arc<Mutex<RouteState>>>,
+        paths: Option<Requests>,
+        log: Option<RequestLog>,
+        stream: std::net::TcpStream,
+    ) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+        let mut headers = HashMap::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        if let Some(paths) = &paths {
+            paths.lock().unwrap().push(path.clone());
+        }
+        if let Some(log) = &log {
+            log.lock().unwrap().push(TestRequest {
+                path: path.clone(),
+                headers: headers.clone(),
+            });
+        }
+
+        let (mut status, mut body, mut response_headers, drop_now) =
+            match states.get(&path).map(|state| state.lock().unwrap()) {
+                Some(mut state) => {
+                    let drop_now = state.drop_after.is_some() && state.drop_remaining > 0;
+                    if drop_now {
+                        state.drop_remaining -= 1;
+                    }
+                    (
+                        state.status,
+                        state.body.clone(),
+                        state.headers.clone(),
+                        (state.drop_after, drop_now),
+                    )
+                }
+                None => (404, Vec::new(), Vec::new(), (None, false)),
+            };
+        let (drop_after, drop_now) = (drop_now.0, drop_now.1);
+
+        let route = states.get(&path).map(|state| state.lock().unwrap());
+        let support_range = route.as_ref().is_some_and(|state| state.support_range);
+        let not_modified = route
+            .as_ref()
+            .and_then(|state| state.not_modified_if_since.clone());
+        drop(route);
+
+        if status == 200
+            && not_modified.is_some_and(|date| {
+                headers.get("if-modified-since").map(String::as_str) == Some(date.as_str())
+            })
+        {
+            status = 304;
+            body.clear();
+        }
+
+        let original_len = body.len();
+        if status == 200
+            && support_range
+            && let Some(range) = headers.get("range")
+            && let Some(start) = range_start(range)
+        {
+            if start < original_len {
+                let rest = body.split_off(start);
+                response_headers.push((
+                    "Content-Range".into(),
+                    format!("bytes {start}-{}/{original_len}", original_len - 1),
+                ));
+                response_headers.push(("Accept-Ranges".into(), "bytes".into()));
+                status = 206;
+                body = rest;
+            } else {
+                status = 416;
+                body.clear();
+                response_headers.push(("Content-Range".into(), format!("bytes */{original_len}")));
+            }
+        }
+
+        if (300..=399).contains(&status)
+            && !response_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("location"))
+        {
+            response_headers.push((
+                "Location".into(),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+
+        let mut content_length = body.len();
+        if status == 200
+            && drop_now
+            && let Some(cut) = drop_after
+        {
+            content_length = original_len;
+            body.truncate(cut);
+        }
+
+        let mut stream = reader.into_inner();
+        let mut head = format!(
+            "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {content_length}\r\n"
+        );
+        for (name, value) in response_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+    }
+
+    fn range_start(value: &str) -> Option<usize> {
+        value
+            .strip_prefix("bytes=")?
+            .split(',')
+            .next()?
+            .split('-')
+            .next()?
+            .parse()
+            .ok()
     }
 
     pub fn sha256(data: &[u8]) -> Checksum {
@@ -698,8 +1085,118 @@ mod tests {
     }
 
     #[test]
-    fn detects_enabled_sysconfig_proxy() {
-        assert!(sysconfig_proxy_enabled("# c\nPROXY_ENABLED=\"yes\"\n"));
-        assert!(!sysconfig_proxy_enabled("PROXY_ENABLED=\"no\"\n"));
+    fn proxies_do_not_disable_downloads_but_overrides_and_throttling_do() {
+        let settings = settings();
+        assert!(settings.enabled_with(None));
+        assert!(settings.enabled_with(Some(std::ffi::OsStr::new(""))));
+        assert!(!settings.enabled_with(Some(std::ffi::OsStr::new("libzypp"))));
+        let throttled = Settings {
+            throttled: true,
+            ..settings
+        };
+        assert!(!throttled.enabled_with(None));
+    }
+
+    #[test]
+    fn resumes_interrupted_download_with_range() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let (base, requests) = serve_with(vec![(
+            "/a.rpm",
+            TestRoute::new(200, content.to_vec())
+                .ranges()
+                .drop_after(10, 1),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+
+        fetch(&job(vec![base.join("a.rpm").unwrap()], &target, content)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].header("range"), None);
+        assert_eq!(requests[1].header("range"), Some("bytes=10-"));
+    }
+
+    #[test]
+    fn ignores_range_response_and_restarts_full_download() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let (base, requests) = serve_with(vec![(
+            "/a.rpm",
+            TestRoute::new(200, content.to_vec()).drop_after(10, 1),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+
+        fetch(&job(vec![base.join("a.rpm").unwrap()], &target, content)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("range"), Some("bytes=10-"));
+    }
+
+    #[test]
+    fn rejects_checksum_mismatch_after_resumed_download() {
+        // The resume succeeds at the HTTP level, but the assembled file has
+        // the wrong tail and must never be persisted.
+        let (base, _) = serve_with(vec![(
+            "/a.rpm",
+            TestRoute::new(200, b"0123456789wrong-tail".to_vec())
+                .ranges()
+                .drop_after(10, 1),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+        let job = job(
+            vec![base.join("a.rpm").unwrap()],
+            &target,
+            b"0123456789right-tail",
+        );
+        assert!(fetch(&job).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn conditional_request_follows_redirect_and_accepts_not_modified() {
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let date = http_date(modified).unwrap();
+        let (base, requests) = serve_with(vec![
+            ("/old", TestRoute::new(302, b"/new".to_vec())),
+            (
+                "/new",
+                TestRoute::new(200, b"fresh".to_vec())
+                    .header("Last-Modified", &date)
+                    .not_modified_if_since(&date),
+            ),
+        ]);
+        let fetcher = Fetcher::new(settings()).unwrap();
+        let url = base.join("old").unwrap();
+        let result = runtime()
+            .unwrap()
+            .block_on(fetcher.bytes_if_modified_since(&url, 1024, Some(modified)))
+            .unwrap();
+        assert!(result.is_none());
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request.header("if-modified-since"), Some(date.as_str()));
+        }
+    }
+
+    #[test]
+    fn formats_http_dates() {
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            http_date(time).as_deref(),
+            Some("Tue, 14 Nov 2023 22:13:20 GMT")
+        );
+        assert_eq!(
+            http_date(UNIX_EPOCH).as_deref(),
+            Some("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+        assert_eq!(http_date(UNIX_EPOCH - Duration::from_secs(1)), None);
     }
 }

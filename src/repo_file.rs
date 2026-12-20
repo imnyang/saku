@@ -87,7 +87,6 @@ fn fetch(url: &str) -> Result<String> {
     let data = runtime.block_on(async {
         let fetcher = Fetcher::new(Settings {
             max_connections: 1,
-            honor_proxy: true,
             ..Settings::default()
         })
         .map_err(|err| Error::Backend(format!("cannot initialize downloader: {err}")))?;

@@ -1,0 +1,36 @@
+name: Release notes
+
+# Keep published release bodies in sync when a release-notes/<tag>.md file is
+# changed after the tag was published.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "release-notes/*.md"
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Update published release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh --version
+          git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- 'release-notes/*.md' |
+          while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            tag=$(basename "$file" .md)
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release edit "$tag" --notes-file "$file"
+            else
+              echo "Release $tag is not published yet; skipping"
+            fi
+          done

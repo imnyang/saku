@@ -43,7 +43,10 @@ typedef int (*saku_key_cb)(const char* key_json, void* userdata);
 
 const char* saku_bridge_version(void);
 
-saku_ctx* saku_open(const char* root, int gpg_auto_import_keys, char** error_out);
+saku_ctx* saku_open(const char* root,
+                    int gpg_auto_import_keys,
+                    int no_gpg_checks,
+                    char** error_out);
 void saku_close(saku_ctx* ctx);
 
 char* saku_repos(saku_ctx* ctx, char** error_out);
@@ -170,6 +173,8 @@ char* saku_resolve(saku_ctx* ctx,
                    int clean_deps,
                    int force_resolution,
                    int plan_only,
+                   int build_deps_only,
+                   int no_build_deps,
                    saku_problem_cb problem_callback,
                    void* problem_userdata,
                    char** error_out);
@@ -207,6 +212,40 @@ char* saku_system_architecture(char** error_out);
 char* saku_target_os(const char* root, char** error_out);
 char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
 char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+
+/* Licenses and EULAs of installed packages. */
+char* saku_licenses(saku_ctx* ctx, char** error_out);
+/* Locales supported by available packages. */
+char* saku_available_locales(saku_ctx* ctx, char** error_out);
+/* Packages supporting one locale. */
+char* saku_locale_packages(saku_ctx* ctx, const char* locale, char** error_out);
+
+/* Remove duplicate and/or empty locks. Returns {"removed":N}. */
+char* saku_cleanlocks(saku_ctx* ctx,
+                      int only_duplicates,
+                      int only_empty,
+                      char** error_out);
+
+/* Repository index services. */
+char* saku_services(saku_ctx* ctx, char** error_out);
+char* saku_add_service(saku_ctx* ctx,
+                       const char* alias,
+                       const char* name,
+                       const char* url,
+                       int enabled,
+                       int autorefresh,
+                       char** error_out);
+char* saku_modify_service(saku_ctx* ctx,
+                          const char* alias,
+                          const char* name,
+                          int enabled,
+                          int autorefresh,
+                          char** error_out);
+char* saku_remove_service(saku_ctx* ctx, const char* alias, char** error_out);
+char* saku_refresh_services(saku_ctx* ctx,
+                            int force,
+                            int restore_status,
+                            char** error_out);
 
 void saku_string_free(char* value);
 

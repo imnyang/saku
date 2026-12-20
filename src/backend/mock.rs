@@ -6,10 +6,12 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, ModifyRepoRequest, Package,
-    PackageFilter, PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest,
-    ProcessFile, ProcessInfo, RefreshReport, Repo, RepoRefresh, TransactionPlan,
+    AddRepoRequest, AddServiceRequest, Backend, CleanReport, CleanRequest, CommitReport,
+    ConflictResolver, DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage,
+    ModifyRepoRequest, ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense,
+    Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanDownload, PlanRequest, ProcessFile,
+    ProcessInfo, RefreshReport, Repo, RepoRefresh, Service, TransactionPlan,
+    read_requested_locales, write_requested_locales,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -29,6 +31,7 @@ pub struct MockBackend {
     state_file: Option<PathBuf>,
     repo_filter: Mutex<Option<HashSet<String>>>,
     root: PathBuf,
+    cache_dir: PathBuf,
 }
 
 struct MockState {
@@ -38,12 +41,17 @@ struct MockState {
     installed: BTreeMap<String, String>,
     plans: HashMap<String, TransactionPlan>,
     locks: Vec<String>,
+    services: Vec<Service>,
     next_plan: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedState {
     installed: BTreeMap<String, String>,
+    #[serde(default)]
+    services: Vec<Service>,
+    #[serde(default)]
+    locks: Vec<String>,
 }
 
 impl MockBackend {
@@ -51,6 +59,8 @@ impl MockBackend {
         let (seed_repos, catalog, patches, mut installed) = seed();
         let repos = repo_file::load_dir(&config.repos_dir)?.unwrap_or(seed_repos);
         let state_file = std::env::var_os("SAKU_MOCK_STATE").map(PathBuf::from);
+        let mut services = Vec::new();
+        let mut locks = Vec::new();
 
         if let Some(path) = &state_file
             && path.is_file()
@@ -58,6 +68,8 @@ impl MockBackend {
             let data = fs::read_to_string(path)?;
             let persisted: PersistedState = serde_json::from_str(&data)?;
             installed = persisted.installed;
+            services = persisted.services;
+            locks = persisted.locks;
         }
 
         Ok(Self {
@@ -67,12 +79,14 @@ impl MockBackend {
                 patches,
                 installed,
                 plans: HashMap::new(),
-                locks: Vec::new(),
+                locks,
+                services,
                 next_plan: 1,
             }),
             state_file,
             repo_filter: Mutex::new(None),
             root: config.root.clone(),
+            cache_dir: config.cache_dir.clone(),
         })
     }
 
@@ -101,6 +115,8 @@ impl MockBackend {
 
         let data = serde_json::to_string_pretty(&PersistedState {
             installed: state.installed.clone(),
+            services: state.services.clone(),
+            locks: state.locks.clone(),
         })?;
         fs::write(path, data)?;
         Ok(())
@@ -160,6 +176,7 @@ impl Backend for MockBackend {
                 .unwrap_or(99),
             autorefresh: request.autorefresh,
             keeppackages: request.keeppackages,
+            service: None,
         };
         state.repos.push(repo.clone());
         Ok(repo)
@@ -457,7 +474,7 @@ impl Backend for MockBackend {
                 }
             }
 
-            PlanActionGroup::Remove => {
+            PlanActionGroup::Remove | PlanActionGroup::RemovePtf => {
                 for spec in &request.specs {
                     let Some(name) = resolve_installed(&state.installed, spec) else {
                         warnings.push(format!("'{spec}' is not installed"));
@@ -557,6 +574,15 @@ impl Backend for MockBackend {
                     }
                 }
             }
+
+            PlanActionGroup::Verify
+            | PlanActionGroup::InstallNewRecommends
+            | PlanActionGroup::PurgeKernels => {}
+
+            PlanActionGroup::SourceInstall => {
+                let spec = request.specs.first().cloned().unwrap_or_default();
+                return Err(Error::Backend(format!("source package not found: {spec}")));
+            }
         }
 
         let id = format!("mock-{}", state.next_plan);
@@ -635,6 +661,26 @@ impl Backend for MockBackend {
                 .any(|patch| patch.name == action.name && patch.reboot_required)
         });
 
+        if download_only {
+            for action in &plan.actions {
+                if action.kind == PlanActionKind::Remove {
+                    continue;
+                }
+                let path = self.cache_dir.join("mock").join(mock_rpm_name(action));
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(
+                    path,
+                    format!(
+                        "mock rpm: {} {}\n",
+                        action.name,
+                        action.version_after.as_deref().unwrap_or("")
+                    ),
+                );
+            }
+        }
+
         if !download_only {
             for action in &plan.actions {
                 let version = action
@@ -697,16 +743,15 @@ impl Backend for MockBackend {
         if !state.locks.contains(&entry) {
             state.locks.push(entry);
         }
+        self.persist(&state)?;
         Ok(())
     }
 
     fn remove_lock(&self, spec: &str, kind: PackageKind) -> Result<()> {
         let entry = format!("{}:{}", kind.as_str(), spec);
-        self.state
-            .lock()
-            .unwrap()
-            .locks
-            .retain(|lock| lock != &entry);
+        let mut state = self.state.lock().unwrap();
+        state.locks.retain(|lock| lock != &entry);
+        self.persist(&state)?;
         Ok(())
     }
 
@@ -771,6 +816,176 @@ impl Backend for MockBackend {
 
     fn target_os(&self) -> Result<String> {
         Ok(format!("mock-{}", std::env::consts::ARCH))
+    }
+
+    fn licenses(&self) -> Result<Vec<PackageLicense>> {
+        let state = self.state.lock().unwrap();
+        let mut licenses: Vec<PackageLicense> = state
+            .installed
+            .iter()
+            .filter_map(|(name, version)| {
+                let package = state.catalog.iter().find(|package| &package.name == name)?;
+                Some(PackageLicense {
+                    name: name.clone(),
+                    version: version.clone(),
+                    arch: package.arch.clone(),
+                    license: mock_license(name).to_string(),
+                    eula: String::new(),
+                })
+            })
+            .collect();
+        licenses.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(licenses)
+    }
+
+    fn requested_locales(&self) -> Result<Vec<String>> {
+        read_requested_locales(&self.root)
+    }
+
+    fn set_requested_locales(&self, locales: &[String]) -> Result<()> {
+        write_requested_locales(&self.root, locales)
+    }
+
+    fn available_locales(&self) -> Result<Vec<String>> {
+        Ok(vec![
+            "de".into(),
+            "en".into(),
+            "en_US".into(),
+            "fr".into(),
+            "ja".into(),
+        ])
+    }
+
+    fn locale_packages(&self, _locale: &str) -> Result<Vec<Package>> {
+        Ok(Vec::new())
+    }
+
+    fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.locks.len();
+        if only_duplicates || !only_empty {
+            let mut seen = HashSet::new();
+            state.locks.retain(|lock| seen.insert(lock.clone()));
+        }
+        if only_empty || !only_duplicates {
+            state.locks.retain(|lock| {
+                let spec = lock.split_once(':').map_or(lock.as_str(), |(_, spec)| spec);
+                !spec.trim().is_empty()
+            });
+        }
+        self.persist(&state)?;
+        Ok(before.saturating_sub(state.locks.len()))
+    }
+
+    fn services(&self) -> Result<Vec<Service>> {
+        let mut services = self.state.lock().unwrap().services.clone();
+        services.sort_by(|a, b| a.alias.cmp(&b.alias));
+        Ok(services)
+    }
+
+    fn add_service(&self, request: &AddServiceRequest) -> Result<Service> {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .services
+            .iter()
+            .any(|service| service.alias == request.alias)
+        {
+            return Err(Error::Backend(format!(
+                "service already exists: {}",
+                request.alias
+            )));
+        }
+        let service = Service {
+            alias: request.alias.clone(),
+            name: request
+                .name
+                .clone()
+                .unwrap_or_else(|| request.alias.clone()),
+            url: request.url.clone(),
+            enabled: request.enabled,
+            autorefresh: request.autorefresh,
+            service_type: "RIS".to_string(),
+        };
+        state.services.push(service.clone());
+        self.persist(&state)?;
+        Ok(service)
+    }
+
+    fn modify_service(&self, request: &ModifyServiceRequest) -> Result<Service> {
+        let mut state = self.state.lock().unwrap();
+        let service = state
+            .services
+            .iter_mut()
+            .find(|service| service.alias == request.alias)
+            .ok_or_else(|| Error::Backend(format!("service not found: {}", request.alias)))?;
+        if let Some(name) = &request.name {
+            service.name = name.clone();
+        }
+        if let Some(enabled) = request.enabled {
+            service.enabled = enabled;
+        }
+        if let Some(autorefresh) = request.autorefresh {
+            service.autorefresh = autorefresh;
+        }
+        let result = service.clone();
+        self.persist(&state)?;
+        Ok(result)
+    }
+
+    fn remove_service(&self, alias: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.services.len();
+        state.services.retain(|service| service.alias != alias);
+        if state.services.len() == before {
+            return Err(Error::Backend(format!("service not found: {alias}")));
+        }
+        self.persist(&state)?;
+        Ok(())
+    }
+
+    fn refresh_services(&self, _force: bool, _restore_status: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn plan_downloads(&self, plan_id: &str) -> Result<Vec<PlanDownload>> {
+        let state = self.state.lock().unwrap();
+        let plan = state
+            .plans
+            .get(plan_id)
+            .ok_or_else(|| Error::PlanNotFound(plan_id.to_string()))?;
+        Ok(plan
+            .actions
+            .iter()
+            .filter(|action| action.kind != PlanActionKind::Remove)
+            .map(|action| {
+                let name = mock_rpm_name(action);
+                let cached = self.cache_dir.join("mock").join(&name);
+                let target = self.cache_dir.join("mock/.preload").join(&name);
+                PlanDownload {
+                    name,
+                    cached,
+                    target,
+                }
+            })
+            .collect())
+    }
+}
+
+fn mock_rpm_name(action: &PlanAction) -> String {
+    format!(
+        "{}-{}.{}.rpm",
+        action.name,
+        action.version_after.as_deref().unwrap_or("0"),
+        action.arch
+    )
+}
+
+fn mock_license(name: &str) -> &'static str {
+    match name {
+        "license-demo" => "LicenseRef-Demo",
+        "libzypp" | "zypper" => "GPL-3.0-or-later",
+        "vim" => "Vim",
+        _ => "GPL-2.0-or-later",
     }
 }
 
@@ -898,6 +1113,7 @@ fn repo(alias: &str, name: &str, url: &str) -> Repo {
         priority: 99,
         autorefresh: true,
         keeppackages: false,
+        service: None,
     }
 }
 

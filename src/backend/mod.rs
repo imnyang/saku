@@ -5,10 +5,47 @@ pub mod refresh;
 #[cfg(feature = "zypp")]
 pub mod zypp;
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+/// Read the requested locales file used by zypper/libzypp under `root`.
+pub fn read_requested_locales(root: &Path) -> Result<Vec<String>> {
+    let path = root.join("var/lib/zypp/RequestedLocales");
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Ok(Vec::new());
+    };
+    let mut locales: Vec<String> = content
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    locales.sort();
+    locales.dedup();
+    Ok(locales)
+}
+
+/// Replace the requested locales file under `root`.
+pub fn write_requested_locales(root: &Path, locales: &[String]) -> Result<()> {
+    let path = root.join("var/lib/zypp/RequestedLocales");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut sorted: Vec<&str> = locales.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut content = String::new();
+    for locale in sorted {
+        content.push_str(locale);
+        content.push('\n');
+    }
+    std::fs::write(&path, content)
+        .map_err(|err| Error::Backend(format!("cannot write {}: {err}", path.display())))
+}
 
 /// Picks the real libzypp backend. The mock backend is only available in
 /// explicit test/UI builds (`--no-default-features --features mock`).
@@ -207,6 +244,27 @@ pub trait Backend {
     fn system_architecture(&self) -> Result<String>;
     /// Target operating system ID string (zypper `targetos`).
     fn target_os(&self) -> Result<String>;
+
+    /// Licenses and EULAs of installed packages (zypper `licenses`).
+    fn licenses(&self) -> Result<Vec<PackageLicense>>;
+    /// Requested locales stored under the target root.
+    fn requested_locales(&self) -> Result<Vec<String>>;
+    /// Replace the requested locales stored under the target root.
+    fn set_requested_locales(&self, locales: &[String]) -> Result<()>;
+    /// Locales supported by available packages.
+    fn available_locales(&self) -> Result<Vec<String>>;
+    /// Packages supporting a locale.
+    fn locale_packages(&self, locale: &str) -> Result<Vec<Package>>;
+    /// Remove duplicate and/or empty locks; returns how many were removed.
+    fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize>;
+    /// Configured repository index services.
+    fn services(&self) -> Result<Vec<Service>>;
+    fn add_service(&self, request: &AddServiceRequest) -> Result<Service>;
+    fn modify_service(&self, request: &ModifyServiceRequest) -> Result<Service>;
+    fn remove_service(&self, alias: &str) -> Result<()>;
+    fn refresh_services(&self, force: bool, restore_status: bool) -> Result<()>;
+    /// Files a resolved plan needs, resolved to their libzypp cache locations.
+    fn plan_downloads(&self, plan_id: &str) -> Result<Vec<PlanDownload>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +280,8 @@ pub struct Repo {
     pub autorefresh: bool,
     #[serde(default)]
     pub keeppackages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +446,11 @@ pub enum PlanActionGroup {
     Update,
     Dup,
     Patch,
+    Verify,
+    InstallNewRecommends,
+    PurgeKernels,
+    SourceInstall,
+    RemovePtf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +474,12 @@ pub struct PlanRequest {
     /// The plan will not be committed, so no target object is needed.
     #[serde(default)]
     pub plan_only: bool,
+    /// source-install: only install build dependencies.
+    #[serde(default)]
+    pub build_deps_only: bool,
+    /// source-install: do not install build dependencies.
+    #[serde(default)]
+    pub no_build_deps: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
@@ -512,6 +583,59 @@ pub struct CommitReport {
     pub install_bytes: i64,
     #[serde(default)]
     pub reboot_required: bool,
+}
+
+/// License metadata of an installed package.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageLicense {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub eula: String,
+}
+
+/// A repository index service (zypper `services`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Service {
+    pub alias: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub autorefresh: bool,
+    #[serde(rename = "type", default)]
+    pub service_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddServiceRequest {
+    pub alias: String,
+    pub url: String,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub autorefresh: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifyServiceRequest {
+    pub alias: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub autorefresh: Option<bool>,
+}
+
+/// A file a download plan will fetch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanDownload {
+    pub name: String,
+    pub cached: std::path::PathBuf,
+    pub target: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

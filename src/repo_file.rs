@@ -191,6 +191,7 @@ impl RepoBuilder {
             priority: self.priority,
             autorefresh: self.autorefresh,
             keeppackages: self.keeppackages,
+            service: None,
         }
     }
 }
@@ -341,6 +342,7 @@ unknown=ignored
             priority: DEFAULT_PRIORITY,
             autorefresh: true,
             keeppackages: true,
+            service: None,
         }];
 
         let text = to_ini(&repos);

@@ -26,6 +26,30 @@ pub struct Cli {
     #[arg(short = 'n', long = "non-interactive")]
     pub non_interactive: bool,
 
+    /// Suppress normal output, print only error messages
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
+
+    /// Do not perform GPG signature checks
+    #[arg(long = "no-gpg-checks", global = true)]
+    pub no_gpg_checks: bool,
+
+    /// Force colored output
+    #[arg(long, global = true, conflicts_with = "no_color")]
+    pub color: bool,
+
+    /// Disable colored output
+    #[arg(long = "no-color", global = true)]
+    pub no_color: bool,
+
+    /// Do not abbreviate text in tables
+    #[arg(short = 'A', long = "no-abbrev", global = true)]
+    pub no_abbrev: bool,
+
+    /// Terse output for machine consumption
+    #[arg(long, global = true)]
+    pub terse: bool,
+
     /// Emit machine-readable JSON
     #[arg(long, global = true)]
     pub json: bool,
@@ -292,7 +316,7 @@ pub enum Command {
         no_recommends: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -327,7 +351,7 @@ pub enum Command {
         no_recommends: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -358,7 +382,7 @@ pub enum Command {
         no_force_resolution: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -394,7 +418,7 @@ pub enum Command {
         no_recommends: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -418,7 +442,7 @@ pub enum Command {
         no_recommends: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -571,7 +595,7 @@ pub enum Command {
         no_recommends: bool,
 
         /// Do not ask for confirmation
-        #[arg(short = 'y', long)]
+        #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
     },
 
@@ -655,6 +679,385 @@ pub enum Command {
     /// Print the detected system architecture
     #[command(name = "system-architecture")]
     SystemArchitecture,
+
+    /// Download packages to a local directory
+    Download {
+        #[arg(required = true, num_args = 1.., value_name = "PACKAGE")]
+        specs: Vec<String>,
+
+        /// Select packages from the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
+
+        /// Destination directory (default: current directory)
+        #[arg(
+            short = 'd',
+            long = "directory",
+            alias = "download-dir",
+            value_name = "DIR",
+            default_value = "."
+        )]
+        directory: PathBuf,
+
+        /// Download every matching version, not only the best candidate
+        #[arg(long = "all-matches")]
+        all_matches: bool,
+
+        /// Solve and report what would be downloaded without writing files
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Report licenses of installed packages
+    Licenses,
+
+    /// List requested locales
+    #[command(alias = "lloc")]
+    Locales {
+        /// Show corresponding packages
+        #[arg(short = 'p', long)]
+        packages: bool,
+
+        /// List all available locales
+        #[arg(short = 'a', long)]
+        all: bool,
+
+        /// Locale patterns
+        #[arg(value_name = "LOCALE")]
+        locales: Vec<String>,
+    },
+
+    /// Add locales to the requested locales
+    #[command(name = "addlocale", alias = "aloc")]
+    AddLocale {
+        #[arg(required = true, num_args = 1.., value_name = "LOCALE")]
+        locales: Vec<String>,
+
+        /// Do not install corresponding packages
+        #[arg(short = 'n', long = "no-packages")]
+        no_packages: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Remove locales from the requested locales
+    #[command(name = "removelocale", alias = "rloc")]
+    RemoveLocale {
+        #[arg(required = true, num_args = 1.., value_name = "LOCALE")]
+        locales: Vec<String>,
+
+        /// Do not remove corresponding packages
+        #[arg(short = 'n', long = "no-packages")]
+        no_packages: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Remove useless package locks
+    #[command(name = "cleanlocks", alias = "cl")]
+    CleanLocks {
+        /// Remove only duplicate locks
+        #[arg(short = 'd', long = "only-duplicates")]
+        only_duplicates: bool,
+
+        /// Remove only locks that match nothing
+        #[arg(short = 'e', long = "only-empty")]
+        only_empty: bool,
+    },
+
+    /// Verify installed package dependencies and repair them if needed
+    #[command(alias = "ve")]
+    Verify {
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Install source packages and their build dependencies
+    #[command(alias = "si")]
+    SourceInstall {
+        #[arg(required = true, num_args = 1.., value_name = "NAME")]
+        specs: Vec<String>,
+
+        /// Install only build dependencies
+        #[arg(short = 'd', long = "build-deps-only")]
+        build_deps_only: bool,
+
+        /// Do not install build dependencies
+        #[arg(short = 'D', long = "no-build-deps")]
+        no_build_deps: bool,
+
+        /// Solve and print the transaction without committing
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Install newly added recommended packages
+    #[command(name = "install-new-recommends", alias = "inr")]
+    InstallNewRecommends {
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Remove PTFs, preferring to replace dependent packages
+    #[command(name = "removeptf", alias = "rmptf")]
+    RemovePtf {
+        #[arg(required = true, num_args = 1.., value_name = "PTF|CAPABILITY")]
+        specs: Vec<String>,
+
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Remove old kernels according to multiversion.kernels
+    #[command(name = "purge-kernels")]
+    PurgeKernels {
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long, alias = "no-confirm")]
+        yes: bool,
+    },
+
+    /// Enter the command shell
+    #[command(alias = "sh")]
+    Shell,
+
+    /// List configured repository index services
+    #[command(alias = "ls")]
+    Services {
+        /// Service aliases, names, numbers or URIs to show (all when omitted)
+        #[arg(value_name = "SERVICE")]
+        services: Vec<String>,
+
+        /// Show base URI of repositories
+        #[arg(short = 'u', long = "uri")]
+        uri: bool,
+
+        /// Show repository priority
+        #[arg(short = 'p', long = "priority")]
+        priority: bool,
+
+        /// Show details such as URI and type
+        #[arg(short = 'd', long = "show-details")]
+        show_details: bool,
+
+        /// Show repositories belonging to services
+        #[arg(long = "with-repos")]
+        with_repos: bool,
+
+        /// Show enabled services only
+        #[arg(short = 'E', long = "show-enabled-only")]
+        enabled_only: bool,
+
+        /// Sort by URI
+        #[arg(short = 'U', long = "sort-by-uri")]
+        sort_by_uri: bool,
+
+        /// Sort by name
+        #[arg(short = 'N', long = "sort-by-name")]
+        sort_by_name: bool,
+
+        /// Sort by URL
+        #[arg(short = 'P', long = "sort-by-priority")]
+        sort_by_priority: bool,
+    },
+
+    /// Add a repository index service
+    #[command(name = "addservice", alias = "as")]
+    AddService {
+        /// Service URL
+        #[arg(value_name = "URI")]
+        url: String,
+
+        /// Unique service alias
+        #[arg(value_name = "ALIAS")]
+        alias: String,
+
+        /// Descriptive name
+        #[arg(short = 'n', long = "name", value_name = "NAME")]
+        name: Option<String>,
+
+        /// Enable the service (default)
+        #[arg(short = 'e', long)]
+        enable: bool,
+
+        /// Disable the service
+        #[arg(short = 'd', long)]
+        disable: bool,
+
+        /// Enable automatic refresh
+        #[arg(short = 'f', long = "refresh")]
+        refresh: bool,
+
+        /// Disable automatic refresh
+        #[arg(short = 'F', long = "no-refresh")]
+        no_refresh: bool,
+    },
+
+    /// Modify a repository index service
+    #[command(name = "modifyservice", alias = "ms")]
+    ModifyService {
+        /// Service aliases, names, numbers or URIs
+        #[arg(value_name = "ALIAS|#|URI")]
+        services: Vec<String>,
+
+        /// Apply changes to all services
+        #[arg(short = 'a', long)]
+        all: bool,
+
+        /// Descriptive name
+        #[arg(short = 'n', long = "name", value_name = "NAME")]
+        name: Option<String>,
+
+        /// Enable the service
+        #[arg(short = 'e', long)]
+        enable: bool,
+
+        /// Disable the service
+        #[arg(short = 'd', long)]
+        disable: bool,
+
+        /// Enable automatic refresh
+        #[arg(short = 'f', long = "refresh")]
+        refresh: bool,
+
+        /// Disable automatic refresh (the global --no-refresh is also honored)
+        #[arg(short = 'F', long = "no-autorefresh")]
+        no_refresh_service: bool,
+
+        /// Apply changes to local services
+        #[arg(long = "local")]
+        local: bool,
+
+        /// Apply changes to remote services
+        #[arg(long = "remote")]
+        remote: bool,
+
+        /// Apply changes to services of the given type
+        #[arg(long = "medium-type", value_name = "TYPE")]
+        medium_type: Option<String>,
+    },
+
+    /// Remove a repository index service
+    #[command(name = "removeservice", alias = "rs")]
+    RemoveService {
+        /// Service alias, name, number or URI
+        #[arg(value_name = "ALIAS|#|URI")]
+        service: String,
+
+        /// Ignore user authentication data in the URI
+        #[arg(long = "loose-auth")]
+        loose_auth: bool,
+
+        /// Ignore query string in the URI
+        #[arg(long = "loose-query")]
+        loose_query: bool,
+    },
+
+    /// Refresh repository index services
+    #[command(alias = "refs")]
+    RefreshServices {
+        /// Force a complete refresh
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Refresh repositories provided by the services as well
+        #[arg(long = "with-repos")]
+        with_repos: bool,
+
+        /// Restore enabled/disabled state of service repositories
+        #[arg(long = "restore-status")]
+        restore_status: bool,
+    },
 
     /// Update saku itself from GitHub releases
     #[command(alias = "selfupdate")]

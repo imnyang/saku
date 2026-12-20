@@ -11,13 +11,29 @@ mod repo_file;
 pub mod self_update;
 pub mod version;
 
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
 use config::Config;
 use error::Result;
-use output::Printer;
+use output::{OutputOptions, Printer};
+
+fn output_options(cli: &Cli) -> OutputOptions {
+    OutputOptions {
+        quiet: cli.quiet,
+        color: if cli.no_color {
+            Some(false)
+        } else if cli.color {
+            Some(true)
+        } else {
+            None
+        },
+        terse: cli.terse,
+        no_abbrev: cli.no_abbrev,
+    }
+}
 
 /// Entry point shared by the binary and integration tests.
 pub fn run(cli: Cli) -> Result<()> {
@@ -27,6 +43,10 @@ pub fn run(cli: Cli) -> Result<()> {
 /// Like [`run`], but returns the process exit code (e.g. 102 for
 /// `needs-rebooting` when a reboot is suggested).
 pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
+    if matches!(&cli.command, Command::Shell) {
+        return run_shell(&cli);
+    }
+
     match &cli.command {
         Command::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), "saku", &mut std::io::stdout());
@@ -37,7 +57,8 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::SelfUpdate { prefix, check } => {
-            let printer = Printer::new(cli.json, cli.verbose, cli.details);
+            let printer =
+                Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
             if *check {
                 let report = self_update::check()?;
                 if printer.json_mode() {
@@ -71,14 +92,19 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         _ => {}
     }
 
-    let config = Config::resolve(cli.root.clone(), cli.gpg_auto_import_keys);
+    let config = Config::resolve(
+        cli.root.clone(),
+        cli.gpg_auto_import_keys,
+        cli.no_gpg_checks,
+    );
     let backend = backend::create(&config)?;
     if !cli.repo.is_empty() {
         let repos = backend.repos()?;
         let aliases = commands::resolve_repo_specs(&repos, &cli.repo)?;
         backend.set_repo_filter(&aliases)?;
     }
-    let mut printer = Printer::new(cli.json, cli.verbose, cli.details);
+    let mut printer =
+        Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
 
     if printer.verbose() > 0 {
         printer.note(format!("backend: {}", backend.name()));
@@ -93,4 +119,136 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         cli.auto_agree_with_licenses,
         cli.auto_agree_with_product_licenses,
     )
+}
+
+fn run_shell(outer: &Cli) -> Result<ExitCode> {
+    let interactive = io::stdin().is_terminal();
+    let stdin = io::stdin();
+    let mut last_code = ExitCode::SUCCESS;
+    let mut lines = stdin.lock().lines();
+    loop {
+        if interactive {
+            print!("saku> ");
+            io::stdout().flush()?;
+        }
+        let Some(line) = lines.next() else {
+            break;
+        };
+        let line = line?;
+        let words = split_shell_line(&line);
+        if words.is_empty() {
+            continue;
+        }
+        match words[0].as_str() {
+            "exit" | "quit" => break,
+            "help" | "?" if words.len() == 1 => {
+                let _ = Cli::command().print_help();
+                println!();
+                continue;
+            }
+            _ => {}
+        }
+        let words: Vec<String> = words
+            .into_iter()
+            .map(|word| {
+                if word == "?" {
+                    "help".to_string()
+                } else {
+                    word
+                }
+            })
+            .collect();
+        let mut argv = vec!["saku".to_string()];
+        argv.extend(words);
+        let parsed = match Cli::try_parse_from(&argv) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let _ = err.print();
+                last_code = ExitCode::FAILURE;
+                continue;
+            }
+        };
+        let mut command = parsed;
+        merge_shell_options(&mut command, outer);
+        if matches!(&command.command, Command::Shell) {
+            eprintln!("saku: nested shell is not supported");
+            last_code = ExitCode::FAILURE;
+            continue;
+        }
+        match run_with_exit_code(command) {
+            Ok(code) => last_code = code,
+            Err(err) => {
+                eprintln!("saku: {err}");
+                last_code = ExitCode::FAILURE;
+            }
+        }
+    }
+    Ok(last_code)
+}
+
+fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
+    if inner.root.is_none() {
+        inner.root = outer.root.clone();
+    }
+    inner.non_interactive |= outer.non_interactive;
+    inner.quiet |= outer.quiet;
+    inner.no_gpg_checks |= outer.no_gpg_checks;
+    if outer.no_color {
+        inner.no_color = true;
+        inner.color = false;
+    } else if outer.color && !inner.no_color {
+        inner.color = true;
+    }
+    inner.no_abbrev |= outer.no_abbrev;
+    inner.terse |= outer.terse;
+    inner.json |= outer.json;
+    inner.verbose = inner.verbose.max(outer.verbose);
+    inner.details |= outer.details;
+    inner.gpg_auto_import_keys |= outer.gpg_auto_import_keys;
+    if inner.repo.is_empty() {
+        inner.repo.clone_from(&outer.repo);
+    }
+    inner.no_refresh |= outer.no_refresh;
+    inner.auto_agree_with_licenses |= outer.auto_agree_with_licenses;
+    inner.auto_agree_with_product_licenses |= outer.auto_agree_with_product_licenses;
+}
+
+fn split_shell_line(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' if current.is_empty() => break,
+            ch if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }

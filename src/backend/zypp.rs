@@ -9,10 +9,11 @@ use serde::de::DeserializeOwned;
 use crate::backend::procfs;
 use crate::backend::refresh::{self, RepoImporter};
 use crate::backend::{
-    AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest, Package, PackageFilter,
-    PackageKind, Patch, PlanActionGroup, PlanRequest, ProcessInfo, RefreshReport, Repo,
-    ResolverProblem, SigningKey, TransactionPlan,
+    AddRepoRequest, AddServiceRequest, Backend, CleanReport, CleanRequest, CommitReport,
+    ConflictResolver, DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest,
+    ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense, Patch,
+    PlanActionGroup, PlanDownload, PlanRequest, ProcessInfo, RefreshReport, Repo, ResolverProblem,
+    Service, SigningKey, TransactionPlan, read_requested_locales, write_requested_locales,
 };
 use crate::config::Config;
 use crate::download::metadata::RepoSet;
@@ -41,6 +42,7 @@ unsafe extern "C" {
     fn saku_open(
         root: *const c_char,
         gpg_auto_import_keys: c_int,
+        no_gpg_checks: c_int,
         error_out: *mut *mut c_char,
     ) -> *mut SakuCtx;
     fn saku_close(ctx: *mut SakuCtx);
@@ -161,6 +163,8 @@ unsafe extern "C" {
         clean_deps: c_int,
         force_resolution: c_int,
         plan_only: c_int,
+        build_deps_only: c_int,
+        no_build_deps: c_int,
         problem_callback: ProblemCallback,
         problem_userdata: *mut c_void,
         error_out: *mut *mut c_char,
@@ -208,6 +212,49 @@ unsafe extern "C" {
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
 
+    fn saku_licenses(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_available_locales(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_locale_packages(
+        ctx: *mut SakuCtx,
+        locale: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_cleanlocks(
+        ctx: *mut SakuCtx,
+        only_duplicates: c_int,
+        only_empty: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_services(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_add_service(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        name: *const c_char,
+        url: *const c_char,
+        enabled: c_int,
+        autorefresh: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_modify_service(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        name: *const c_char,
+        enabled: c_int,
+        autorefresh: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_remove_service(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_refresh_services(
+        ctx: *mut SakuCtx,
+        force: c_int,
+        restore_status: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+
     fn saku_string_free(value: *mut c_char);
 }
 
@@ -236,6 +283,7 @@ impl ZyppBackend {
             saku_open(
                 root.as_ptr(),
                 config.gpg_auto_import_keys as c_int,
+                config.no_gpg_checks as c_int,
                 &mut error,
             )
         };
@@ -606,6 +654,11 @@ impl Backend for ZyppBackend {
             PlanActionGroup::Update => "update",
             PlanActionGroup::Dup => "dup",
             PlanActionGroup::Patch => "patch",
+            PlanActionGroup::Verify => "verify",
+            PlanActionGroup::InstallNewRecommends => "inr",
+            PlanActionGroup::PurgeKernels => "purge-kernels",
+            PlanActionGroup::SourceInstall => "source-install",
+            PlanActionGroup::RemovePtf => "removeptf",
         };
         let action = cstring(action)?;
         let kind = cstring(request.kind.as_str())?;
@@ -632,6 +685,8 @@ impl Backend for ZyppBackend {
                 request.clean_deps as c_int,
                 force_resolution,
                 request.plan_only as c_int,
+                request.build_deps_only as c_int,
+                request.no_build_deps as c_int,
                 Some(conflict_callback),
                 &mut forwarder as *mut _ as *mut c_void,
                 &mut error,
@@ -754,6 +809,156 @@ impl Backend for ZyppBackend {
         let text = take_output(output, error)?;
         let parsed: TargetOs = serde_json::from_str(&text)?;
         Ok(parsed.target_os)
+    }
+
+    fn licenses(&self) -> Result<Vec<PackageLicense>> {
+        #[derive(serde::Deserialize)]
+        struct Licenses {
+            packages: Vec<PackageLicense>,
+        }
+        let response: Licenses = self.call_no_arg(saku_licenses)?;
+        Ok(response.packages)
+    }
+
+    fn requested_locales(&self) -> Result<Vec<String>> {
+        read_requested_locales(&self.root)
+    }
+
+    fn set_requested_locales(&self, locales: &[String]) -> Result<()> {
+        write_requested_locales(&self.root, locales)
+    }
+
+    fn available_locales(&self) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Locales {
+            locales: Vec<String>,
+        }
+        let response: Locales = self.call_no_arg(saku_available_locales)?;
+        Ok(response.locales)
+    }
+
+    fn locale_packages(&self, locale: &str) -> Result<Vec<Package>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<Package>,
+        }
+        let locale = cstring(locale)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_locale_packages(self.ctx, locale.as_ptr(), &mut error) };
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
+    }
+
+    fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Cleaned {
+            removed: usize,
+        }
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_cleanlocks(
+                self.ctx,
+                only_duplicates as c_int,
+                only_empty as c_int,
+                &mut error,
+            )
+        };
+        let response: Cleaned = parse_output(output, error)?;
+        Ok(response.removed)
+    }
+
+    fn services(&self) -> Result<Vec<Service>> {
+        #[derive(serde::Deserialize)]
+        struct Services {
+            services: Vec<Service>,
+        }
+        let response: Services = self.call_no_arg(saku_services)?;
+        Ok(response.services)
+    }
+
+    fn add_service(&self, request: &AddServiceRequest) -> Result<Service> {
+        #[derive(serde::Deserialize)]
+        struct Added {
+            service: Service,
+        }
+        let alias = cstring(&request.alias)?;
+        let name = cstring(request.name.as_deref().unwrap_or(""))?;
+        let url = cstring(&request.url)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_add_service(
+                self.ctx,
+                alias.as_ptr(),
+                name.as_ptr(),
+                url.as_ptr(),
+                request.enabled as c_int,
+                request.autorefresh as c_int,
+                &mut error,
+            )
+        };
+        let response: Added = parse_output(output, error)?;
+        Ok(response.service)
+    }
+
+    fn modify_service(&self, request: &ModifyServiceRequest) -> Result<Service> {
+        #[derive(serde::Deserialize)]
+        struct Modified {
+            service: Service,
+        }
+        let alias = cstring(&request.alias)?;
+        let name = request.name.as_deref().map(cstring).transpose()?;
+        let optional_flag = |value: Option<bool>| match value {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_modify_service(
+                self.ctx,
+                alias.as_ptr(),
+                name.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
+                optional_flag(request.enabled),
+                optional_flag(request.autorefresh),
+                &mut error,
+            )
+        };
+        let response: Modified = parse_output(output, error)?;
+        Ok(response.service)
+    }
+
+    fn remove_service(&self, alias: &str) -> Result<()> {
+        let alias = cstring(alias)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_remove_service(self.ctx, alias.as_ptr(), &mut error) };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+
+    fn refresh_services(&self, force: bool, restore_status: bool) -> Result<()> {
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_refresh_services(
+                self.ctx,
+                force as c_int,
+                restore_status as c_int,
+                &mut error,
+            )
+        };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
+    }
+
+    fn plan_downloads(&self, plan_id: &str) -> Result<Vec<PlanDownload>> {
+        #[derive(serde::Deserialize)]
+        struct Downloads {
+            files: Vec<PlanDownload>,
+        }
+        let plan_id = cstring(plan_id)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_downloads(self.ctx, plan_id.as_ptr(), &mut error) };
+        let response: Downloads = parse_output(output, error)?;
+        Ok(response.files)
     }
 }
 

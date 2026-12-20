@@ -1,15 +1,17 @@
 use std::io::IsTerminal;
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::json;
 
 use crate::backend::{
-    AddRepoRequest, Backend, CleanRequest, ConflictResolver, DownloadMode, ModifyRepoRequest,
-    PackageFilter, PackageKind, PlanActionGroup, PlanRequest, Repo, ResolverProblem,
+    AddRepoRequest, AddServiceRequest, Backend, CleanRequest, ConflictResolver, DownloadMode,
+    ModifyRepoRequest, ModifyServiceRequest, PackageFilter, PackageKind, PlanActionGroup,
+    PlanRequest, Repo, ResolverProblem, Service,
 };
 use crate::cli::Command;
 use crate::error::{Error, Result};
-use crate::output::Printer;
+use crate::output::{LocaleRow, Printer};
 
 /// Resolve repository specs (alias, name, number or URI) to aliases.
 pub fn resolve_repo_specs(repos: &[Repo], specs: &[String]) -> Result<Vec<String>> {
@@ -60,6 +62,80 @@ fn repo_matches(repo: &Repo, number: usize, spec: &str) -> bool {
         return true;
     }
     !repo.url.is_empty() && spec.trim_end_matches('/') == repo.url.trim_end_matches('/')
+}
+
+fn service_matches(service: &Service, number: usize, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if spec == service.alias || (!service.name.is_empty() && spec == service.name) {
+        return true;
+    }
+    let number_spec = spec.strip_prefix('#').unwrap_or(spec);
+    if number_spec
+        .parse::<usize>()
+        .is_ok_and(|value| value == number)
+    {
+        return true;
+    }
+    !service.url.is_empty() && spec.trim_end_matches('/') == service.url.trim_end_matches('/')
+}
+
+fn resolve_service_specs(services: &[Service], specs: &[String]) -> Result<Vec<String>> {
+    let mut aliases = Vec::new();
+    for spec in specs {
+        let Some(service) = services
+            .iter()
+            .enumerate()
+            .find(|(index, service)| service_matches(service, index + 1, spec))
+            .map(|(_, service)| service)
+        else {
+            return Err(Error::Backend(format!("service not found: {spec}")));
+        };
+        if !aliases.contains(&service.alias) {
+            aliases.push(service.alias.clone());
+        }
+    }
+    Ok(aliases)
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn locale_matches(pattern: &str, code: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        wildcard_match(pattern, code)
+    } else if pattern.ends_with('_') {
+        code.starts_with(pattern)
+    } else {
+        code == pattern
+    }
 }
 
 fn resolve_from_repos(backend: &dyn Backend, specs: &[String]) -> Result<Vec<String>> {
@@ -195,6 +271,9 @@ pub fn dispatch(
                 | Command::Packages { .. }
                 | Command::ListPatches { .. }
                 | Command::Locks
+                | Command::Licenses
+                | Command::Locales { .. }
+                | Command::Services { .. }
                 | Command::Ps { .. }
                 | Command::NeedsRebooting
         )
@@ -576,6 +655,8 @@ pub fn dispatch(
                     force_resolution: None,
                     from_repos,
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -619,6 +700,8 @@ pub fn dispatch(
                     force_resolution,
                     from_repos: Vec::new(),
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -657,6 +740,8 @@ pub fn dispatch(
                     force_resolution: None,
                     from_repos,
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -695,6 +780,8 @@ pub fn dispatch(
                     force_resolution: None,
                     from_repos,
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -729,6 +816,8 @@ pub fn dispatch(
                     force_resolution: None,
                     from_repos: Vec::new(),
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -773,11 +862,11 @@ pub fn dispatch(
                     }
                 }));
             } else {
-                println!(
+                out.line(format!(
                     "{} patches needed ({} security patches)",
                     needed.len(),
                     security
-                );
+                ));
             }
             if security > 0 {
                 return Ok(ExitCode::from(101));
@@ -824,6 +913,8 @@ pub fn dispatch(
                     force_resolution: None,
                     from_repos,
                     plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -899,9 +990,9 @@ pub fn dispatch(
                 }));
             } else {
                 match order {
-                    Ordering::Less => println!("{version1} is older than {version2}"),
-                    Ordering::Equal => println!("{version1} matches {version2}"),
-                    Ordering::Greater => println!("{version1} is newer than {version2}"),
+                    Ordering::Less => out.line(format!("{version1} is older than {version2}")),
+                    Ordering::Equal => out.line(format!("{version1} matches {version2}")),
+                    Ordering::Greater => out.line(format!("{version1} is newer than {version2}")),
                 }
             }
             return Ok(match order {
@@ -916,7 +1007,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "target_os": target_os }));
             } else {
-                println!("{target_os}");
+                out.line(target_os);
             }
         }
 
@@ -925,7 +1016,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "architecture": architecture }));
             } else {
-                println!("{architecture}");
+                out.line(architecture);
             }
         }
 
@@ -944,6 +1035,706 @@ pub fn dispatch(
                 out.emit_json(&json!({ "removed": spec, "kind": kind }));
             } else {
                 out.note(format!("Lock removed: {} ({})", spec, kind));
+            }
+        }
+
+        Command::Download {
+            specs,
+            from,
+            directory,
+            all_matches,
+            dry_run,
+            kind,
+            no_recommends,
+            yes,
+        } => {
+            if all_matches {
+                return Err(Error::Backend(
+                    "download --all-matches is not supported by this backend".into(),
+                ));
+            }
+            let from_repos = resolve_from_repos(backend, &from)?;
+            let request = PlanRequest {
+                action: PlanActionGroup::Install,
+                specs,
+                // Downloading an installed package should still fetch its rpm.
+                force: true,
+                kind,
+                no_recommends,
+                clean_deps: false,
+                force_resolution: None,
+                from_repos,
+                plan_only: false,
+                build_deps_only: false,
+                no_build_deps: false,
+            };
+            let allow_prompt =
+                !out.json_mode() && !yes && !non_interactive && std::io::stdin().is_terminal();
+            let plan = {
+                let mut conflicts = PromptResolver {
+                    out: &mut *out,
+                    allowed: allow_prompt,
+                };
+                backend.resolve(&request, &mut conflicts)?
+            };
+            let directory_label = directory.display().to_string();
+            if dry_run {
+                if out.json_mode() {
+                    out.emit_json(&json!({
+                        "plan": plan,
+                        "dry_run": true,
+                        "directory": directory_label,
+                    }));
+                } else {
+                    out.plan(&plan, false);
+                    if !plan.is_empty() {
+                        out.note("Dry run: no changes made.");
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if plan.is_empty() {
+                if out.json_mode() {
+                    out.emit_json(&json!({
+                        "plan": plan,
+                        "result": null,
+                        "downloaded": [],
+                        "directory": directory_label,
+                    }));
+                } else {
+                    out.plan(&plan, false);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let files = backend.plan_downloads(&plan.id)?;
+            if !out.json_mode() {
+                out.plan(&plan, false);
+            }
+            let report = backend.commit(&plan.id, true, DownloadMode::Only, out)?;
+            std::fs::create_dir_all(&directory)?;
+            let mut downloaded = Vec::new();
+            for file in files {
+                let source = if file.cached.is_file() {
+                    file.cached
+                } else if file.target.is_file() {
+                    file.target
+                } else {
+                    return Err(Error::Backend(format!(
+                        "downloaded package not found: {}",
+                        file.name
+                    )));
+                };
+                let name = Path::new(&file.name)
+                    .file_name()
+                    .map(|name| name.to_os_string())
+                    .unwrap_or_else(|| "package.rpm".into());
+                let destination = directory.join(name);
+                std::fs::copy(&source, &destination)?;
+                downloaded.push(destination.display().to_string());
+            }
+            if out.json_mode() {
+                out.emit_json(&json!({
+                    "plan": plan,
+                    "result": report,
+                    "downloaded": downloaded,
+                    "directory": directory_label,
+                }));
+            } else {
+                for path in &downloaded {
+                    out.line(format!("Downloaded {path}"));
+                }
+            }
+        }
+
+        Command::Licenses => {
+            let licenses = backend.licenses()?;
+            out.licenses(&licenses);
+        }
+
+        Command::Locales {
+            packages,
+            all,
+            locales: patterns,
+        } => {
+            let requested = backend.requested_locales()?;
+            let available = backend.available_locales()?;
+            let mut codes: Vec<String> = if all || !patterns.is_empty() {
+                let mut union = requested.clone();
+                for code in available {
+                    if !union.contains(&code) {
+                        union.push(code);
+                    }
+                }
+                if !patterns.is_empty() {
+                    union.retain(|code| {
+                        patterns.iter().any(|pattern| locale_matches(pattern, code))
+                    });
+                }
+                union
+            } else {
+                requested.clone()
+            };
+            codes.sort();
+            codes.dedup();
+            let mut rows = Vec::with_capacity(codes.len());
+            for code in codes {
+                let mut packages_for_locale = Vec::new();
+                if packages {
+                    for package in backend.locale_packages(&code)? {
+                        packages_for_locale.push(package.name);
+                    }
+                    packages_for_locale.sort();
+                    packages_for_locale.dedup();
+                }
+                rows.push(LocaleRow {
+                    requested: requested.contains(&code),
+                    code,
+                    packages: packages_for_locale,
+                });
+            }
+            out.locales(&rows);
+        }
+
+        Command::AddLocale {
+            locales,
+            no_packages,
+            yes,
+        } => {
+            let mut requested = backend.requested_locales()?;
+            let before = requested.clone();
+            for locale in &locales {
+                let locale = locale.trim();
+                if locale.is_empty() {
+                    return Err(Error::Backend("locale must not be empty".into()));
+                }
+                if !requested.iter().any(|existing| existing == locale) {
+                    requested.push(locale.to_string());
+                }
+            }
+            backend.set_requested_locales(&requested)?;
+            let added: Vec<String> = requested
+                .iter()
+                .filter(|locale| !before.contains(locale))
+                .cloned()
+                .collect();
+            if !no_packages && !added.is_empty() {
+                let mut specs = Vec::new();
+                for locale in &added {
+                    for package in backend.locale_packages(locale)? {
+                        if !package.is_installed() && !specs.contains(&package.name) {
+                            specs.push(package.name);
+                        }
+                    }
+                }
+                if !specs.is_empty() {
+                    apply(
+                        backend,
+                        out,
+                        PlanRequest {
+                            action: PlanActionGroup::Install,
+                            specs,
+                            force: false,
+                            kind: PackageKind::Package,
+                            no_recommends: true,
+                            clean_deps: false,
+                            force_resolution: None,
+                            from_repos: Vec::new(),
+                            plan_only: false,
+                            build_deps_only: false,
+                            no_build_deps: false,
+                        },
+                        ApplyOptions {
+                            dry_run: false,
+                            download_only: false,
+                            download_mode: DownloadMode::Default,
+                            yes,
+                            non_interactive,
+                            no_refresh: true,
+                            auto_agree_with_licenses,
+                            auto_agree_with_product_licenses,
+                        },
+                    )?;
+                    if out.json_mode() {
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
+            }
+            if out.json_mode() {
+                out.emit_json(&json!({ "added": added, "locales": requested }));
+            } else if !added.is_empty() {
+                out.line(format!("Added locale(s): {}", added.join(", ")));
+            }
+        }
+
+        Command::RemoveLocale {
+            locales,
+            no_packages,
+            yes: _,
+        } => {
+            let requested = backend.requested_locales()?;
+            let removed: Vec<String> = locales
+                .iter()
+                .map(|locale| locale.trim().to_string())
+                .filter(|locale| !locale.is_empty() && requested.contains(locale))
+                .collect();
+            let remaining: Vec<String> = requested
+                .into_iter()
+                .filter(|locale| !removed.contains(locale))
+                .collect();
+            backend.set_requested_locales(&remaining)?;
+            if !no_packages {
+                let mut affected = Vec::new();
+                for locale in &removed {
+                    for package in backend.locale_packages(locale)? {
+                        if package.is_installed() {
+                            affected.push(package.name);
+                        }
+                    }
+                }
+                if !affected.is_empty() {
+                    affected.sort();
+                    affected.dedup();
+                    out.note(
+                        "warning: locale packages are not removed automatically; installed packages were left unchanged",
+                    );
+                }
+            }
+            if out.json_mode() {
+                out.emit_json(&json!({ "removed": removed, "locales": remaining }));
+            } else if !removed.is_empty() {
+                out.line(format!("Removed locale(s): {}", removed.join(", ")));
+            }
+        }
+
+        Command::CleanLocks {
+            only_duplicates,
+            only_empty,
+        } => {
+            let removed = backend.clean_locks(only_duplicates, only_empty)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "cleanlocks": { "removed": removed } }));
+            } else {
+                out.line(format!("Removed {removed} locks."));
+            }
+        }
+
+        Command::Verify {
+            dry_run,
+            download_only,
+            download_mode,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Verify,
+                    specs: Vec::new(),
+                    force: false,
+                    kind: PackageKind::Package,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                    plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    non_interactive,
+                    no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
+                },
+            )?;
+        }
+
+        Command::SourceInstall {
+            specs,
+            build_deps_only,
+            no_build_deps,
+            dry_run,
+            download_only,
+            download_mode,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::SourceInstall,
+                    specs,
+                    force: false,
+                    kind: PackageKind::Package,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                    plan_only: false,
+                    build_deps_only,
+                    no_build_deps,
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    non_interactive,
+                    no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
+                },
+            )?;
+        }
+
+        Command::InstallNewRecommends {
+            dry_run,
+            download_only,
+            download_mode,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::InstallNewRecommends,
+                    specs: Vec::new(),
+                    force: false,
+                    kind: PackageKind::Package,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                    plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    non_interactive,
+                    no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
+                },
+            )?;
+        }
+
+        Command::RemovePtf {
+            specs,
+            dry_run,
+            download_only,
+            download_mode,
+            kind,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::RemovePtf,
+                    specs,
+                    force: false,
+                    kind,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                    plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    non_interactive,
+                    no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
+                },
+            )?;
+        }
+
+        Command::PurgeKernels { dry_run, yes } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::PurgeKernels,
+                    specs: Vec::new(),
+                    force: false,
+                    kind: PackageKind::Package,
+                    no_recommends: false,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                    plan_only: false,
+                    build_deps_only: false,
+                    no_build_deps: false,
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only: false,
+                    download_mode: DownloadMode::Default,
+                    yes,
+                    non_interactive,
+                    no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
+                },
+            )?;
+        }
+
+        Command::Shell => unreachable!("handled before backend creation"),
+
+        Command::Services {
+            services: specs,
+            uri,
+            priority,
+            show_details,
+            with_repos,
+            enabled_only,
+            sort_by_uri,
+            sort_by_name,
+            sort_by_priority,
+        } => {
+            let all_services = backend.services()?;
+            let mut services = if specs.is_empty() {
+                all_services.clone()
+            } else {
+                let aliases = resolve_service_specs(&all_services, &specs)?;
+                all_services
+                    .into_iter()
+                    .filter(|service| aliases.contains(&service.alias))
+                    .collect()
+            };
+            if enabled_only {
+                services.retain(|service| service.enabled);
+            }
+            if sort_by_uri {
+                services.sort_by(|a, b| a.url.cmp(&b.url));
+            } else if sort_by_name {
+                services.sort_by(|a, b| a.name.cmp(&b.name));
+            } else if sort_by_priority {
+                services.sort_by(|a, b| a.alias.cmp(&b.alias));
+            } else {
+                services.sort_by(|a, b| a.alias.cmp(&b.alias));
+            }
+            if with_repos {
+                let selected: std::collections::HashSet<&str> = services
+                    .iter()
+                    .map(|service| service.alias.as_str())
+                    .collect();
+                let repos: Vec<Repo> = backend
+                    .repos()?
+                    .into_iter()
+                    .filter(|repo| {
+                        repo.service
+                            .as_deref()
+                            .is_some_and(|service| selected.contains(service))
+                    })
+                    .collect();
+                if out.json_mode() {
+                    out.emit_json(&json!({ "services": services, "repos": repos }));
+                } else {
+                    out.services(&services, uri, priority, show_details);
+                    if !repos.is_empty() {
+                        println!();
+                        out.repos(&repos);
+                    }
+                }
+            } else if out.json_mode() {
+                out.emit_json(&json!({ "services": services }));
+            } else {
+                out.services(&services, uri, priority, show_details);
+            }
+        }
+
+        Command::AddService {
+            url,
+            alias,
+            name,
+            enable,
+            disable,
+            refresh,
+            no_refresh: no_service_refresh,
+        } => {
+            if enable && disable {
+                return Err(Error::Backend(
+                    "cannot use --enable and --disable together".into(),
+                ));
+            }
+            if refresh && no_service_refresh {
+                return Err(Error::Backend(
+                    "cannot use --refresh and --no-refresh together".into(),
+                ));
+            }
+            let request = AddServiceRequest {
+                alias,
+                url,
+                name,
+                enabled: !disable,
+                autorefresh: refresh && !no_service_refresh,
+            };
+            let service = backend.add_service(&request)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "service": service }));
+            } else {
+                out.line(format!("Service '{}' added.", service.alias));
+            }
+        }
+
+        Command::ModifyService {
+            services: specs,
+            all,
+            name,
+            enable,
+            disable,
+            refresh,
+            no_refresh_service,
+            local,
+            remote,
+            medium_type,
+        } => {
+            if enable && disable {
+                return Err(Error::Backend(
+                    "cannot use --enable and --disable together".into(),
+                ));
+            }
+            let disable_refresh = no_refresh_service || (no_refresh && !refresh);
+            if refresh && disable_refresh {
+                return Err(Error::Backend(
+                    "cannot use --refresh and --no-refresh together".into(),
+                ));
+            }
+            let enabled = if enable {
+                Some(true)
+            } else if disable {
+                Some(false)
+            } else {
+                None
+            };
+            let autorefresh = if refresh {
+                Some(true)
+            } else if disable_refresh {
+                Some(false)
+            } else {
+                None
+            };
+            if name.is_none() && enabled.is_none() && autorefresh.is_none() {
+                return Err(Error::Backend("no service changes requested".into()));
+            }
+            let all_services = backend.services()?;
+            let filter = |service: &Service| -> bool {
+                if let Some(service_type) = &medium_type
+                    && !service.service_type.eq_ignore_ascii_case(service_type)
+                {
+                    return false;
+                }
+                let is_remote = service.url.starts_with("http://")
+                    || service.url.starts_with("https://")
+                    || service.url.starts_with("ftp://");
+                if remote && !is_remote {
+                    return false;
+                }
+                if local && is_remote {
+                    return false;
+                }
+                true
+            };
+            let aliases: Vec<String> = if all || local || remote || medium_type.is_some() {
+                all_services
+                    .iter()
+                    .filter(|service| filter(service))
+                    .map(|service| service.alias.clone())
+                    .collect()
+            } else {
+                if specs.is_empty() {
+                    return Err(Error::Backend("no service specified".into()));
+                }
+                resolve_service_specs(&all_services, &specs)?
+            };
+            if aliases.is_empty() {
+                return Err(Error::Backend("no matching services found".into()));
+            }
+            let mut modified = Vec::new();
+            for alias in aliases {
+                let request = ModifyServiceRequest {
+                    alias,
+                    name: name.clone(),
+                    enabled,
+                    autorefresh,
+                };
+                modified.push(backend.modify_service(&request)?);
+            }
+            if out.json_mode() {
+                if modified.len() == 1 {
+                    out.emit_json(&json!({ "service": &modified[0] }));
+                } else {
+                    out.emit_json(&json!({ "services": &modified }));
+                }
+            } else {
+                for service in &modified {
+                    out.line(format!("Service '{}' modified.", service.alias));
+                }
+            }
+        }
+
+        Command::RemoveService {
+            service,
+            loose_auth: _,
+            loose_query: _,
+        } => {
+            let services = backend.services()?;
+            let alias =
+                resolve_service_specs(&services, std::slice::from_ref(&service))?[0].clone();
+            backend.remove_service(&alias)?;
+            if out.json_mode() {
+                out.emit_json(&json!({ "removed": alias }));
+            } else {
+                out.line(format!("Service '{alias}' removed."));
+            }
+        }
+
+        Command::RefreshServices {
+            force,
+            with_repos,
+            restore_status,
+        } => {
+            backend.refresh_services(force, restore_status)?;
+            if with_repos {
+                let repos = backend.repos()?;
+                let aliases: Vec<String> = repos
+                    .iter()
+                    .filter(|repo| repo.enabled)
+                    .map(|repo| repo.alias.clone())
+                    .collect();
+                let report = backend.refresh(&aliases, force, out)?;
+                if out.json_mode() {
+                    out.emit_json(&json!({
+                        "refreshed": true,
+                        "refresh": report,
+                    }));
+                } else {
+                    out.refresh(&report);
+                    out.line("Services refreshed.");
+                }
+            } else if out.json_mode() {
+                out.emit_json(&json!({ "refreshed": true }));
+            } else {
+                out.line("Services refreshed.");
             }
         }
 
@@ -1013,6 +1804,11 @@ fn apply(
                 | PlanActionGroup::Update
                 | PlanActionGroup::Dup
                 | PlanActionGroup::Patch
+                | PlanActionGroup::Verify
+                | PlanActionGroup::InstallNewRecommends
+                | PlanActionGroup::SourceInstall
+                | PlanActionGroup::RemovePtf
+                | PlanActionGroup::PurgeKernels
         )
     {
         auto_refresh(backend, out)?;
@@ -1074,6 +1870,13 @@ fn apply(
         && !non_interactive
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
+    if plan.is_empty() && request.action == PlanActionGroup::Verify {
+        if !out.json_mode() {
+            out.line("Dependencies of all installed packages are satisfied.");
+        }
+        return Ok(());
+    }
+
     out.plan(&plan, interactive_prompt);
 
     if plan.is_empty() {

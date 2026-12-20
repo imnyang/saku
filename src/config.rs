@@ -21,10 +21,15 @@ pub struct Config {
     pub zypp_conf: PathBuf,
     pub auto_refresh_delay: Duration,
     pub gpg_auto_import_keys: bool,
+    pub no_gpg_checks: bool,
 }
 
 impl Config {
-    pub fn resolve(root_override: Option<PathBuf>, gpg_auto_import_keys: bool) -> Self {
+    pub fn resolve(
+        root_override: Option<PathBuf>,
+        gpg_auto_import_keys: bool,
+        no_gpg_checks: bool,
+    ) -> Self {
         let root = root_override.unwrap_or_else(|| PathBuf::from("/"));
 
         let repos_dir = env::var_os("SAKU_REPOS_DIR")
@@ -47,6 +52,7 @@ impl Config {
             zypp_conf,
             auto_refresh_delay,
             gpg_auto_import_keys,
+            no_gpg_checks,
         }
     }
 }
@@ -199,8 +205,13 @@ repo.refresh.delay = 25 # custom delay
         std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
         std::fs::write(&conf, "[main]\nrepo.refresh.delay = 3\n").unwrap();
 
-        let config = Config::resolve(Some(root.path().to_path_buf()), false);
+        let config = Config::resolve(Some(root.path().to_path_buf()), false, false);
         assert_eq!(config.zypp_conf, conf);
         assert_eq!(config.auto_refresh_delay, Duration::from_secs(3 * 60));
+        assert!(!config.no_gpg_checks);
+
+        let config = Config::resolve(Some(root.path().to_path_buf()), true, true);
+        assert!(config.gpg_auto_import_keys);
+        assert!(config.no_gpg_checks);
     }
 }

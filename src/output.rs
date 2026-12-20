@@ -8,8 +8,9 @@ use serde_json::json;
 
 use crate::backend::{
     CleanReport, CommitReport, Event, EventSink, KeyTrust, LicenseAgreement, LicensePackage,
-    Package, PackageKind, Patch, PlanAction, PlanActionKind, ProcessFile, ProcessInfo,
-    RefreshReport, Repo, RepoRefresh, ResolverProblem, SigningKey, TransactionPlan,
+    Package, PackageKind, PackageLicense, Patch, PlanAction, PlanActionKind, ProcessFile,
+    ProcessInfo, RefreshReport, Repo, RepoRefresh, ResolverProblem, Service, SigningKey,
+    TransactionPlan,
 };
 use crate::error::{Error, Result};
 
@@ -19,10 +20,23 @@ const ACTION_PREVIEW_LIMIT: usize = 12;
 ///
 /// JSON mode is kept strictly machine-readable: progress and diagnostics go to
 /// stderr, and each command emits exactly one JSON document to stdout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputOptions {
+    pub quiet: bool,
+    /// `Some(true)` forces colors (like `--color`), `Some(false)` disables
+    /// them (`--no-color`), and `None` auto-detects a terminal.
+    pub color: Option<bool>,
+    pub terse: bool,
+    pub no_abbrev: bool,
+}
+
 pub struct Printer {
     json: bool,
     verbose: u8,
     details: bool,
+    quiet: bool,
+    terse: bool,
+    no_abbrev: bool,
     terminal: bool,
     color: bool,
     progress_bar: Option<ProgressBar>,
@@ -152,6 +166,13 @@ struct RefreshOut<'a> {
     refresh: &'a RefreshReport,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LocaleRow {
+    pub code: String,
+    pub requested: bool,
+    pub packages: Vec<String>,
+}
+
 impl PlanLine {
     fn plain(styled: String, plain: String) -> Self {
         Self {
@@ -190,12 +211,24 @@ fn display_cols(text: &str) -> usize {
 
 impl Printer {
     pub fn new(json: bool, verbose: u8, details: bool) -> Self {
+        Self::with_options(json, verbose, details, OutputOptions::default())
+    }
+
+    pub fn with_options(json: bool, verbose: u8, details: bool, options: OutputOptions) -> Self {
         let terminal = !json && io::stdout().is_terminal();
-        let color = terminal && std::env::var_os("NO_COLOR").is_none();
+        let color = !json
+            && !options.terse
+            && match options.color {
+                Some(value) => value,
+                None => terminal && std::env::var_os("NO_COLOR").is_none(),
+            };
         Self {
             json,
             verbose,
             details,
+            quiet: options.quiet,
+            terse: options.terse,
+            no_abbrev: options.no_abbrev || options.terse,
             terminal,
             color,
             progress_bar: None,
@@ -208,6 +241,10 @@ impl Printer {
             commit_started: None,
             refresh: None,
         }
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.quiet
     }
 
     pub fn json_mode(&self) -> bool {
@@ -241,12 +278,39 @@ impl Printer {
 
     /// Human-readable status line (stderr, so it never pollutes `--json`).
     pub fn note(&self, message: impl AsRef<str>) {
+        if self.quiet {
+            return;
+        }
         eprintln!("{}", message.as_ref());
+    }
+
+    /// Print a normal human output line to stdout (unless quiet or JSON mode).
+    pub fn line(&self, message: impl AsRef<str>) {
+        if self.json || self.quiet {
+            return;
+        }
+        println!("{}", message.as_ref());
     }
 
     pub fn repos(&self, repos: &[Repo]) {
         if self.json {
             self.emit_json(&ReposOut { repos });
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        if self.terse {
+            for repo in repos {
+                println!(
+                    "{}|{}|{}|{}|{}",
+                    repo.alias,
+                    yes_no(repo.enabled),
+                    yes_no(repo.gpg_check),
+                    repo.priority,
+                    repo.url
+                );
+            }
             return;
         }
 
@@ -271,6 +335,9 @@ impl Printer {
             self.emit_json(&PackagesOut { packages });
             return;
         }
+        if self.quiet {
+            return;
+        }
 
         let rows: Vec<PackageRow<'_>> = packages
             .iter()
@@ -292,6 +359,9 @@ impl Printer {
         if self.json {
             return self.emit_raw_json(raw);
         }
+        if self.quiet {
+            return Ok(());
+        }
         let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
         let rows: Vec<PackageRow<'_>> = doc
             .packages
@@ -310,8 +380,21 @@ impl Printer {
     }
 
     fn print_package_rows(&self, packages: &[PackageRow<'_>]) {
+        if self.quiet {
+            return;
+        }
         if packages.is_empty() {
             println!("No packages found.");
+            return;
+        }
+        if self.terse {
+            for package in packages {
+                let status = if package.installed { "i" } else { "-" };
+                println!(
+                    "{status}|{}|{}|{}|{}|{}",
+                    package.name, package.version, package.arch, package.repo, package.summary
+                );
+            }
             return;
         }
 
@@ -351,9 +434,27 @@ impl Printer {
             self.emit_json(&PatchesOut { patches });
             return;
         }
+        if self.quiet {
+            return;
+        }
 
         if patches.is_empty() {
             println!("No patches found.");
+            return;
+        }
+        if self.terse {
+            for patch in patches {
+                println!(
+                    "{}|{}|{}|{}|{}|{}|{}",
+                    patch.repo,
+                    patch.name,
+                    patch.category,
+                    patch.severity,
+                    patch.status,
+                    patch.version,
+                    patch.summary
+                );
+            }
             return;
         }
 
@@ -388,6 +489,23 @@ impl Printer {
             self.emit_json(&PackagesOut { packages });
             return;
         }
+        if self.quiet {
+            return;
+        }
+        if self.terse {
+            for package in packages {
+                println!(
+                    "{}|{}|{}|{}|{}|{}",
+                    package.name,
+                    package.version,
+                    package.arch,
+                    package.repo,
+                    package.installed_version.is_some(),
+                    package.summary
+                );
+            }
+            return;
+        }
 
         for (index, package) in packages.iter().enumerate() {
             if index > 0 {
@@ -414,6 +532,24 @@ impl Printer {
     pub fn package_details_json(&self, raw: &str) -> Result<()> {
         if self.json {
             return self.emit_raw_json(raw);
+        }
+        if self.quiet {
+            return Ok(());
+        }
+        if self.terse {
+            let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+            for package in &doc.packages {
+                println!(
+                    "{}|{}|{}|{}|{}|{}",
+                    package.name,
+                    package.version,
+                    package.arch,
+                    package.repo,
+                    package.installed_version.is_some(),
+                    package.summary
+                );
+            }
+            return Ok(());
         }
         let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
         for (index, package) in doc.packages.iter().enumerate() {
@@ -442,7 +578,7 @@ impl Printer {
     pub fn plan(&mut self, plan: &TransactionPlan, interactive: bool) {
         self.inline_plan = None;
 
-        if self.json {
+        if self.json || self.quiet {
             return;
         }
 
@@ -455,7 +591,7 @@ impl Printer {
         }
 
         let summary = plan_summary(plan);
-        let limit = if self.details {
+        let limit = if self.details || self.no_abbrev {
             usize::MAX
         } else {
             ACTION_PREVIEW_LIMIT
@@ -865,7 +1001,7 @@ impl Printer {
         self.finish_progress();
         self.active_downloads.clear();
 
-        if self.json {
+        if self.json || self.quiet {
             return;
         }
         let time = elapsed
@@ -885,7 +1021,9 @@ impl Printer {
 
     /// Set up the install progress bar before a real zypp commit.
     pub fn commit_started(&mut self, _total: usize) {
-        self.commit_started = Some(Instant::now());
+        if !self.quiet {
+            self.commit_started = Some(Instant::now());
+        }
         self.active_downloads.clear();
     }
 
@@ -948,6 +1086,9 @@ impl Printer {
     pub fn auto_refresh(&mut self, report: &RefreshReport) {
         self.finish_progress();
         self.refresh = None;
+        if self.quiet {
+            return;
+        }
         for repo in &report.repos {
             if let Some(error) = &repo.error {
                 let error = error.trim().replace('\n', "\n    ");
@@ -964,6 +1105,9 @@ impl Printer {
         let elapsed = self.refresh.take().map(|view| view.started.elapsed());
         if self.json {
             self.emit_json(&RefreshOut { refresh: report });
+            return;
+        }
+        if self.quiet {
             return;
         }
         let count = |matches: fn(&RepoRefresh) -> bool| {
@@ -1062,12 +1206,18 @@ impl Printer {
             self.emit_json(&json!({ "clean": report }));
             return;
         }
+        if self.quiet {
+            return;
+        }
         println!("Freed {}.", human_bytes(report.freed_bytes));
     }
 
     pub fn locks(&self, locks: &[String]) {
         if self.json {
             self.emit_json(&LocksOut { locks });
+            return;
+        }
+        if self.quiet {
             return;
         }
         if locks.is_empty() {
@@ -1095,6 +1245,9 @@ impl Printer {
                 }));
                 return;
             }
+            if self.quiet {
+                return;
+            }
             for service in &services {
                 match print_format {
                     Some(format) => println!("{}", format.replace("%s", service)),
@@ -1118,6 +1271,9 @@ impl Printer {
                 "processes": selected,
                 "reboot_required": reboot_required,
             }));
+            return;
+        }
+        if self.quiet {
             return;
         }
 
@@ -1189,12 +1345,145 @@ impl Printer {
             self.emit_json(&json!({ "reboot_required": reboot_required }));
             return;
         }
+        if self.quiet {
+            return;
+        }
         if reboot_required {
             print_reboot_required();
         } else {
             println!("No core libraries or services have been updated since the last system boot.");
             println!("Reboot is probably not necessary.");
         }
+    }
+
+    pub fn licenses(&self, licenses: &[PackageLicense]) {
+        if self.json {
+            self.emit_json(&json!({ "packages": licenses }));
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        if licenses.is_empty() {
+            println!("No installed packages with license information found.");
+            return;
+        }
+        for license in licenses {
+            println!("{}-{} (package)", license.name, license.version);
+            let text = if license.license.is_empty() {
+                "-"
+            } else {
+                &license.license
+            };
+            println!("License: {text}");
+            if license.eula.is_empty() {
+                println!("-");
+            } else {
+                println!("{}", license.eula);
+            }
+        }
+    }
+
+    pub fn locales(&self, locales: &[LocaleRow]) {
+        if self.json {
+            self.emit_json(&json!({ "locales": locales }));
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        if locales.is_empty() {
+            println!("No locales requested.");
+            return;
+        }
+        let any_packages = locales.iter().any(|locale| !locale.packages.is_empty());
+        let mut headers = vec!["Code", "Requested"];
+        if any_packages {
+            headers.push("Packages");
+        }
+        let rows: Vec<Vec<String>> = locales
+            .iter()
+            .map(|locale| {
+                let mut row = vec![
+                    locale.code.clone(),
+                    if locale.requested { "Yes" } else { "No" }.to_string(),
+                ];
+                if any_packages {
+                    row.push(locale.packages.join(", "));
+                }
+                row
+            })
+            .collect();
+        if self.terse {
+            for row in &rows {
+                println!("{}", row.join("|"));
+            }
+            return;
+        }
+        print_table(&headers, &rows);
+    }
+
+    pub fn services(
+        &self,
+        services: &[Service],
+        show_uri: bool,
+        show_priority: bool,
+        show_details: bool,
+    ) {
+        if self.json {
+            self.emit_json(&json!({ "services": services }));
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        if services.is_empty() {
+            println!("No services defined.");
+            return;
+        }
+        if self.terse {
+            for service in services {
+                println!(
+                    "{}|{}|{}|{}|{}|{}",
+                    service.alias,
+                    service.name,
+                    yes_no(service.enabled),
+                    yes_no(service.autorefresh),
+                    service.service_type,
+                    service.url
+                );
+            }
+            return;
+        }
+        let mut headers = vec!["#", "Alias", "Name", "Enabled", "Refresh", "Type"];
+        if show_uri || show_details {
+            headers.push("URI");
+        }
+        if show_priority {
+            headers.push("Priority");
+        }
+        let rows: Vec<Vec<String>> = services
+            .iter()
+            .enumerate()
+            .map(|(index, service)| {
+                let mut row = vec![
+                    (index + 1).to_string(),
+                    service.alias.clone(),
+                    service.name.clone(),
+                    yes_no(service.enabled).to_string(),
+                    yes_no(service.autorefresh).to_string(),
+                    service.service_type.clone(),
+                ];
+                if show_uri || show_details {
+                    row.push(service.url.clone());
+                }
+                if show_priority {
+                    row.push("99".to_string());
+                }
+                row
+            })
+            .collect();
+        print_table(&headers, &rows);
     }
 
     /// Interactive dependency-conflict prompt. Problems/solutions are printed
@@ -1459,7 +1748,7 @@ impl EventSink for Printer {
     }
 
     fn emit(&mut self, event: &Event) {
-        if self.json {
+        if self.json || self.quiet {
             return;
         }
 

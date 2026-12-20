@@ -160,8 +160,10 @@ Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 `--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
 accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
 options include `-q`/`--quiet`, `--json`, `--color`/`--no-color`, `--terse`, `-A`/`--no-abbrev`,
-`-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys` and `--no-refresh`.
-`?` is accepted as a help alias. See `saku help <command>` for the rest.
+`-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys`, `--no-refresh`,
+`--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`, `--userdata` and
+`--non-interactive-include-reboot-patches`. `?` is accepted as a help alias. See
+`saku help <command>` for the rest.
 
 ## Differences from zypper
 
@@ -177,9 +179,19 @@ license agreements must be accepted before commit (`--yes` does not accept licen
 Real differences from zypper:
 
 - The transaction plan does not list packages that disappear because another package replaces them.
-- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`).
-- `download` writes RPMs to the current directory (or `--directory DIR`) rather than zypper's package
-  cache. `--all-matches` downloads the best version per matched package and may include dependencies
+- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`/`--xmlout`), and
+  `--promptids` and the `subcommand` helper are not implemented. `--terse` and `--ignore-unknown`
+  have no short `-t`/`-i` forms because those shorts are command options.
+- The following zypper global options are not implemented: `--raw-cache-dir`, `--solv-cache-dir`,
+  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-repo`/`-p`, `--plus-content`,
+  `--disable-repositories`, `--no-cd`, `--no-remote`, `--releasever`,
+  `--disable-system-resolvables`, and `--table-style`/`-s`. `--config`/`-c` selects saku's
+  zypp.conf used for settings such as `repo.refresh.delay`, not arbitrary libzypp internals.
+  `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's standard global option
+  position).
+- The `source-download` command is not implemented.
+- `download` writes RPMs to `--directory DIR` (default `.`) rather than zypper's package cache.
+  `--all-matches` downloads the best version per matched package and may include dependencies
   selected by the solver.
 - `removelocale` updates the requested locales list but does not remove already installed language
   packages; `addlocale` installs matching packages unless `--no-packages` is given.

@@ -22,6 +22,26 @@ pub struct Cli {
     )]
     pub root: Option<PathBuf>,
 
+    /// Use an alternative configuration file instead of the default zypp.conf
+    #[arg(short = 'c', long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// User-defined transaction id (accepted for zypper compatibility)
+    #[arg(long = "userdata", global = true, value_name = "STRING")]
+    pub userdata: Option<String>,
+
+    /// Do not treat patches with the reboot-needed flag as interactive
+    #[arg(long = "non-interactive-include-reboot-patches", global = true)]
+    pub non_interactive_include_reboot_patches: bool,
+
+    /// Use an alternative repository definition directory
+    #[arg(short = 'D', long = "reposd-dir", value_name = "DIR")]
+    pub reposd_dir: Option<PathBuf>,
+
+    /// Use an alternative cache directory
+    #[arg(short = 'C', long = "cache-dir", value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Do not ask anything; use default answers automatically
     #[arg(short = 'n', long = "non-interactive")]
     pub non_interactive: bool,
@@ -165,11 +185,16 @@ pub enum Command {
         disable: bool,
 
         /// Enable GPG signature checking
-        #[arg(short = 'c', long = "check", alias = "gpgcheck")]
+        #[arg(short = 'c', short_alias = 'g', long = "check", alias = "gpgcheck")]
         check: bool,
 
         /// Disable GPG signature checking
-        #[arg(short = 'C', long = "no-check", alias = "no-gpgcheck")]
+        #[arg(
+            short = 'C',
+            short_alias = 'G',
+            long = "no-check",
+            alias = "no-gpgcheck"
+        )]
         no_check: bool,
 
         /// Repository priority (lower wins)

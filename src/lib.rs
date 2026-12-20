@@ -92,11 +92,21 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         _ => {}
     }
 
-    let config = Config::resolve(
+    let mut config = Config::resolve(
         cli.root.clone(),
         cli.gpg_auto_import_keys,
         cli.no_gpg_checks,
     );
+    if let Some(path) = &cli.config {
+        config.zypp_conf = path.clone();
+        config.auto_refresh_delay = config::load_refresh_delay(path);
+    }
+    if let Some(dir) = &cli.reposd_dir {
+        config.repos_dir = dir.clone();
+    }
+    if let Some(dir) = &cli.cache_dir {
+        config.cache_dir = dir.clone();
+    }
     let backend = backend::create(&config)?;
     if !cli.repo.is_empty() {
         let repos = backend.repos()?;

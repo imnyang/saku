@@ -12,7 +12,7 @@ pub mod repomd;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -412,16 +412,21 @@ impl Fetcher {
             .tempfile_in(parent)?;
         let mut hasher = job.checksum.hasher();
 
-        // Hashing and page-cache writes of one network chunk take microseconds,
-        // so they run inline on the multi-threaded runtime.
-        while let Some(chunk) = response.chunk().await? {
-            *received += chunk.len() as u64;
-            progress(Progress::Received(chunk.len() as u64));
-            if job.size.is_some_and(|size| *received > size) {
-                return Err(FetchError::TooLarge);
+        // Buffered writes cut syscalls for large downloads. Hashing and
+        // page-cache writes of one network chunk take microseconds, so they
+        // run inline on the multi-threaded runtime.
+        {
+            let mut writer = BufWriter::with_capacity(256 * 1024, partial.as_file_mut());
+            while let Some(chunk) = response.chunk().await? {
+                *received += chunk.len() as u64;
+                progress(Progress::Received(chunk.len() as u64));
+                if job.size.is_some_and(|size| *received > size) {
+                    return Err(FetchError::TooLarge);
+                }
+                hasher.update(&chunk);
+                writer.write_all(&chunk)?;
             }
-            hasher.update(&chunk);
-            partial.write_all(&chunk)?;
+            writer.flush()?;
         }
         if hasher.finish() != job.checksum.hex {
             return Err(FetchError::Checksum);

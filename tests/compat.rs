@@ -1,0 +1,910 @@
+//! Additional mock-backend CLI compatibility tests.
+//!
+//! Complements `tests/cli.rs` with coverage for global output flags, shell
+//! error handling, locale/service edge cases, and transaction commands whose
+//! commit paths were not exercised there.
+
+#![cfg(feature = "mock")]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+const REPOS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(kind: &str, name: &str) -> PathBuf {
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "saku-compat-{kind}-{name}-{}-{sequence}",
+        std::process::id()
+    ))
+}
+
+fn temp_state(name: &str) -> PathBuf {
+    let path = temp_path("state", name);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let path = temp_path("dir", name);
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+fn run_saku_env(args: &[&str], state: Option<&Path>, envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command.args(args).env("SAKU_REPOS_DIR", REPOS_DIR);
+    if let Some(state) = state {
+        command.env("SAKU_MOCK_STATE", state);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run saku")
+}
+
+fn run_saku(args: &[&str], state: Option<&Path>) -> Output {
+    run_saku_env(args, state, &[])
+}
+
+fn run_json(args: &[&str], state: Option<&Path>) -> Value {
+    let output = run_saku(args, state);
+    assert!(
+        output.status.success(),
+        "saku {:?} failed\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON from saku {:?}: {err}\nstdout: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })
+}
+
+fn run_shell_stdin(args: &[&str], input: &str, state: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command
+        .args(args)
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(state) = state {
+        command.env("SAKU_MOCK_STATE", state);
+    }
+    let mut child = command.spawn().expect("failed to spawn saku");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn installed_names(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = value["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|package| package["name"].as_str().expect("package name").to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn quiet_short_flag_suppresses_output_but_not_side_effects_or_errors() {
+    let repos = run_saku(&["-q", "repos"], None);
+    assert!(repos.status.success());
+    assert!(
+        repos.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&repos.stdout)
+    );
+
+    let json = run_saku(&["-q", "--json", "repos"], None);
+    assert!(json.status.success());
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(!value["repos"].as_array().unwrap().is_empty());
+
+    let state = temp_state("quiet");
+    let install = run_saku(
+        &["-q", "install", "htop", "--yes", "--no-refresh"],
+        Some(&state),
+    );
+    assert!(
+        install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(install.stdout.is_empty());
+    assert!(
+        install.stderr.is_empty(),
+        "quiet should suppress notes: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(installed.contains(&"htop".to_string()));
+
+    let error = run_saku(&["-q", "clean", "no-such-repo"], None);
+    assert!(!error.status.success());
+    assert!(error.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&error.stderr).contains("no-such-repo"),
+        "stderr: {}",
+        String::from_utf8_lossy(&error.stderr)
+    );
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn color_and_no_color_are_global_and_mutually_exclusive() {
+    let conflict = run_saku(&["--color", "--no-color", "repos"], None);
+    assert!(!conflict.status.success());
+    assert_eq!(conflict.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        stderr.contains("--color") && stderr.contains("--no-color"),
+        "stderr: {stderr}"
+    );
+
+    // Global flags are accepted after the subcommand too.
+    let colored = run_saku(
+        &["install", "htop", "--dry-run", "--no-refresh", "--color"],
+        None,
+    );
+    assert!(colored.status.success());
+    assert!(
+        String::from_utf8_lossy(&colored.stdout).contains("\x1b["),
+        "expected ANSI escape in colored plan"
+    );
+
+    let plain = run_saku(
+        &["install", "htop", "--dry-run", "--no-refresh", "--no-color"],
+        None,
+    );
+    assert!(plain.status.success());
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("\x1b["));
+
+    // An explicit --color overrides the NO_COLOR environment convention.
+    let forced = run_saku_env(
+        &["install", "htop", "--dry-run", "--no-refresh", "--color"],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    assert!(forced.status.success());
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("\x1b["));
+}
+
+#[test]
+fn terse_output_formats_packages_patches_locales_and_services() {
+    let search = run_saku(&["--terse", "search", "htop"], None);
+    assert!(search.status.success());
+    let stdout = String::from_utf8_lossy(&search.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "-|htop|3.3.0-1.1|x86_64|repo-oss|Interactive process viewer"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("Summary"));
+
+    let installed = run_saku(&["--terse", "packages", "-i"], None);
+    assert!(installed.status.success());
+    let stdout = String::from_utf8_lossy(&installed.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("i|libzypp|17.38.17-1.1|x86_64|repo-oss|")),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.lines().any(|line| line.starts_with("-|")));
+
+    let patches = run_saku(&["--terse", "list-patches"], None);
+    assert!(patches.status.success());
+    let stdout = String::from_utf8_lossy(&patches.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line == "repo-update|openSUSE-2026-1|security|critical|needed|1-1|Security update for kernel-default"
+        }),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("Severity"));
+
+    let root = temp_dir("terse-locales");
+    let root_arg = root.to_str().unwrap();
+    let added = run_saku(
+        &["--root", root_arg, "addlocale", "de", "--no-packages"],
+        None,
+    );
+    assert!(added.status.success());
+    let locales = run_saku(&["--terse", "--root", root_arg, "locales"], None);
+    assert!(locales.status.success());
+    let stdout = String::from_utf8_lossy(&locales.stdout);
+    assert_eq!(stdout.trim(), "de|Yes");
+    assert!(!stdout.contains("Requested"));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let state = temp_state("terse-services");
+    let add = run_saku(
+        &[
+            "--json",
+            "addservice",
+            "https://example.test/repo/repoindex.xml",
+            "mycap",
+            "--name",
+            "Caption",
+            "-f",
+        ],
+        Some(&state),
+    );
+    assert!(add.status.success());
+    let services = run_saku(&["--terse", "services"], Some(&state));
+    assert!(services.status.success());
+    let stdout = String::from_utf8_lossy(&services.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "mycap|Caption|Yes|Yes|RIS|https://example.test/repo/repoindex.xml"
+    );
+    assert!(!stdout.contains("Alias"));
+    let _ = std::fs::remove_file(&state);
+
+    // Terse output never emits color escapes, even when forced.
+    let forced = run_saku(
+        &[
+            "--terse",
+            "--color",
+            "install",
+            "htop",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(forced.status.success());
+    assert!(!String::from_utf8_lossy(&forced.stdout).contains("\x1b["));
+}
+
+#[test]
+fn no_abbrev_and_no_gpg_checks_work_in_global_positions() {
+    let plan = run_saku(
+        &["-A", "install", "htop", "--dry-run", "--no-refresh"],
+        None,
+    );
+    assert!(plan.status.success());
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("Transaction plan"));
+
+    let before = run_saku(&["--no-gpg-checks", "-A", "repos"], None);
+    assert!(before.status.success());
+    assert!(String::from_utf8_lossy(&before.stdout).contains("repo-oss"));
+
+    let after = run_saku(&["repos", "--no-gpg-checks", "--no-abbrev"], None);
+    assert!(after.status.success());
+    assert!(String::from_utf8_lossy(&after.stdout).contains("repo-oss"));
+}
+
+#[test]
+fn help_alias_works_before_and_after_a_subcommand() {
+    let root = run_saku(&["?"], None);
+    assert!(root.status.success());
+    assert!(String::from_utf8_lossy(&root.stdout).contains("Usage:"));
+
+    let after = run_saku(&["repos", "?"], None);
+    assert!(
+        after.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&after.stdout);
+    assert!(
+        stdout.contains("Usage:") && stdout.contains("repos"),
+        "{stdout}"
+    );
+
+    let before = run_saku(&["?", "repos"], None);
+    assert!(
+        before.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&before.stdout);
+    assert!(
+        stdout.contains("Usage:") && stdout.contains("repos"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn shell_errors_set_exit_status_and_do_not_abort_the_session() {
+    let failure = run_shell_stdin(&["shell"], "clean no-such-repo\nquit\n", None);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr).contains("no-such-repo"),
+        "stderr: {}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+
+    let parse_error = run_shell_stdin(&["shell"], "not-a-command\nexit\n", None);
+    assert_eq!(parse_error.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&parse_error.stderr).contains("not-a-command"),
+        "stderr: {}",
+        String::from_utf8_lossy(&parse_error.stderr)
+    );
+
+    // A later successful command becomes the final shell exit status.
+    let recovered = run_shell_stdin(&["shell"], "clean no-such-repo\nlocks\nexit\n", None);
+    assert!(recovered.status.success());
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("No locks."));
+
+    let nested = run_shell_stdin(&["shell"], "shell\nexit\n", None);
+    assert_eq!(nested.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("nested shell is not supported"),
+        "stderr: {}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+
+    let early_exit = run_shell_stdin(&["shell"], "exit\nrepos\n", None);
+    assert!(early_exit.status.success());
+    assert!(early_exit.stdout.is_empty());
+}
+
+#[test]
+fn shell_inherits_outer_options_and_supports_help_and_comments() {
+    let quiet = run_shell_stdin(&["-q", "--no-refresh", "shell"], "repos\nexit\n", None);
+    assert!(quiet.status.success());
+    assert!(quiet.stdout.is_empty());
+
+    let terse = run_shell_stdin(&["--terse", "--no-refresh", "shell"], "repos\nexit\n", None);
+    assert!(terse.status.success());
+    assert!(String::from_utf8_lossy(&terse.stdout).contains("repo-oss|Yes|Yes|"));
+
+    let filtered = run_shell_stdin(
+        &["--json", "--repo", "repo-oss", "--no-refresh", "shell"],
+        "repos\nexit\n",
+        None,
+    );
+    assert!(filtered.status.success());
+    let value: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    let repos = value["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "repo-oss");
+
+    let root = temp_dir("shell-root");
+    let root_arg = root.to_str().unwrap();
+    let rooted = run_shell_stdin(
+        &["--json", "--root", root_arg, "--no-refresh", "shell"],
+        "addlocale de --no-packages\nexit\n",
+        None,
+    );
+    assert!(rooted.status.success());
+    let value: Value = serde_json::from_slice(&rooted.stdout).unwrap();
+    assert_eq!(value["added"], serde_json::json!(["de"]));
+    assert!(root.join("var/lib/zypp/RequestedLocales").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+
+    let help = run_shell_stdin(&["shell"], "?\n# a comment\n\nhelp\nexit\n", None);
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.matches("Usage:").count() >= 2, "stdout: {stdout}");
+}
+
+#[test]
+fn locales_handle_human_output_duplicates_errors_and_existing_files() {
+    let root = temp_dir("locales");
+    let root_arg = root.to_str().unwrap();
+
+    let empty = run_saku(&["--root", root_arg, "locales"], None);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No locales requested."));
+
+    let added = run_saku(
+        &["--root", root_arg, "addlocale", "de", "--no-packages"],
+        None,
+    );
+    assert!(added.status.success());
+    assert!(String::from_utf8_lossy(&added.stdout).contains("Added locale(s): de"));
+
+    // Re-adding an existing locale is a no-op, and the default package path
+    // works even when the mock has no locale packages.
+    let value = run_json(&["--json", "--root", root_arg, "aloc", "de", "fr"], None);
+    assert_eq!(value["added"], serde_json::json!(["fr"]));
+    assert_eq!(value["locales"], serde_json::json!(["de", "fr"]));
+
+    let value = run_json(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "de",
+            "--no-packages",
+        ],
+        None,
+    );
+    assert_eq!(value["added"], serde_json::json!([]));
+    assert_eq!(value["locales"], serde_json::json!(["de", "fr"]));
+
+    let removed = run_saku(
+        &["--root", root_arg, "removelocale", "de", "--no-packages"],
+        None,
+    );
+    assert!(removed.status.success());
+    assert!(String::from_utf8_lossy(&removed.stdout).contains("Removed locale(s): de"));
+
+    let value = run_json(
+        &["--json", "--root", root_arg, "rloc", "de", "--no-packages"],
+        None,
+    );
+    assert_eq!(value["removed"], serde_json::json!([]));
+    assert_eq!(value["locales"], serde_json::json!(["fr"]));
+
+    let listing = run_saku(&["--root", root_arg, "locales"], None);
+    assert!(listing.status.success());
+    let stdout = String::from_utf8_lossy(&listing.stdout);
+    assert!(
+        stdout.contains("fr") && stdout.contains("Yes"),
+        "stdout: {stdout}"
+    );
+
+    let blank = run_saku(&["--root", root_arg, "addlocale", " "], None);
+    assert!(!blank.status.success());
+    assert!(String::from_utf8_lossy(&blank.stderr).contains("locale must not be empty"));
+
+    let removed = run_saku(
+        &["--root", root_arg, "removelocale", "fr", "--no-packages"],
+        None,
+    );
+    assert!(removed.status.success());
+    let empty = run_saku(&["--root", root_arg, "locales"], None);
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No locales requested."));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Existing RequestedLocales files may contain comments, whitespace and
+    // duplicates; reads normalize them and writes produce sorted unique lines.
+    let root = temp_dir("locales-parse");
+    let root_arg = root.to_str().unwrap();
+    let file = root.join("var/lib/zypp/RequestedLocales");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# leading comment\n  de  \nfr # trailing\nde\n\n").unwrap();
+
+    let value = run_json(&["--json", "--root", root_arg, "locales"], None);
+    let codes: Vec<&str> = value["locales"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|locale| locale["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["de", "fr"]);
+    assert!(
+        value["locales"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|locale| locale["requested"] == true)
+    );
+
+    let value = run_json(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "ja",
+            "--no-packages",
+        ],
+        None,
+    );
+    assert_eq!(value["added"], serde_json::json!(["ja"]));
+    let content = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines, ["de", "fr", "ja"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn locale_patterns_match_prefixes_and_question_wildcards() {
+    let root = temp_dir("locale-patterns");
+    let root_arg = root.to_str().unwrap();
+
+    let value = run_json(&["--json", "--root", root_arg, "locales", "-a"], None);
+    let codes: Vec<&str> = value["locales"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|locale| locale["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["de", "en", "en_US", "fr", "ja"]);
+
+    let value = run_json(
+        &["--json", "--root", root_arg, "locales", "-p", "en_"],
+        None,
+    );
+    let codes: Vec<&str> = value["locales"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|locale| locale["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["en_US"]);
+
+    let value = run_json(&["--json", "--root", root_arg, "locales", "-p", "?a"], None);
+    let codes: Vec<&str> = value["locales"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|locale| locale["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["ja"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn services_handle_errors_spec_resolution_and_verbose_listing() {
+    let state = temp_state("services");
+    let empty = run_saku(&["services"], Some(&state));
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No services defined."));
+
+    let added = run_json(
+        &[
+            "--json",
+            "addservice",
+            "https://example.test/repo/repoindex.xml",
+            "mycap",
+            "--name",
+            "Caption",
+            "-f",
+        ],
+        Some(&state),
+    );
+    assert_eq!(added["service"]["alias"], "mycap");
+    let local = run_json(
+        &[
+            "--json",
+            "addservice",
+            "file:///srv/local/repo.repo",
+            "loccap",
+            "--disable",
+        ],
+        Some(&state),
+    );
+    assert_eq!(local["service"]["alias"], "loccap");
+    assert_eq!(local["service"]["enabled"], false);
+
+    let duplicate = run_saku(
+        &[
+            "--json",
+            "addservice",
+            "https://example.test/dup.xml",
+            "mycap",
+        ],
+        Some(&state),
+    );
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("service already exists: mycap"));
+
+    let enable_disable = run_saku(
+        &[
+            "addservice",
+            "https://example.test/x.xml",
+            "xcap",
+            "--enable",
+            "--disable",
+        ],
+        Some(&state),
+    );
+    assert!(!enable_disable.status.success());
+    assert!(String::from_utf8_lossy(&enable_disable.stderr).contains("--enable and --disable"));
+
+    let refresh_conflict = run_saku(
+        &[
+            "addservice",
+            "https://example.test/y.xml",
+            "ycap",
+            "-f",
+            "-F",
+        ],
+        Some(&state),
+    );
+    assert!(!refresh_conflict.status.success());
+    let stderr = String::from_utf8_lossy(&refresh_conflict.stderr);
+    assert!(
+        stderr.contains("--refresh") && stderr.contains("--no-refresh"),
+        "stderr: {stderr}"
+    );
+
+    let listing = run_saku(&["services", "-u", "-p", "-d"], Some(&state));
+    assert!(listing.status.success());
+    let stdout = String::from_utf8_lossy(&listing.stdout);
+    for expected in [
+        "Alias",
+        "URI",
+        "Priority",
+        "mycap",
+        "loccap",
+        "https://example.test/repo/repoindex.xml",
+        "99",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in:\n{stdout}"
+        );
+    }
+
+    let by_name = run_json(&["--json", "services", "Caption"], Some(&state));
+    assert_eq!(by_name["services"].as_array().unwrap().len(), 1);
+    assert_eq!(by_name["services"][0]["alias"], "mycap");
+
+    let by_number = run_json(&["--json", "services", "#1"], Some(&state));
+    assert_eq!(by_number["services"].as_array().unwrap().len(), 1);
+    assert_eq!(by_number["services"][0]["alias"], "loccap");
+
+    let by_uri = run_json(
+        &["--json", "services", "file:///srv/local/repo.repo"],
+        Some(&state),
+    );
+    assert_eq!(by_uri["services"][0]["alias"], "loccap");
+
+    let no_changes = run_saku(&["modifyservice", "mycap"], Some(&state));
+    assert!(!no_changes.status.success());
+    assert!(String::from_utf8_lossy(&no_changes.stderr).contains("no service changes requested"));
+
+    let missing = run_saku(&["modifyservice", "nope", "--enable"], Some(&state));
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("service not found: nope"));
+
+    let all_enabled = run_json(
+        &["--json", "modifyservice", "--all", "--enable"],
+        Some(&state),
+    );
+    let modified = all_enabled["services"].as_array().unwrap();
+    assert_eq!(modified.len(), 2);
+    assert!(modified.iter().all(|service| service["enabled"] == true));
+
+    let remote = run_json(
+        &["--json", "modifyservice", "--remote", "--disable"],
+        Some(&state),
+    );
+    assert_eq!(remote["service"]["alias"], "mycap");
+    assert_eq!(remote["service"]["enabled"], false);
+
+    let local = run_json(
+        &["--json", "modifyservice", "--local", "--name", "Local"],
+        Some(&state),
+    );
+    assert_eq!(local["service"]["alias"], "loccap");
+    assert_eq!(local["service"]["name"], "Local");
+
+    let unmatched = run_saku(
+        &["modifyservice", "--medium-type", "other", "--enable"],
+        Some(&state),
+    );
+    assert!(!unmatched.status.success());
+    assert!(String::from_utf8_lossy(&unmatched.stderr).contains("no matching services found"));
+
+    let refreshed = run_json(
+        &["--json", "refresh-services", "--with-repos"],
+        Some(&state),
+    );
+    assert_eq!(refreshed["refreshed"], true);
+    assert_eq!(refreshed["refresh"]["repos"].as_array().unwrap().len(), 2);
+
+    let removed = run_json(&["--json", "rs", "Caption"], Some(&state));
+    assert_eq!(removed["removed"], "mycap");
+    let remaining = run_json(&["--json", "services"], Some(&state));
+    let remaining = remaining["services"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["alias"], "loccap");
+
+    let missing = run_saku(&["removeservice", "nope"], Some(&state));
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("service not found: nope"));
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn cleanlocks_default_removes_both_kinds_and_is_idempotent() {
+    let state = temp_state("cleanlocks-default");
+    std::fs::write(
+        &state,
+        r#"{"installed":{},"locks":["package:bash","package:bash","package:","package:vim","package:"]}"#,
+    )
+    .unwrap();
+
+    let cleaned = run_saku(&["cleanlocks"], Some(&state));
+    assert!(cleaned.status.success());
+    assert!(String::from_utf8_lossy(&cleaned.stdout).contains("Removed 3 locks."));
+
+    let locks = run_json(&["--json", "locks"], Some(&state));
+    assert_eq!(
+        locks["locks"],
+        serde_json::json!(["package:bash", "package:vim"])
+    );
+
+    let again = run_json(&["--json", "cleanlocks"], Some(&state));
+    assert_eq!(again["cleanlocks"]["removed"], 0);
+    let both = run_json(&["--json", "cleanlocks", "-d", "-e"], Some(&state));
+    assert_eq!(both["cleanlocks"]["removed"], 0);
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn verify_inr_purge_and_removeptf_commit_paths() {
+    let state = temp_state("transactions");
+
+    let verified = run_saku(&["--no-refresh", "ve"], Some(&state));
+    assert!(verified.status.success());
+    assert!(
+        String::from_utf8_lossy(&verified.stdout)
+            .contains("Dependencies of all installed packages are satisfied.")
+    );
+
+    let verified = run_json(&["--json", "verify", "--no-refresh"], Some(&state));
+    assert_eq!(verified["dry_run"], false);
+    assert!(verified["result"].is_null());
+    assert!(verified["plan"]["actions"].as_array().unwrap().is_empty());
+
+    let inr = run_json(
+        &["--json", "install-new-recommends", "--yes", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(inr["dry_run"], false);
+    assert!(inr["result"].is_null());
+    assert!(inr["plan"]["actions"].as_array().unwrap().is_empty());
+
+    let purge = run_saku(&["purge-kernels", "--yes", "--no-refresh"], Some(&state));
+    assert!(purge.status.success());
+    assert!(String::from_utf8_lossy(&purge.stdout).contains("Nothing to do."));
+    let purge = run_json(
+        &["--json", "purge-kernels", "-D", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(purge["dry_run"], true);
+
+    let before = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(before.contains(&"vim".to_string()));
+
+    let dry = run_json(
+        &["--json", "removeptf", "vim", "--dry-run", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(dry["dry_run"], true);
+    let still = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(still.contains(&"vim".to_string()));
+
+    let committed = run_json(
+        &["--json", "removeptf", "vim", "--yes", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(committed["dry_run"], false);
+    assert_eq!(committed["result"]["actions"], 1);
+    assert_eq!(committed["plan"]["actions"][0]["kind"], "remove");
+    let after = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(!after.contains(&"vim".to_string()));
+
+    let not_installed = run_json(
+        &["--json", "rmptf", "firefox", "--dry-run", "--no-refresh"],
+        Some(&state),
+    );
+    assert!(
+        not_installed["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !not_installed["plan"]["warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn download_aliases_installed_packages_and_all_matches_errors() {
+    let unsupported = run_saku(
+        &[
+            "--json",
+            "download",
+            "htop",
+            "--all-matches",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(!unsupported.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr).contains("--all-matches is not supported")
+    );
+
+    let state = temp_state("download");
+    let before = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+
+    let short_dir = temp_dir("download-short");
+    let short = run_json(
+        &[
+            "--json",
+            "download",
+            "libzypp",
+            "-d",
+            short_dir.to_str().unwrap(),
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    let downloaded = short["downloaded"].as_array().unwrap();
+    assert_eq!(downloaded.len(), 1);
+    let path = PathBuf::from(downloaded[0].as_str().unwrap());
+    assert!(path.starts_with(&short_dir));
+    assert_eq!(
+        path.file_name().unwrap().to_string_lossy(),
+        "libzypp-17.38.17-1.1.x86_64.rpm"
+    );
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("mock rpm: libzypp 17.38.17-1.1"));
+
+    let alias_dir = temp_dir("download-alias");
+    let alias = run_json(
+        &[
+            "--json",
+            "download",
+            "htop",
+            "--download-dir",
+            alias_dir.to_str().unwrap(),
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    let downloaded = alias["downloaded"].as_array().unwrap();
+    assert_eq!(downloaded.len(), 1);
+    let path = PathBuf::from(downloaded[0].as_str().unwrap());
+    assert!(path.starts_with(&alias_dir));
+    assert_eq!(
+        path.file_name().unwrap().to_string_lossy(),
+        "htop-3.3.0-1.1.x86_64.rpm"
+    );
+
+    let after = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert_eq!(after, before);
+
+    let _ = std::fs::remove_dir_all(&short_dir);
+    let _ = std::fs::remove_dir_all(&alias_dir);
+    let _ = std::fs::remove_file(&state);
+}

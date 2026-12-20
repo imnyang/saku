@@ -371,4 +371,29 @@ unknown=ignored
     fn load_source_ignores_regular_base_urls() {
         assert!(load_source("https://example.test/repo/").unwrap().is_none());
     }
+
+    #[test]
+    fn downloads_repo_files_with_the_internal_fetcher() {
+        let body = b"[remote]\nname = Remote\nbaseurl = https://example.test/repo/\n\
+                     enabled = 1\ngpgcheck = 0\n";
+        let (base, requests) = crate::download::testing::serve(vec![
+            ("/redirect.repo", 302, b"/remote.repo".to_vec()),
+            ("/remote.repo", 200, body.to_vec()),
+        ]);
+        let url = base.join("redirect.repo").unwrap().to_string();
+
+        let repos = load_source(&url).unwrap().expect("a .repo file");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].alias, "remote");
+        assert_eq!(repos[0].name, "Remote");
+        assert_eq!(repos[0].url, "https://example.test/repo/");
+        assert!(!repos[0].gpg_check);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["/redirect.repo", "/remote.repo"]
+        );
+
+        let missing = base.join("missing.repo").unwrap().to_string();
+        assert!(load_source(&missing).is_err());
+    }
 }

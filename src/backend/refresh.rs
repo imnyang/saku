@@ -151,12 +151,18 @@ pub fn run(
         }
         updated[index] =
             matches!(staged, Staged::Ready(_)) || force || before != std::fs::read(index_file).ok();
+        // Unchanged repositories already have their cache; loading them will
+        // still build it if needed, without spawning a helper process.
+        let command = if matches!(staged, Staged::Unchanged) {
+            None
+        } else {
+            importer.cache_builder(alias)
+        };
         // Remember when this repository was last checked (also for changed
         // metadata), so the automatic refresh delay starts now.
         let _ = File::open(index_file).and_then(|file| file.set_modified(SystemTime::now()));
         staging.push(staged);
 
-        let command = importer.cache_builder(alias);
         let (builders, sender) = (builders.clone(), sender.clone());
         runtime.spawn(async move {
             let _permit = builders.acquire_owned().await;
@@ -235,7 +241,11 @@ mod tests {
             staged: Option<&Path>,
             _sink: &mut dyn EventSink,
         ) -> Result<()> {
-            assert!(staged.is_none());
+            if alias == "slow" {
+                assert!(staged.is_some());
+            } else {
+                assert!(staged.is_none());
+            }
             self.0.borrow_mut().push(alias.to_string());
             match alias {
                 "broken" => Err(Error::Backend("[broken|http://x] no metadata".into())),
@@ -297,30 +307,45 @@ mod tests {
 
     #[test]
     fn reports_in_order_of_completion_and_survives_failures() {
-        let (url, _) = serve(vec![("/repodata/repomd.xml", 200, b"same".to_vec())]);
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(b"primary");
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let index = format!(
+            r#"<repomd><data type="primary"><checksum type="sha256">{hex}</checksum>
+               <location href="repodata/p.gz"/><size>7</size></data></repomd>"#
+        )
+        .into_bytes();
+        let (url, _) = serve(vec![
+            ("/repodata/repomd.xml", 200, index),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
         let cache = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(cache.path().join("raw/repodata")).unwrap();
-        std::fs::write(cache.path().join("raw/repodata/repomd.xml"), b"same").unwrap();
-        let source = |alias: &str, url: Option<String>| RepoSource {
+        let slow_metadata = cache.path().join("raw-slow");
+        std::fs::create_dir_all(slow_metadata.join("repodata")).unwrap();
+        std::fs::write(slow_metadata.join("repodata/repomd.xml"), b"old").unwrap();
+        let source = |alias: &str, url: Option<String>, metadata_dir: &Path| RepoSource {
             alias: alias.into(),
             url,
-            metadata_dir: cache.path().join("raw"),
+            metadata_dir: metadata_dir.to_path_buf(),
             gpg_keys: Vec::new(),
         };
         let sources = RepoSet {
             settings: settings(),
             locales: Vec::new(),
             repos: vec![
-                source("slow", Some(url.to_string())),
-                source("broken", None),
-                source("zypp-only", None),
+                source("slow", Some(url.to_string()), &slow_metadata),
+                source("broken", None, &cache.path().join("raw")),
+                source("zypp-only", None, &cache.path().join("raw")),
             ],
         };
         let importer = FakeImporter::default();
         let mut sink = Finished(Vec::new());
         let report = run(&importer, sources, false, cache.path(), &mut sink).unwrap();
 
-        assert_eq!(*importer.0.borrow(), ["broken", "zypp-only"]);
+        let mut imported = importer.0.borrow().clone();
+        imported.sort();
+        assert_eq!(imported, ["broken", "slow", "zypp-only"]);
         assert_eq!(sink.0.len(), 3);
         assert_eq!(sink.0[2], "slow");
         let order: Vec<&str> = report
@@ -332,7 +357,7 @@ mod tests {
         assert_eq!(report.repos[1].error.as_deref(), Some("no metadata"));
         assert_eq!(
             (report.repos[0].packages, report.repos[0].updated),
-            (7, false)
+            (7, true)
         );
     }
 }

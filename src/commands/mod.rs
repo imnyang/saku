@@ -381,16 +381,30 @@ pub fn dispatch(
             kind,
         } => {
             let query = query.join(" ");
+            if let Some(raw) =
+                backend.search_json(&query, search_descriptions, kind, installed_only)?
+            {
+                out.packages_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let packages = backend.search(&query, search_descriptions, kind, installed_only)?;
             out.packages(&packages);
         }
 
         Command::Info { specs, kind } => {
+            if let Some(raw) = backend.info_json(&specs, kind)? {
+                out.package_details_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let packages = backend.info(&specs, kind)?;
             out.package_details(&packages);
         }
 
         Command::WhatProvides { capabilities, kind } => {
+            if let Some(raw) = backend.what_provides_json(&capabilities, kind)? {
+                out.packages_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let packages = backend.what_provides(&capabilities, kind)?;
             out.packages(&packages);
         }
@@ -401,12 +415,17 @@ pub fn dispatch(
             updates,
             kind,
         } => {
-            let packages = backend.packages(&PackageFilter {
+            let filter = PackageFilter {
                 installed_only: installed,
                 available_only: available,
                 updates_only: updates,
                 kind,
-            })?;
+            };
+            if let Some(raw) = backend.packages_json(&filter)? {
+                out.packages_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let packages = backend.packages(&filter)?;
             out.packages(&packages);
         }
 
@@ -598,6 +617,13 @@ pub fn dispatch(
         }
 
         Command::ListPatches { all } => {
+            if all
+                && out.json_mode()
+                && let Some(raw) = backend.patches_json()?
+            {
+                out.emit_raw_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut patches = backend.patches()?;
             if !all {
                 patches.retain(|patch| patch.needed);

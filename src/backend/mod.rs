@@ -149,6 +149,34 @@ pub trait Backend {
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
     fn patches(&self) -> Result<Vec<Patch>>;
 
+    /// Raw JSON fast paths for query commands. Returning `None` falls back to
+    /// the typed methods above.
+    fn search_json(
+        &self,
+        _query: &str,
+        _descriptions: bool,
+        _kind: PackageKind,
+        _installed_only: bool,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn info_json(&self, _specs: &[String], _kind: PackageKind) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn what_provides_json(
+        &self,
+        _capabilities: &[String],
+        _kind: PackageKind,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn packages_json(&self, _filter: &PackageFilter) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn patches_json(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Resolve a request into a cached, commit-ready transaction plan.
     fn resolve(
         &self,

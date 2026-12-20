@@ -255,7 +255,87 @@ impl ZyppBackend {
     ) -> Result<T> {
         let mut error = ptr::null_mut();
         let output = unsafe { call(self.ctx, &mut error) };
-        parse_output(output, error)
+        let text = take_output(output, error)?;
+        serde_json::from_str(&text).map_err(Into::into)
+    }
+
+    fn search_text(
+        &self,
+        query: &str,
+        descriptions: bool,
+        kind: PackageKind,
+        installed_only: bool,
+    ) -> Result<String> {
+        let query = cstring(query)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_search(
+                self.ctx,
+                query.as_ptr(),
+                descriptions as c_int,
+                installed_only as c_int,
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        take_output(output, error)
+    }
+
+    fn info_text(&self, specs: &[String], kind: PackageKind) -> Result<String> {
+        let (owned, pointers) = cstring_vec(specs)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_info(
+                self.ctx,
+                pointers.as_ptr(),
+                pointers.len(),
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        drop(owned);
+        take_output(output, error)
+    }
+
+    fn what_provides_text(&self, capabilities: &[String], kind: PackageKind) -> Result<String> {
+        let (owned, pointers) = cstring_vec(capabilities)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_what_provides(
+                self.ctx,
+                pointers.as_ptr(),
+                pointers.len(),
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        drop(owned);
+        take_output(output, error)
+    }
+
+    fn packages_text(&self, filter: &PackageFilter) -> Result<String> {
+        let kind = cstring(filter.kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_packages(
+                self.ctx,
+                filter.installed_only as c_int,
+                filter.available_only as c_int,
+                filter.updates_only as c_int,
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        take_output(output, error)
+    }
+
+    fn patches_text(&self) -> Result<String> {
+        let mut error = ptr::null_mut();
+        let output = unsafe { saku_patches(self.ctx, &mut error) };
+        take_output(output, error)
     }
 }
 
@@ -427,21 +507,24 @@ impl Backend for ZyppBackend {
             packages: Vec<Package>,
         }
 
-        let query = cstring(query)?;
-        let kind = cstring(kind.as_str())?;
-        let mut error = ptr::null_mut();
-        let output = unsafe {
-            saku_search(
-                self.ctx,
-                query.as_ptr(),
-                descriptions as c_int,
-                installed_only as c_int,
-                kind.as_ptr(),
-                &mut error,
-            )
-        };
-        let response: Packages = parse_output(output, error)?;
+        let text = self.search_text(query, descriptions, kind, installed_only)?;
+        let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
+    }
+
+    fn search_json(
+        &self,
+        query: &str,
+        descriptions: bool,
+        kind: PackageKind,
+        installed_only: bool,
+    ) -> Result<Option<String>> {
+        Ok(Some(self.search_text(
+            query,
+            descriptions,
+            kind,
+            installed_only,
+        )?))
     }
 
     fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>> {
@@ -450,21 +533,13 @@ impl Backend for ZyppBackend {
             packages: Vec<Package>,
         }
 
-        let (owned, pointers) = cstring_vec(specs)?;
-        let kind = cstring(kind.as_str())?;
-        let mut error = ptr::null_mut();
-        let output = unsafe {
-            saku_info(
-                self.ctx,
-                pointers.as_ptr(),
-                pointers.len(),
-                kind.as_ptr(),
-                &mut error,
-            )
-        };
-        drop(owned);
-        let response: Packages = parse_output(output, error)?;
+        let text = self.info_text(specs, kind)?;
+        let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
+    }
+
+    fn info_json(&self, specs: &[String], kind: PackageKind) -> Result<Option<String>> {
+        Ok(Some(self.info_text(specs, kind)?))
     }
 
     fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>> {
@@ -473,21 +548,17 @@ impl Backend for ZyppBackend {
             packages: Vec<Package>,
         }
 
-        let (owned, pointers) = cstring_vec(capabilities)?;
-        let kind = cstring(kind.as_str())?;
-        let mut error = ptr::null_mut();
-        let output = unsafe {
-            saku_what_provides(
-                self.ctx,
-                pointers.as_ptr(),
-                pointers.len(),
-                kind.as_ptr(),
-                &mut error,
-            )
-        };
-        drop(owned);
-        let response: Packages = parse_output(output, error)?;
+        let text = self.what_provides_text(capabilities, kind)?;
+        let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
+    }
+
+    fn what_provides_json(
+        &self,
+        capabilities: &[String],
+        kind: PackageKind,
+    ) -> Result<Option<String>> {
+        Ok(Some(self.what_provides_text(capabilities, kind)?))
     }
 
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>> {
@@ -496,20 +567,13 @@ impl Backend for ZyppBackend {
             packages: Vec<Package>,
         }
 
-        let kind = cstring(filter.kind.as_str())?;
-        let mut error = ptr::null_mut();
-        let output = unsafe {
-            saku_packages(
-                self.ctx,
-                filter.installed_only as c_int,
-                filter.available_only as c_int,
-                filter.updates_only as c_int,
-                kind.as_ptr(),
-                &mut error,
-            )
-        };
-        let response: Packages = parse_output(output, error)?;
+        let text = self.packages_text(filter)?;
+        let response: Packages = serde_json::from_str(&text)?;
         Ok(response.packages)
+    }
+
+    fn packages_json(&self, filter: &PackageFilter) -> Result<Option<String>> {
+        Ok(Some(self.packages_text(filter)?))
     }
 
     fn patches(&self) -> Result<Vec<Patch>> {
@@ -518,8 +582,13 @@ impl Backend for ZyppBackend {
             patches: Vec<Patch>,
         }
 
-        let response: Patches = self.call_no_arg(saku_patches)?;
+        let text = self.patches_text()?;
+        let response: Patches = serde_json::from_str(&text)?;
         Ok(response.patches)
+    }
+
+    fn patches_json(&self) -> Result<Option<String>> {
+        Ok(Some(self.patches_text()?))
     }
 
     fn resolve(
@@ -900,13 +969,16 @@ fn derive_alias(url: &str) -> String {
 }
 
 fn parse_output<T: DeserializeOwned>(output: *mut c_char, error: *mut c_char) -> Result<T> {
+    let text = take_output(output, error)?;
+    serde_json::from_str(&text).map_err(Into::into)
+}
+
+fn take_output(output: *mut c_char, error: *mut c_char) -> Result<String> {
     if output.is_null() {
         return Err(unsafe { take_error(error) });
     }
-
-    let text = unsafe { take_c_string(output) }
-        .ok_or_else(|| Error::Backend("libzypp bridge returned an empty response".into()))?;
-    serde_json::from_str(&text).map_err(Into::into)
+    unsafe { take_c_string(output) }
+        .ok_or_else(|| Error::Backend("libzypp bridge returned an empty response".into()))
 }
 
 /// Takes ownership of a string returned by the bridge and frees it.

@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::backend::{
@@ -91,6 +92,66 @@ struct PlanLine {
     click_group: Option<usize>,
 }
 
+/// Borrowed view of a package list returned by the backend as JSON. Avoids
+/// allocating a `String` per field for large result sets.
+#[derive(Deserialize)]
+struct PackagesDoc<'a> {
+    #[serde(borrow)]
+    packages: Vec<PackageView<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PackageView<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    version: Cow<'a, str>,
+    #[serde(borrow)]
+    installed_version: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arch: Cow<'a, str>,
+    #[serde(borrow)]
+    repo: Cow<'a, str>,
+    #[serde(borrow)]
+    summary: Cow<'a, str>,
+    #[serde(default)]
+    kind: PackageKind,
+}
+
+struct PackageRow<'a> {
+    installed: bool,
+    name: &'a str,
+    version: &'a str,
+    arch: &'a str,
+    repo: &'a str,
+    summary: &'a str,
+}
+
+#[derive(Serialize)]
+struct PackagesOut<'a> {
+    packages: &'a [Package],
+}
+
+#[derive(Serialize)]
+struct PatchesOut<'a> {
+    patches: &'a [Patch],
+}
+
+#[derive(Serialize)]
+struct ReposOut<'a> {
+    repos: &'a [Repo],
+}
+
+#[derive(Serialize)]
+struct LocksOut<'a> {
+    locks: &'a [String],
+}
+
+#[derive(Serialize)]
+struct RefreshOut<'a> {
+    refresh: &'a RefreshReport,
+}
+
 impl PlanLine {
     fn plain(styled: String, plain: String) -> Self {
         Self {
@@ -114,8 +175,16 @@ impl PlanLine {
 
     fn rows(&self, width: usize) -> usize {
         let width = width.max(1);
-        let chars = self.plain.chars().count();
+        let chars = display_cols(&self.plain);
         if chars == 0 { 1 } else { chars.div_ceil(width) }
+    }
+}
+
+fn display_cols(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
     }
 }
 
@@ -150,10 +219,24 @@ impl Printer {
     }
 
     pub fn emit_json<T: Serialize>(&self, value: &T) {
-        match serde_json::to_string_pretty(value) {
-            Ok(text) => println!("{text}"),
-            Err(err) => eprintln!("saku: failed to serialize JSON output: {err}"),
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        if let Err(err) = serde_json::to_writer_pretty(&mut out, value) {
+            eprintln!("saku: failed to serialize JSON output: {err}");
+            return;
         }
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+
+    /// Write an already-serialized JSON document returned by the backend.
+    pub fn emit_raw_json(&self, raw: &str) -> Result<()> {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(raw.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        Ok(())
     }
 
     /// Human-readable status line (stderr, so it never pollutes `--json`).
@@ -163,7 +246,7 @@ impl Printer {
 
     pub fn repos(&self, repos: &[Repo]) {
         if self.json {
-            self.emit_json(&json!({ "repos": repos }));
+            self.emit_json(&ReposOut { repos });
             return;
         }
 
@@ -185,10 +268,48 @@ impl Printer {
 
     pub fn packages(&self, packages: &[Package]) {
         if self.json {
-            self.emit_json(&json!({ "packages": packages }));
+            self.emit_json(&PackagesOut { packages });
             return;
         }
 
+        let rows: Vec<PackageRow<'_>> = packages
+            .iter()
+            .map(|package| PackageRow {
+                installed: package.is_installed(),
+                name: &package.name,
+                version: &package.version,
+                arch: &package.arch,
+                repo: &package.repo,
+                summary: &package.summary,
+            })
+            .collect();
+        self.print_package_rows(&rows);
+    }
+
+    /// Print a package list from the backend's JSON response without
+    /// allocating owned strings for every field.
+    pub fn packages_json(&self, raw: &str) -> Result<()> {
+        if self.json {
+            return self.emit_raw_json(raw);
+        }
+        let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+        let rows: Vec<PackageRow<'_>> = doc
+            .packages
+            .iter()
+            .map(|package| PackageRow {
+                installed: package.installed_version.is_some(),
+                name: package.name.as_ref(),
+                version: package.version.as_ref(),
+                arch: package.arch.as_ref(),
+                repo: package.repo.as_ref(),
+                summary: package.summary.as_ref(),
+            })
+            .collect();
+        self.print_package_rows(&rows);
+        Ok(())
+    }
+
+    fn print_package_rows(&self, packages: &[PackageRow<'_>]) {
         if packages.is_empty() {
             println!("No packages found.");
             return;
@@ -197,11 +318,11 @@ impl Printer {
         let headers = ["S", "Name", "Version", "Arch", "Repo", "Summary"];
         let mut widths: [usize; 6] = [1, 4, 7, 4, 4, 7];
         for package in packages {
-            widths[1] = widths[1].max(package.name.chars().count());
-            widths[2] = widths[2].max(package.version.chars().count());
-            widths[3] = widths[3].max(package.arch.chars().count());
-            widths[4] = widths[4].max(package.repo.chars().count());
-            widths[5] = widths[5].max(package.summary.chars().count());
+            widths[1] = widths[1].max(display_cols(package.name));
+            widths[2] = widths[2].max(display_cols(package.version));
+            widths[3] = widths[3].max(display_cols(package.arch));
+            widths[4] = widths[4].max(display_cols(package.repo));
+            widths[5] = widths[5].max(display_cols(package.summary));
         }
 
         let stdout = io::stdout();
@@ -211,14 +332,14 @@ impl Printer {
         let separator_refs: [&str; 6] = std::array::from_fn(|index| separators[index].as_str());
         let _ = write_table_row(&mut out, &separator_refs, &widths);
         for package in packages {
-            let status = if package.is_installed() { "i" } else { " " };
+            let status = if package.installed { "i" } else { " " };
             let cells: [&str; 6] = [
                 status,
-                package.name.as_str(),
-                package.version.as_str(),
-                package.arch.as_str(),
-                package.repo.as_str(),
-                package.summary.as_str(),
+                package.name,
+                package.version,
+                package.arch,
+                package.repo,
+                package.summary,
             ];
             let _ = write_table_row(&mut out, &cells, &widths);
         }
@@ -227,7 +348,7 @@ impl Printer {
 
     pub fn patches(&self, patches: &[Patch]) {
         if self.json {
-            self.emit_json(&json!({ "patches": patches }));
+            self.emit_json(&PatchesOut { patches });
             return;
         }
 
@@ -264,7 +385,7 @@ impl Printer {
 
     pub fn package_details(&self, packages: &[Package]) {
         if self.json {
-            self.emit_json(&json!({ "packages": packages }));
+            self.emit_json(&PackagesOut { packages });
             return;
         }
 
@@ -288,6 +409,34 @@ impl Printer {
             }
             println!("Summary:     {}", package.summary);
         }
+    }
+
+    pub fn package_details_json(&self, raw: &str) -> Result<()> {
+        if self.json {
+            return self.emit_raw_json(raw);
+        }
+        let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+        for (index, package) in doc.packages.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
+            println!("Information for {}:", package.kind);
+            println!("Name:        {}", package.name);
+            println!("Version:     {}", package.version);
+            println!("Arch:        {}", package.arch);
+            println!("Repository:  {}", package.repo);
+            match package.installed_version.as_deref() {
+                Some(version) if version == package.version.as_ref() => {
+                    println!("Installed:   Yes");
+                }
+                Some(version) => {
+                    println!("Installed:   Yes ({version})");
+                }
+                None => println!("Installed:   No"),
+            }
+            println!("Summary:     {}", package.summary);
+        }
+        Ok(())
     }
 
     pub fn plan(&mut self, plan: &TransactionPlan, interactive: bool) {
@@ -814,7 +963,7 @@ impl Printer {
         self.finish_progress();
         let elapsed = self.refresh.take().map(|view| view.started.elapsed());
         if self.json {
-            self.emit_json(&json!({ "refresh": report }));
+            self.emit_json(&RefreshOut { refresh: report });
             return;
         }
         let count = |matches: fn(&RepoRefresh) -> bool| {
@@ -846,7 +995,7 @@ impl Printer {
             total: aliases.len(),
             alias_width: aliases
                 .iter()
-                .map(|alias| alias.chars().count())
+                .map(|alias| display_cols(alias))
                 .max()
                 .unwrap_or(0),
             downloaded: None,
@@ -918,7 +1067,7 @@ impl Printer {
 
     pub fn locks(&self, locks: &[String]) {
         if self.json {
-            self.emit_json(&json!({ "locks": locks }));
+            self.emit_json(&LocksOut { locks });
             return;
         }
         if locks.is_empty() {
@@ -1889,7 +2038,7 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             if index < widths.len() {
-                widths[index] = widths[index].max(cell.chars().count());
+                widths[index] = widths[index].max(display_cols(cell));
             }
         }
     }
@@ -1921,7 +2070,7 @@ fn write_table_row<W: Write>(out: &mut W, cells: &[&str], widths: &[usize]) -> i
                 .get(index)
                 .copied()
                 .unwrap_or(0)
-                .saturating_sub(cell.chars().count());
+                .saturating_sub(display_cols(cell));
             while padding > 0 {
                 let chunk = padding.min(SPACES.len());
                 out.write_all(&SPACES[..chunk])?;

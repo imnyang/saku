@@ -64,7 +64,6 @@
 #include <zypp/sat/Transaction.h>
 #include <zypp/target/rpm/RpmCallbacks.h>
 #include <zypp/target/rpm/RpmHeader.h>
-#include <zypp/ui/Selectable.h>
 
 /*
  * Rust <-> libzypp bridge.
@@ -3388,20 +3387,32 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
 
 char* saku_patches(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
-        load_repository_pool(*ctx);
+        load_repository_pool(*ctx, false, true);
 
-        std::vector<PackageEntry> entries;
-        const zypp::ResPoolProxy& proxy = zypp::ResPool::instance().proxy();
-        const std::set<std::string>* repos = repo_filter_for(*ctx);
-        for (auto it = proxy.byKindBegin(zypp::ResKind::patch);
-             it != proxy.byKindEnd(zypp::ResKind::patch); ++it) {
-            const zypp::ui::Selectable::constPtr selectable = *it;
-            if (!selectable) {
+        std::unordered_map<IdentId, Selection> selections;
+        for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
+            if (!solv || !solv.isKind(zypp::ResKind::patch)) {
                 continue;
             }
-            zypp::PoolItem selected = selectable->candidateObj();
+            const IdentId ident = solv.ident().id();
+            auto [it, inserted] = selections.try_emplace(ident);
+            Selection& selection = it->second;
+            if (inserted) {
+                selection.kind = zypp::ResKind::patch;
+                selection.name = solv.name();
+                selection.exists = true;
+            }
+            selection.add_item(zypp::PoolItem(solv));
+        }
+
+        std::vector<PackageEntry> entries;
+        const std::set<std::string>* repos = repo_filter_for(*ctx);
+        for (auto& [ident, selectable] : selections) {
+            (void)ident;
+            selectable.sort_items();
+            zypp::PoolItem selected = selectable.candidate_obj();
             if (!selected) {
-                selected = selectable->installedObj();
+                selected = selectable.installed_obj();
             }
             if (!selected) {
                 continue;
@@ -3430,23 +3441,23 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
             } catch (...) {
             }
 
-            const bool installed = selectable->installedObj() ? true : false;
-            const bool needed = selectable->isBroken() || selectable->isNeeded();
+            const bool installed = selectable.installed_obj() ? true : false;
+            const bool needed = selectable.is_broken() || selectable.is_needed();
             std::string status;
-            if (selectable->isUnwanted()) {
+            if (selectable.is_unwanted()) {
                 status = "unwanted";
-            } else if (selectable->isBroken()) {
+            } else if (selectable.is_broken()) {
                 status = "needed";
-            } else if (selectable->isSatisfied()) {
+            } else if (selectable.is_satisfied()) {
                 status = "applied";
-            } else if (!selectable->isRelevant()) {
+            } else if (!selectable.is_relevant()) {
                 status = "not-needed";
             } else {
                 status = "undetermined";
             }
 
             std::ostringstream out;
-            out << "{\"name\":" << json_escape(selectable->name())
+            out << "{\"name\":" << json_escape(selectable.name)
                 << ",\"version\":" << json_escape(selected->edition().asString())
                 << ",\"arch\":" << json_escape(selected->arch().asString())
                 << ",\"repo\":" << json_escape(repo)
@@ -3457,7 +3468,7 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
                 << ",\"installed\":" << json_bool(installed)
                 << ",\"reboot_required\":" << json_bool(reboot_required)
                 << ",\"summary\":" << json_escape(summary) << "}";
-            entries.emplace_back(selectable->name(), out.str());
+            entries.emplace_back(selectable.name, out.str());
         }
         return patches_json(std::move(entries));
     });

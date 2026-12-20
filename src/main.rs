@@ -21,8 +21,8 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
-    match saku::run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    match saku::run_with_exit_code(cli) {
+        Ok(code) => code,
         Err(err) => {
             eprintln!("saku: {err}");
             ExitCode::FAILURE

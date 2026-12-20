@@ -1,5 +1,6 @@
 #[cfg(feature = "mock")]
 pub mod mock;
+pub mod procfs;
 pub mod refresh;
 #[cfg(feature = "zypp")]
 pub mod zypp;
@@ -161,6 +162,11 @@ pub trait Backend {
     fn locks(&self) -> Result<Vec<String>>;
     fn add_lock(&self, spec: &str, kind: PackageKind) -> Result<()>;
     fn remove_lock(&self, spec: &str, kind: PackageKind) -> Result<()>;
+
+    /// Running processes that still use deleted files (zypper `ps`).
+    fn processes(&self) -> Result<Vec<ProcessInfo>>;
+    /// Whether a reboot is suggested (zypper `needs-rebooting`).
+    fn needs_rebooting(&self) -> Result<bool>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +242,33 @@ impl Package {
     pub fn is_installed(&self) -> bool {
         self.installed_version.is_some()
     }
+}
+
+/// A deleted file still held by a running process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessFile {
+    pub path: String,
+    #[serde(default)]
+    pub deleted: bool,
+    /// Installed package that owns the path, when it could be determined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+}
+
+/// A running process using deleted files, plus the affected packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub user: String,
+    pub command: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub files: Vec<ProcessFile>,
+    #[serde(default)]
+    pub packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]

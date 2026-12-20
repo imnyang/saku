@@ -19,6 +19,10 @@ fn run_saku_raw(args: &[&str], state: Option<&Path>) -> std::process::Output {
     command.output().expect("failed to run saku")
 }
 
+fn run_raw(args: &[&str]) -> std::process::Output {
+    run_saku_raw(args, None)
+}
+
 fn run_saku(args: &[&str], state: Option<&Path>) -> Value {
     let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
     let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
@@ -632,6 +636,106 @@ fn patch_applies_needed_patches_and_reports_reboot() {
     assert!(remaining["patches"].as_array().unwrap().is_empty());
 
     let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn ps_lists_processes_with_package_and_file_details() {
+    let root = std::env::temp_dir().join(format!(
+        "saku-mock-ps-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let value = saku(&["--json", "--root", root.to_str().unwrap(), "ps"]);
+    assert_eq!(value["reboot_required"], false);
+
+    let processes = value["processes"].as_array().expect("processes array");
+    let zypper = processes
+        .iter()
+        .find(|process| process["command"] == "zypper")
+        .expect("zypper process");
+    assert_eq!(zypper["pid"], 1234);
+    assert_eq!(zypper["user"], "root");
+    let files = zypper["files"].as_array().expect("files array");
+    assert!(files.iter().any(|file| {
+        file["path"] == "/usr/lib64/libzypp.so.17"
+            && file["deleted"] == true
+            && file["package"] == "libzypp"
+    }));
+    let packages = zypper["packages"].as_array().expect("packages array");
+    assert!(packages.iter().any(|package| package == "libzypp"));
+    assert!(packages.iter().any(|package| package == "zypper"));
+}
+
+#[test]
+fn ps_short_services_and_print_format() {
+    let root = std::env::temp_dir().join(format!(
+        "saku-mock-ps-short-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = root.to_str().unwrap();
+
+    let value = saku(&["--json", "--root", root, "ps", "-sss"]);
+    let services = value["services"].as_array().expect("services array");
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0], "vim");
+
+    let output = run_raw(&["--root", root, "ps", "--print", "systemctl restart %s"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "systemctl restart vim\n"
+    );
+}
+
+#[test]
+fn needs_rebooting_reports_flag_and_exit_code() {
+    let root = std::env::temp_dir().join(format!(
+        "saku-mock-reboot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("run")).unwrap();
+
+    let output = run_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "needs-rebooting",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reboot_required"], false);
+
+    let human = run_raw(&["--root", root.to_str().unwrap(), "needs-rebooting"]);
+    assert_eq!(human.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("Reboot is probably not necessary."));
+
+    std::fs::write(root.join("run/reboot-needed"), "").unwrap();
+    let output = run_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "needs-rebooting",
+    ]);
+    assert_eq!(output.status.code(), Some(102));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reboot_required"], true);
+
+    let human = run_raw(&["--root", root.to_str().unwrap(), "needs-rebooting"]);
+    assert_eq!(human.status.code(), Some(102));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("Reboot is suggested"));
+
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 fn installed_names(value: &Value) -> Vec<String> {

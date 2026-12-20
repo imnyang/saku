@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::process::ExitCode;
 
 use serde_json::json;
 
@@ -110,6 +111,9 @@ fn add_repo_requests(
         .collect())
 }
 
+/// Exit code used by zypper when `needs-rebooting` suggests a reboot.
+pub const EXIT_REBOOT_NEEDED: u8 = 102;
+
 pub fn dispatch(
     backend: &dyn Backend,
     command: Command,
@@ -117,7 +121,7 @@ pub fn dispatch(
     no_refresh: bool,
     auto_agree_with_licenses: bool,
     auto_agree_with_product_licenses: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     if backend.name() == "mock"
         && !matches!(
             &command,
@@ -127,6 +131,8 @@ pub fn dispatch(
                 | Command::Packages { .. }
                 | Command::ListPatches { .. }
                 | Command::Locks
+                | Command::Ps { .. }
+                | Command::NeedsRebooting
         )
     {
         out.note(
@@ -497,6 +503,23 @@ pub fn dispatch(
             out.locks(&locks);
         }
 
+        Command::Ps { short, print } => {
+            let processes = backend.processes()?;
+            let reboot_required = backend.needs_rebooting()?;
+            out.ps(&processes, short, print.as_deref(), reboot_required);
+            if reboot_required {
+                return Ok(ExitCode::from(EXIT_REBOOT_NEEDED));
+            }
+        }
+
+        Command::NeedsRebooting => {
+            let reboot_required = backend.needs_rebooting()?;
+            out.needs_rebooting(reboot_required);
+            if reboot_required {
+                return Ok(ExitCode::from(EXIT_REBOOT_NEEDED));
+            }
+        }
+
         Command::Addlock { spec, kind } => {
             backend.add_lock(&spec, kind)?;
             if out.json_mode() {
@@ -520,7 +543,7 @@ pub fn dispatch(
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Refresh enabled repositories with autorefresh before a transaction.

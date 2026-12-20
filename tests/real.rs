@@ -130,6 +130,39 @@ fn real_repo_filter_hides_other_repositories() {
 }
 
 #[test]
+fn real_needs_rebooting_chroot_reads_root_flag() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("reboot");
+    std::fs::create_dir_all(root.join("run")).unwrap();
+
+    let output = run_saku_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "needs-rebooting",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reboot_required"], false);
+
+    std::fs::write(root.join("run/reboot-needed"), "").unwrap();
+    let output = run_saku_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "needs-rebooting",
+    ]);
+    assert_eq!(output.status.code(), Some(102));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reboot_required"], true);
+
+    cleanup(&root);
+}
+
+#[test]
 fn real_unknown_from_repository_fails_early() {
     if !real_enabled() {
         return skip_real();

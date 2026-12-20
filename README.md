@@ -121,6 +121,8 @@ sudo saku self-update
 | `addrepo`, `rmrepo` | `ar`, `rr` | Add or remove a repository |
 | `locks` | `ll` | List package locks |
 | `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
+| `ps` | | List running processes using deleted files (`-s`, `--print`) |
+| `needs-rebooting` | | Check for the reboot-needed flag (exit code 102 when set) |
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
 | `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 

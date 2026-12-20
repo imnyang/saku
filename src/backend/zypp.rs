@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
+use crate::backend::procfs;
 use crate::backend::refresh::{self, RepoImporter};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
     DownloadMode, Event, EventSink, KeyTrust, Package, PackageFilter, PackageKind, Patch,
-    PlanActionGroup, PlanRequest, RefreshReport, Repo, ResolverProblem, SigningKey,
+    PlanActionGroup, PlanRequest, ProcessInfo, RefreshReport, Repo, ResolverProblem, SigningKey,
     TransactionPlan,
 };
 use crate::config::Config;
@@ -553,6 +554,14 @@ impl Backend for ZyppBackend {
             unsafe { saku_remove_lock(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
         let _: serde_json::Value = parse_output(output, error)?;
         Ok(())
+    }
+
+    fn processes(&self) -> Result<Vec<ProcessInfo>> {
+        procfs::scan_processes(&self.root)
+    }
+
+    fn needs_rebooting(&self) -> Result<bool> {
+        Ok(self.root.join("run/reboot-needed").exists())
     }
 }
 

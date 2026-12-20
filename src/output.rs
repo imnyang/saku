@@ -7,8 +7,8 @@ use serde_json::json;
 
 use crate::backend::{
     CleanReport, CommitReport, Event, EventSink, KeyTrust, LicenseAgreement, LicensePackage,
-    Package, PackageKind, Patch, PlanAction, PlanActionKind, RefreshReport, Repo, RepoRefresh,
-    ResolverProblem, SigningKey, TransactionPlan,
+    Package, PackageKind, Patch, PlanAction, PlanActionKind, ProcessFile, ProcessInfo,
+    RefreshReport, Repo, RepoRefresh, ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::error::{Error, Result};
 
@@ -910,6 +910,122 @@ impl Printer {
         }
     }
 
+    pub fn ps(
+        &self,
+        processes: &[ProcessInfo],
+        short: u8,
+        print_format: Option<&str>,
+        reboot_required: bool,
+    ) {
+        if short >= 3 || print_format.is_some() {
+            let services = process_services(processes);
+            if self.json {
+                self.emit_json(&json!({
+                    "services": services,
+                    "reboot_required": reboot_required,
+                }));
+                return;
+            }
+            for service in &services {
+                match print_format {
+                    Some(format) => println!("{}", format.replace("%s", service)),
+                    None => println!("{service}"),
+                }
+            }
+            return;
+        }
+
+        let selected: Vec<&ProcessInfo> = if short >= 2 {
+            processes
+                .iter()
+                .filter(|process| !process.service.is_empty())
+                .collect()
+        } else {
+            processes.iter().collect()
+        };
+
+        if self.json {
+            self.emit_json(&json!({
+                "processes": selected,
+                "reboot_required": reboot_required,
+            }));
+            return;
+        }
+
+        if selected.is_empty() {
+            println!("No processes using deleted files found.");
+            if reboot_required {
+                println!();
+                print_reboot_required();
+            }
+            return;
+        }
+
+        println!("The following running processes use deleted files:");
+        println!();
+
+        let show_files = short == 0;
+        let headers: Vec<&str> = if show_files {
+            vec!["PID", "PPID", "UID", "User", "Command", "Service", "Files"]
+        } else {
+            vec!["PID", "PPID", "UID", "User", "Command", "Service"]
+        };
+
+        let mut rows = Vec::new();
+        for process in &selected {
+            let base = vec![
+                process.pid.to_string(),
+                process.ppid.to_string(),
+                process.uid.to_string(),
+                process.user.clone(),
+                process.command.clone(),
+                process.service.clone(),
+            ];
+            if !show_files {
+                rows.push(base);
+                continue;
+            }
+            let files: Vec<String> = process.files.iter().map(file_label).collect();
+            if files.is_empty() {
+                let mut row = base;
+                row.push(String::new());
+                rows.push(row);
+            } else {
+                for (index, file) in files.into_iter().enumerate() {
+                    let mut row = if index == 0 {
+                        base.clone()
+                    } else {
+                        vec![String::new(); 6]
+                    };
+                    row.push(file);
+                    rows.push(row);
+                }
+            }
+        }
+
+        print_table(&headers, &rows);
+        println!();
+        println!("You may wish to restart these processes.");
+        println!("See 'man zypper' for information about the meaning of values in the above table.");
+        if reboot_required {
+            println!();
+            print_reboot_required();
+        }
+    }
+
+    pub fn needs_rebooting(&self, reboot_required: bool) {
+        if self.json {
+            self.emit_json(&json!({ "reboot_required": reboot_required }));
+            return;
+        }
+        if reboot_required {
+            print_reboot_required();
+        } else {
+            println!("No core libraries or services have been updated since the last system boot.");
+            println!("Reboot is probably not necessary.");
+        }
+    }
+
     /// Interactive dependency-conflict prompt. Problems/solutions are printed
     /// to stderr so JSON stdout stays clean.
     pub fn choose_solution(
@@ -1786,6 +1902,34 @@ fn print_row(cells: &[String], widths: &[usize]) {
         }
     }
     println!("{}", line.trim_end());
+}
+
+fn process_services(processes: &[ProcessInfo]) -> Vec<String> {
+    let mut services: Vec<String> = processes
+        .iter()
+        .map(|process| process.service.trim())
+        .filter(|service| !service.is_empty())
+        .map(str::to_string)
+        .collect();
+    services.sort();
+    services.dedup();
+    services
+}
+
+fn file_label(file: &ProcessFile) -> String {
+    let mut label = file.path.clone();
+    if file.deleted {
+        label.push_str(" (deleted)");
+    }
+    if let Some(package) = &file.package {
+        label.push_str(&format!(" [{package}]"));
+    }
+    label
+}
+
+fn print_reboot_required() {
+    println!("Since the last system boot core libraries or services have been updated.");
+    println!("Reboot is suggested to ensure that your system benefits from these updates.");
 }
 
 fn push_count(parts: &mut Vec<String>, count: usize, singular: &str, plural: &str) {

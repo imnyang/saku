@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
     DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, Package, PackageFilter,
-    PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport,
-    Repo, RepoRefresh, TransactionPlan,
+    PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, ProcessFile,
+    ProcessInfo, RefreshReport, Repo, RepoRefresh, TransactionPlan,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -28,6 +28,7 @@ pub struct MockBackend {
     state: Mutex<MockState>,
     state_file: Option<PathBuf>,
     repo_filter: Mutex<Option<HashSet<String>>>,
+    root: PathBuf,
 }
 
 struct MockState {
@@ -71,6 +72,7 @@ impl MockBackend {
             }),
             state_file,
             repo_filter: Mutex::new(None),
+            root: config.root.clone(),
         })
     }
 
@@ -630,6 +632,61 @@ impl Backend for MockBackend {
             .locks
             .retain(|lock| lock != &entry);
         Ok(())
+    }
+
+    fn processes(&self) -> Result<Vec<ProcessInfo>> {
+        let state = self.state.lock().unwrap();
+        let mut processes = Vec::new();
+        let mut zypper_files = Vec::new();
+        for (path, package) in [
+            ("/usr/lib64/libzypp.so.17", "libzypp"),
+            ("/usr/bin/zypper", "zypper"),
+        ] {
+            if state.installed.contains_key(package) {
+                zypper_files.push(ProcessFile {
+                    path: path.to_string(),
+                    deleted: true,
+                    package: Some(package.to_string()),
+                });
+            }
+        }
+        if !zypper_files.is_empty() {
+            let packages: Vec<String> = zypper_files
+                .iter()
+                .filter_map(|file| file.package.clone())
+                .collect();
+            processes.push(ProcessInfo {
+                pid: 1234,
+                ppid: 1,
+                uid: 0,
+                user: "root".to_string(),
+                command: "zypper".to_string(),
+                service: String::new(),
+                files: zypper_files,
+                packages,
+            });
+        }
+        if state.installed.contains_key("vim") {
+            processes.push(ProcessInfo {
+                pid: 2345,
+                ppid: 1,
+                uid: 0,
+                user: "root".to_string(),
+                command: "vim".to_string(),
+                service: "vim".to_string(),
+                files: vec![ProcessFile {
+                    path: "/usr/bin/vim".to_string(),
+                    deleted: true,
+                    package: Some("vim".to_string()),
+                }],
+                packages: vec!["vim".to_string()],
+            });
+        }
+        Ok(processes)
+    }
+
+    fn needs_rebooting(&self) -> Result<bool> {
+        Ok(self.root.join("run/reboot-needed").exists())
     }
 }
 

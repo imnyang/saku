@@ -359,6 +359,20 @@ pub enum Command {
         yes: bool,
     },
 
+    /// List running processes which might still use deleted files
+    Ps {
+        /// Short table; repeat to show only service processes (-ss) or service names (-sss)
+        #[arg(short = 's', long = "short", action = ArgAction::Count)]
+        short: u8,
+
+        /// For each associated service print FORMAT with %s replaced by the service name
+        #[arg(long, value_name = "FORMAT")]
+        print: Option<String>,
+    },
+
+    /// Check whether a reboot is required after updates
+    NeedsRebooting,
+
     /// Clean cached data (downloaded packages by default)
     #[command(alias = "cc")]
     Clean {

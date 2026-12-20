@@ -10,6 +10,8 @@ pub mod output;
 mod repo_file;
 pub mod self_update;
 
+use std::process::ExitCode;
+
 use clap::CommandFactory;
 use cli::{Cli, Command};
 use config::Config;
@@ -18,14 +20,20 @@ use output::Printer;
 
 /// Entry point shared by the binary and integration tests.
 pub fn run(cli: Cli) -> Result<()> {
+    run_with_exit_code(cli).map(|_| ())
+}
+
+/// Like [`run`], but returns the process exit code (e.g. 102 for
+/// `needs-rebooting` when a reboot is suggested).
+pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     match &cli.command {
         Command::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), "saku", &mut std::io::stdout());
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Command::Man => {
             clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Command::SelfUpdate { prefix, check } => {
             let printer = Printer::new(cli.json, cli.verbose, cli.details);
@@ -57,7 +65,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     ));
                 }
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }

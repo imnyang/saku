@@ -882,7 +882,7 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
     }
 
     let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(value) = serde_json::from_str::<ProgressPayload<'_>>(&text) else {
         return;
     };
 
@@ -895,9 +895,9 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
 
     match kind {
         2 => {
-            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
-            let received = value["received"].as_u64().unwrap_or(0);
-            let total = value["total"].as_u64().unwrap_or(0);
+            let percent = value.percent.unwrap_or(0).min(100) as u8;
+            let received = value.received.unwrap_or(0);
+            let total = value.total.unwrap_or(0);
             if total > 0 || received > 0 {
                 sink.emit(&Event::DownloadProgress {
                     percent,
@@ -907,24 +907,24 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
             }
         }
         5 => {
-            if let Some(name) = value["file"].as_str() {
+            if let Some(file) = &value.file {
                 sink.emit(&Event::DownloadFileStarted {
-                    name: name.to_string(),
+                    name: file.to_string(),
                 });
             }
         }
         6 => {
-            if let Some(name) = value["file"].as_str() {
+            if let Some(file) = &value.file {
                 sink.emit(&Event::DownloadFileFinished {
-                    name: name.to_string(),
+                    name: file.to_string(),
                 });
             }
         }
         3 => {
-            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
-            let current = value["current"].as_u64().unwrap_or(0) as usize;
-            let total = value["total"].as_u64().unwrap_or(0) as usize;
-            let name = value["name"].as_str().unwrap_or("").to_string();
+            let percent = value.percent.unwrap_or(0).min(100) as u8;
+            let current = value.current.unwrap_or(0) as usize;
+            let total = value.total.unwrap_or(0) as usize;
+            let name = value.name.as_deref().unwrap_or("").to_string();
             sink.emit(&Event::InstallProgress {
                 percent,
                 current,
@@ -933,10 +933,10 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
             });
         }
         4 => {
-            let percent = value["percent"].as_u64().unwrap_or(0).min(100) as u8;
-            let current = value["current"].as_u64().unwrap_or(0) as usize;
-            let total = value["total"].as_u64().unwrap_or(0) as usize;
-            let name = value["name"].as_str().unwrap_or("").to_string();
+            let percent = value.percent.unwrap_or(0).min(100) as u8;
+            let current = value.current.unwrap_or(0) as usize;
+            let total = value.total.unwrap_or(0) as usize;
+            let name = value.name.as_deref().unwrap_or("").to_string();
             sink.emit(&Event::RemoveProgress {
                 percent,
                 current,
@@ -946,6 +946,22 @@ unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdat
         }
         _ => {}
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ProgressPayload<'a> {
+    #[serde(default)]
+    percent: Option<u64>,
+    #[serde(default)]
+    received: Option<u64>,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default, borrow)]
+    file: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    current: Option<u64>,
+    #[serde(default, borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
 }
 
 fn cstring_vec(values: &[String]) -> Result<(Vec<CString>, Vec<*const c_char>)> {

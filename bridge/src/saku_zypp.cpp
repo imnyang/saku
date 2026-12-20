@@ -186,11 +186,16 @@ struct KeyRingReceiver : public zypp::callback::ReceiveReport<zypp::KeyRingRepor
 struct PreloadReceiver
     : public zypp::callback::ReceiveReport<zypp::media::CommitPreloadReport> {
     ProgressBridge* bridge = nullptr;
+    int last_value = -1;
 
     bool progress(int value, const UserData& data) override {
         if (bridge == nullptr) {
             return true;
         }
+        if (value == last_value) {
+            return true;
+        }
+        last_value = value;
         double received = 0;
         double total = 0;
         double speed = -1;
@@ -239,6 +244,7 @@ struct PreloadReceiver
         if (bridge == nullptr) {
             return;
         }
+        last_value = -1;
         std::ostringstream out;
         out << "{\"file\":" << json_escape(downloadName(localfile, data)) << "}";
         bridge->emit(5, out.str());
@@ -278,30 +284,38 @@ struct InstallReceiver
         }
         bridge->install_current++;
         current_name = resolvableName(resolvable);
-        emit(3, 0);
+        emit(3, 0, true);
     }
 
     bool progress(int value, zypp::Resolvable::constPtr resolvable) override {
-        if (!resolvableName(resolvable).empty()) {
-            current_name = resolvableName(resolvable);
+        const std::string name = resolvableName(resolvable);
+        if (!name.empty()) {
+            current_name = name;
         }
-        emit(3, value < 0 ? 0 : static_cast<unsigned>(value));
+        emit(3, value < 0 ? 0 : static_cast<unsigned>(value), false);
         return true;
     }
 
     void finish(zypp::Resolvable::constPtr resolvable, Error,
                 const std::string&, RpmLevel) override {
-        if (!resolvableName(resolvable).empty()) {
-            current_name = resolvableName(resolvable);
+        const std::string name = resolvableName(resolvable);
+        if (!name.empty()) {
+            current_name = name;
         }
-        emit(3, 100);
+        emit(3, 100, true);
     }
 
 private:
-    void emit(int kind, unsigned percent) {
+    unsigned last_percent = 101;
+
+    void emit(int kind, unsigned percent, bool force) {
         if (bridge == nullptr) {
             return;
         }
+        if (!force && percent == last_percent) {
+            return;
+        }
+        last_percent = percent;
         std::ostringstream out;
         out << "{\"percent\":" << percent
             << ",\"current\":" << bridge->install_current
@@ -323,30 +337,39 @@ struct RemoveReceiver
         }
         bridge->remove_current++;
         current_name = resolvableName(resolvable);
-        emit(4, 0);
+        last_percent = 101;
+        emit(4, 0, true);
     }
 
     bool progress(int value, zypp::Resolvable::constPtr resolvable) override {
-        if (!resolvableName(resolvable).empty()) {
-            current_name = resolvableName(resolvable);
+        const std::string name = resolvableName(resolvable);
+        if (!name.empty()) {
+            current_name = name;
         }
-        emit(4, value < 0 ? 0 : static_cast<unsigned>(value));
+        emit(4, value < 0 ? 0 : static_cast<unsigned>(value), false);
         return true;
     }
 
     void finish(zypp::Resolvable::constPtr resolvable, Error,
                 const std::string&) override {
-        if (!resolvableName(resolvable).empty()) {
-            current_name = resolvableName(resolvable);
+        const std::string name = resolvableName(resolvable);
+        if (!name.empty()) {
+            current_name = name;
         }
-        emit(4, 100);
+        emit(4, 100, true);
     }
 
 private:
-    void emit(int kind, unsigned percent) {
+    unsigned last_percent = 101;
+
+    void emit(int kind, unsigned percent, bool force) {
         if (bridge == nullptr) {
             return;
         }
+        if (!force && percent == last_percent) {
+            return;
+        }
+        last_percent = percent;
         std::ostringstream out;
         out << "{\"percent\":" << percent
             << ",\"current\":" << bridge->remove_current

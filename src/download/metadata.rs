@@ -113,18 +113,30 @@ pub fn start(
     }
 }
 
-/// `cache_dir` if it is writable, after removing what an interrupted refresh
-/// left there (libzypp's lock rules out a concurrent one).
+/// `cache_dir` if it is writable. Stale staging directories left behind by an
+/// interrupted refresh are removed, but only when old enough that a concurrent
+/// refresh could not still be using them.
 fn staging_root(cache_dir: &Path) -> PathBuf {
     if std::fs::create_dir_all(cache_dir).is_err() || tempfile::tempfile_in(cache_dir).is_err() {
         return std::env::temp_dir();
     }
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
     for entry in std::fs::read_dir(cache_dir).into_iter().flatten().flatten() {
-        if entry
+        if !entry
             .file_name()
             .to_string_lossy()
             .starts_with(STAGING_PREFIX)
         {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_AFTER);
+        if stale {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

@@ -258,31 +258,55 @@ fn resolve_packages(processes: &mut [ProcessInfo], root: &Path) {
 
 /// Resolve file paths to package names using the target root's RPM database.
 /// Failures (missing `rpm`, no database, unowned path) simply yield no owner.
+///
+/// Paths are queried in batches because starting `rpm` once per deleted file
+/// dominates the runtime of `saku ps`. A batch whose output cannot be mapped
+/// one-to-one (for example because one path is unowned) is split recursively.
 fn rpm_owners(root: &Path, paths: &[String]) -> HashMap<String, String> {
     let mut owners = HashMap::new();
-    for path in paths {
-        let mut command = Command::new("rpm");
-        if root != Path::new("/") {
-            command.arg("--root").arg(root);
-        }
-        command
-            .args(["-qf", "--qf", "%{NAME}\n", "--"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let Ok(output) = command.output() else {
+    for chunk in paths.chunks(256) {
+        if !collect_rpm_owners(root, chunk, &mut owners) {
             break;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(name) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
-            owners.insert(path.clone(), name.to_string());
         }
     }
     owners
+}
+
+/// Returns false only when `rpm` could not be spawned at all.
+fn collect_rpm_owners(root: &Path, paths: &[String], owners: &mut HashMap<String, String>) -> bool {
+    let mut command = Command::new("rpm");
+    if root != Path::new("/") {
+        command.arg("--root").arg(root);
+    }
+    command
+        .args(["-qf", "--qf", "%{NAME}\n", "--"])
+        .args(paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(output) = command.output() else {
+        return false;
+    };
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.len() == paths.len() {
+            for (path, name) in paths.iter().zip(lines) {
+                owners.insert(path.clone(), name.to_string());
+            }
+            return true;
+        }
+    }
+    if paths.len() <= 1 {
+        return true;
+    }
+    let middle = paths.len() / 2;
+    collect_rpm_owners(root, &paths[..middle], owners)
+        && collect_rpm_owners(root, &paths[middle..], owners)
 }
 
 #[cfg(test)]

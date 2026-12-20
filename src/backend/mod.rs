@@ -332,6 +332,45 @@ pub struct PlanAction {
     pub requested: bool,
 }
 
+/// A license agreement that packages in a transaction require (or offer for
+/// information) before they can be installed. Packages with identical license
+/// text are grouped together, matching zypper's confirmation prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LicenseAgreement {
+    pub text: String,
+    #[serde(default)]
+    pub packages: Vec<LicensePackage>,
+}
+
+/// One package covered by a [`LicenseAgreement`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LicensePackage {
+    pub name: String,
+    #[serde(default)]
+    pub kind: PackageKind,
+    /// True for product licenses, which are accepted separately by
+    /// `--auto-agree-with-product-licenses`.
+    #[serde(default)]
+    pub product: bool,
+    /// False when the license only needs to be shown (e.g. an informational
+    /// product license), not explicitly accepted.
+    #[serde(default)]
+    pub requires_acceptance: bool,
+    /// Human-readable name (products use their summary); falls back to `name`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+}
+
+impl LicensePackage {
+    pub fn label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.name
+        } else {
+            &self.display_name
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionPlan {
     pub id: String,
@@ -340,6 +379,8 @@ pub struct TransactionPlan {
     pub install_bytes: i64,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub licenses: Vec<LicenseAgreement>,
 }
 
 impl TransactionPlan {

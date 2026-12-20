@@ -9,6 +9,16 @@ fn saku(args: &[&str]) -> Value {
     run_saku(args, None)
 }
 
+fn run_saku_raw(args: &[&str], state: Option<&Path>) -> std::process::Output {
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command.args(args).env("SAKU_REPOS_DIR", repos_dir);
+    if let Some(state) = state {
+        command.env("SAKU_MOCK_STATE", state);
+    }
+    command.output().expect("failed to run saku")
+}
+
 fn run_saku(args: &[&str], state: Option<&Path>) -> Value {
     let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
     let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
@@ -446,6 +456,113 @@ fn download_only_does_not_change_installed_state() {
     assert_eq!(after, before);
 
     let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn license_dry_run_exposes_agreement_text() {
+    let value = saku(&["--json", "install", "license-demo", "--dry-run"]);
+
+    assert_eq!(value["dry_run"], true);
+    assert!(value["result"].is_null());
+    let licenses = value["plan"]["licenses"]
+        .as_array()
+        .expect("licenses array");
+    assert_eq!(licenses.len(), 1);
+    assert!(
+        licenses[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Demo License Agreement")
+    );
+    assert_eq!(licenses[0]["packages"][0]["name"], "license-demo");
+    assert_eq!(licenses[0]["packages"][0]["requires_acceptance"], true);
+}
+
+#[test]
+fn license_requires_explicit_auto_agree_flag() {
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-license-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+
+    // --yes must not auto-accept licenses.
+    let output = run_saku_raw(
+        &["--json", "install", "license-demo", "--yes"],
+        Some(&state),
+    );
+    assert!(!output.status.success(), "--yes must not accept a license");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Demo License Agreement"), "stderr: {stderr}");
+    assert!(stderr.contains("license-demo"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--auto-agree-with-licenses"),
+        "stderr: {stderr}"
+    );
+
+    // A rejected transaction must not have installed anything.
+    let installed = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(!installed.contains(&"license-demo".to_string()));
+
+    // Product licenses only do not cover package licenses.
+    let output = run_saku_raw(
+        &[
+            "--json",
+            "install",
+            "license-demo",
+            "--yes",
+            "--auto-agree-with-product-licenses",
+        ],
+        Some(&state),
+    );
+    assert!(
+        !output.status.success(),
+        "--auto-agree-with-product-licenses must not accept a package license"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--auto-agree-with-licenses"),
+        "stderr: {stderr}"
+    );
+
+    // The explicit license flag accepts the agreement (global flag position).
+    let value = run_saku(
+        &[
+            "--json",
+            "--auto-agree-with-licenses",
+            "install",
+            "license-demo",
+            "--yes",
+        ],
+        Some(&state),
+    );
+    assert_eq!(value["result"]["actions"], 1);
+    let installed = installed_names(&run_saku(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(installed.contains(&"license-demo".to_string()));
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn license_blocks_non_interactive_text_mode_without_flag() {
+    let output = run_saku_raw(&["install", "license-demo", "--yes"], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("license"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--auto-agree-with-licenses"),
+        "stderr: {stderr}"
+    );
 }
 
 fn installed_names(value: &Value) -> Vec<String> {

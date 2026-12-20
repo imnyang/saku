@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, Package, PackageFilter, PackageKind, PlanAction,
-    PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport, Repo, RepoRefresh,
-    TransactionPlan,
+    DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, Package, PackageFilter,
+    PackageKind, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport, Repo,
+    RepoRefresh, TransactionPlan,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -413,6 +413,34 @@ impl Backend for MockBackend {
             })
             .sum();
 
+        let mut licenses: Vec<LicenseAgreement> = Vec::new();
+        for action in &actions {
+            if action.kind == PlanActionKind::Remove {
+                continue;
+            }
+            let Some(text) = license_for(&action.name) else {
+                continue;
+            };
+            let package = LicensePackage {
+                name: action.name.clone(),
+                kind: PackageKind::Package,
+                product: false,
+                requires_acceptance: true,
+                display_name: action.name.clone(),
+            };
+            if let Some(agreement) = licenses
+                .iter_mut()
+                .find(|agreement| agreement.text == text)
+            {
+                agreement.packages.push(package);
+            } else {
+                licenses.push(LicenseAgreement {
+                    text: text.to_string(),
+                    packages: vec![package],
+                });
+            }
+        }
+
         let plan = TransactionPlan {
             id: id.clone(),
             actions,
@@ -421,6 +449,7 @@ impl Backend for MockBackend {
             download_bytes,
             install_bytes,
             warnings,
+            licenses,
         };
         state.plans.insert(id, plan.clone());
         Ok(plan)
@@ -530,6 +559,17 @@ fn has_update(package: &Package) -> bool {
 
 fn resolve_installed<'a>(installed: &'a BTreeMap<String, String>, spec: &str) -> Option<&'a str> {
     installed.get_key_value(spec).map(|(name, _)| name.as_str())
+}
+
+fn license_for(name: &str) -> Option<&'static str> {
+    match name {
+        "license-demo" => Some(
+            "Demo License Agreement\n\n\
+             This mock package demonstrates third-party license acceptance.\n\
+             By installing it you agree to the terms of this demo license.",
+        ),
+        _ => None,
+    }
 }
 
 fn action_for(
@@ -656,6 +696,14 @@ fn seed() -> (Vec<Repo>, Vec<Package>, BTreeMap<String, String>) {
             "x86_64",
             "repo-oss",
             "Development files for libzypp",
+            PackageKind::Package,
+        ),
+        pkg(
+            "license-demo",
+            "1.0-1.1",
+            "noarch",
+            "repo-oss",
+            "Demo package requiring a license agreement",
             PackageKind::Package,
         ),
         pkg(

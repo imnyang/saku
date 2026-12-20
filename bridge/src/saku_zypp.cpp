@@ -1045,12 +1045,18 @@ bool refresh_from_staging(saku_ctx& ctx, zypp::RepoManager& manager,
     }
 }
 
+/// libzypp's current ZYppCommitPolicy has no license auto-agreement switch;
+/// zypper itself confirms licenses before committing by inspecting the pool.
+/// Collect Solvable::licenseToConfirm()/needToAcceptLicense() for the resolved
+/// transaction so the frontend can display and confirm them before any
+/// download or commit happens.
 std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
                       const std::string& plan_id,
                       const std::set<std::string>& requested_names,
                       const std::vector<std::string>& warnings) {
     unsigned long download_bytes = 0;
     long long install_bytes = 0;
+    std::vector<std::pair<std::string, std::vector<std::string>>> licenses;
 
     std::ostringstream out;
     out << "{\"id\":" << json_escape(plan_id) << ",\"actions\":[";
@@ -1122,6 +1128,78 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
             } else {
                 kind = "install";
             }
+
+            if (solv) {
+                try {
+                    const std::string license = solv.licenseToConfirm();
+                    if (!license.empty()) {
+                        bool differs = true;
+                        if (selectable && selectable->hasInstalledObj()) {
+                            differs = false;
+                            for (const auto& installed : selectable->installed()) {
+                                std::string old_license;
+                                try {
+                                    old_license =
+                                        installed.satSolvable().licenseToConfirm();
+                                } catch (...) {
+                                }
+                                if (old_license != license) {
+                                    differs = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (differs) {
+                            const bool product = solv.isKind(zypp::ResKind::product);
+                            std::string kind_name = "package";
+                            if (product) {
+                                kind_name = "product";
+                            } else if (solv.isKind(zypp::ResKind::patch)) {
+                                kind_name = "patch";
+                            } else if (solv.isKind(zypp::ResKind::pattern)) {
+                                kind_name = "pattern";
+                            }
+                            bool requires_acceptance = true;
+                            try {
+                                requires_acceptance = solv.needToAcceptLicense();
+                            } catch (...) {
+                            }
+                            std::string display_name = solv.name();
+                            if (product) {
+                                try {
+                                    const std::string summary = solv.summary();
+                                    if (!summary.empty()) {
+                                        display_name = summary;
+                                    }
+                                } catch (...) {
+                                }
+                            }
+                            std::ostringstream subject;
+                            subject << "{\"name\":" << json_escape(solv.name())
+                                    << ",\"kind\":" << json_escape(kind_name)
+                                    << ",\"product\":" << json_bool(product)
+                                    << ",\"requires_acceptance\":"
+                                    << json_bool(requires_acceptance)
+                                    << ",\"display_name\":"
+                                    << json_escape(display_name) << "}";
+                            auto entry = std::find_if(
+                                licenses.begin(), licenses.end(),
+                                [&](const std::pair<std::string,
+                                                    std::vector<std::string>>& item) {
+                                    return item.first == license;
+                                });
+                            if (entry == licenses.end()) {
+                                licenses.emplace_back(
+                                    license,
+                                    std::vector<std::string>{subject.str()});
+                            } else {
+                                entry->second.push_back(subject.str());
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+            }
         }
 
         if (!first) {
@@ -1158,6 +1236,21 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
             out << ',';
         }
         out << json_escape(warnings[i]);
+    }
+    out << "],\"licenses\":[";
+    for (size_t i = 0; i < licenses.size(); ++i) {
+        if (i > 0) {
+            out << ',';
+        }
+        out << "{\"text\":" << json_escape(licenses[i].first)
+            << ",\"packages\":[";
+        for (size_t j = 0; j < licenses[i].second.size(); ++j) {
+            if (j > 0) {
+                out << ',';
+            }
+            out << licenses[i].second[j];
+        }
+        out << "]}";
     }
     out << "]}";
 

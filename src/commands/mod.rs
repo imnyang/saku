@@ -115,6 +115,8 @@ pub fn dispatch(
     command: Command,
     out: &mut Printer,
     no_refresh: bool,
+    auto_agree_with_licenses: bool,
+    auto_agree_with_product_licenses: bool,
 ) -> Result<()> {
     if backend.name() == "mock"
         && !matches!(
@@ -282,6 +284,8 @@ pub fn dispatch(
                     download_mode,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }
@@ -321,6 +325,8 @@ pub fn dispatch(
                     download_mode: DownloadMode::Default,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }
@@ -355,6 +361,8 @@ pub fn dispatch(
                     download_mode,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }
@@ -387,6 +395,8 @@ pub fn dispatch(
                     download_mode,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }
@@ -419,6 +429,8 @@ pub fn dispatch(
                     download_mode,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }
@@ -499,6 +511,8 @@ struct ApplyOptions {
     download_mode: DownloadMode,
     yes: bool,
     no_refresh: bool,
+    auto_agree_with_licenses: bool,
+    auto_agree_with_product_licenses: bool,
 }
 
 fn apply(
@@ -513,6 +527,8 @@ fn apply(
         download_mode,
         yes,
         no_refresh,
+        auto_agree_with_licenses,
+        auto_agree_with_product_licenses,
     } = options;
     if !no_refresh
         && matches!(
@@ -550,6 +566,12 @@ fn apply(
             return Ok(());
         }
 
+        out.confirm_licenses(
+            &plan.licenses,
+            auto_agree_with_licenses,
+            auto_agree_with_product_licenses,
+        )?;
+
         if !yes && !download_only {
             return Err(Error::Backend(
                 "refusing to commit in --json mode without --yes".into(),
@@ -583,7 +605,32 @@ fn apply(
         return Ok(());
     }
 
+    // Non-interactive runs check licenses before the plan prompt so they fail
+    // with a clear license error rather than a generic missing --yes error.
+    let interactive = std::io::stdin().is_terminal();
+    if !interactive
+        && !out.confirm_licenses(
+            &plan.licenses,
+            auto_agree_with_licenses,
+            auto_agree_with_product_licenses,
+        )?
+    {
+        out.note("Aborted.");
+        return Ok(());
+    }
+
     if !download_only && !yes && !out.confirm_plan(&plan)? {
+        out.note("Aborted.");
+        return Ok(());
+    }
+
+    if interactive
+        && !out.confirm_licenses(
+            &plan.licenses,
+            auto_agree_with_licenses,
+            auto_agree_with_product_licenses,
+        )?
+    {
         out.note("Aborted.");
         return Ok(());
     }

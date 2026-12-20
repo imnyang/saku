@@ -31,4 +31,3 @@ A small C++ library that lets saku call libzypp through a C ABI.
 ## Missing
 
 - A prompt for unknown signing keys. They are trusted and imported automatically.
-- Showing package licenses for confirmation.

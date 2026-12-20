@@ -132,6 +132,10 @@ rest.
 - Unknown repository and package signing keys are not trusted silently: `saku` asks whether to
   reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to
   trust and import new keys automatically in scripts.
+- Packages and products with license agreements are shown before downloading or committing, and
+  `saku` asks for acceptance. `--yes` does not accept licenses; pass `--auto-agree-with-licenses`
+  for packages and products (or `--auto-agree-with-product-licenses` for products only) in
+  unattended mode.
 - The transaction plan does not list packages that disappear because another package replaces them.
 - `--repo` hides all other repositories from queries, refreshes and the resolver. `--from`
   restricts install/reinstall candidates and `dup` upgrades, while other repositories still

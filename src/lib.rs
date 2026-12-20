@@ -75,5 +75,12 @@ pub fn run(cli: Cli) -> Result<()> {
         printer.note(format!("backend: {}", backend.name()));
     }
 
-    commands::dispatch(backend.as_ref(), cli.command, &mut printer, cli.no_refresh)
+    commands::dispatch(
+        backend.as_ref(),
+        cli.command,
+        &mut printer,
+        cli.no_refresh,
+        cli.auto_agree_with_licenses,
+        cli.auto_agree_with_product_licenses,
+    )
 }

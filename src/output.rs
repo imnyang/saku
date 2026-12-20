@@ -6,8 +6,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::backend::{
-    CleanReport, CommitReport, Event, EventSink, KeyTrust, Package, PlanAction, PlanActionKind,
-    RefreshReport, Repo, RepoRefresh, ResolverProblem, SigningKey, TransactionPlan,
+    CleanReport, CommitReport, Event, EventSink, KeyTrust, LicenseAgreement, LicensePackage,
+    Package, PackageKind, PlanAction, PlanActionKind, RefreshReport, Repo, RepoRefresh,
+    ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::error::{Error, Result};
 
@@ -940,6 +941,107 @@ impl Printer {
         }
     }
 
+    /// Show the license agreements required by a transaction and ask for
+    /// acceptance. Returns `Ok(false)` when the user declines interactively.
+    ///
+    /// Non-interactive and JSON invocations fail unless the matching
+    /// `--auto-agree-with-*` option accepts every agreement that needs
+    /// acceptance. `--yes` deliberately does not bypass this.
+    pub fn confirm_licenses(
+        &mut self,
+        licenses: &[LicenseAgreement],
+        auto_agree_with_licenses: bool,
+        auto_agree_with_product_licenses: bool,
+    ) -> Result<bool> {
+        let interactive = !self.json && io::stdin().is_terminal();
+
+        for agreement in licenses {
+            let mut shown: Vec<&LicensePackage> = Vec::new();
+            let mut pending: Vec<&LicensePackage> = Vec::new();
+            for package in &agreement.packages {
+                if package.requires_acceptance
+                    && license_auto_agreed(
+                        package,
+                        auto_agree_with_licenses,
+                        auto_agree_with_product_licenses,
+                    )
+                {
+                    self.note(format!(
+                        "Automatically agreeing with {} {} license.",
+                        package.label(),
+                        package.kind
+                    ));
+                    continue;
+                }
+                shown.push(package);
+                if package.requires_acceptance {
+                    pending.push(package);
+                }
+            }
+            if shown.is_empty() {
+                continue;
+            }
+
+            let mut text = String::new();
+            for package in &shown {
+                if package.requires_acceptance {
+                    let kind = if package.kind == PackageKind::Package {
+                        String::new()
+                    } else {
+                        format!(" ({})", package.kind)
+                    };
+                    text.push_str(&format!(
+                        "In order to install '{}'{} you must agree to the terms of the following license agreement:\n",
+                        package.label(),
+                        kind
+                    ));
+                }
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&agreement.text);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+
+            if self.json {
+                eprint!("{text}");
+            } else {
+                println!();
+                print!("{text}");
+            }
+
+            if pending.is_empty() {
+                continue;
+            }
+
+            let names = pending
+                .iter()
+                .map(|package| format!("'{}'", package.label()))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            if !interactive {
+                return Err(Error::Backend(format!(
+                    "license agreement required for {names}; run interactively or pass \
+                     --auto-agree-with-licenses (or --auto-agree-with-product-licenses for products)"
+                )));
+            }
+
+            let prompt = format!(
+                "Do you agree with the terms of the license agreement for {names}? [y/N] "
+            );
+            if !self.confirm(&prompt)? {
+                self.note(format!(
+                    "Aborting installation due to user disagreement with {names} license."
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Ask the user to reject, temporarily trust, or always trust a new
     /// signing key. Prompts go to stderr so `--json` stdout stays clean.
     pub fn prompt_key_trust(&self, key: &SigningKey) -> KeyTrust {
@@ -1224,6 +1326,16 @@ impl EventSink for Printer {
             }
         }
     }
+}
+
+fn license_auto_agreed(
+    package: &LicensePackage,
+    auto_agree_with_licenses: bool,
+    auto_agree_with_product_licenses: bool,
+) -> bool {
+    auto_agree_with_licenses
+        || (auto_agree_with_product_licenses
+            && (package.product || package.kind == PackageKind::Product))
 }
 
 fn parse_key_choice(input: &str, allow_temporary: bool) -> Option<KeyTrust> {
@@ -1711,6 +1823,7 @@ mod tests {
             download_bytes: 0,
             install_bytes: 0,
             warnings: Vec::new(),
+            licenses: Vec::new(),
         }
     }
 
@@ -1727,6 +1840,31 @@ mod tests {
         let lines = printer.inline_plan_lines(&plan, &summary, &[true]);
         assert!(!lines.iter().any(|line| line.plain.contains("more")));
         assert!(lines.iter().any(|line| line.plain.contains("dep14")));
+    }
+
+    #[test]
+    fn auto_agrees_with_licenses_only_when_requested() {
+        let package = LicensePackage {
+            name: "demo".to_string(),
+            kind: PackageKind::Package,
+            product: false,
+            requires_acceptance: true,
+            display_name: String::new(),
+        };
+        assert!(!license_auto_agreed(&package, false, false));
+        assert!(license_auto_agreed(&package, true, false));
+        assert!(!license_auto_agreed(&package, false, true));
+
+        let product = LicensePackage {
+            name: "openSUSE".to_string(),
+            kind: PackageKind::Product,
+            product: true,
+            requires_acceptance: true,
+            display_name: "openSUSE Tumbleweed".to_string(),
+        };
+        assert!(license_auto_agreed(&product, false, true));
+        assert!(license_auto_agreed(&product, true, false));
+        assert!(!license_auto_agreed(&product, false, false));
     }
 
     #[test]

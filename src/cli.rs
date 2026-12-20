@@ -45,6 +45,14 @@ pub struct Cli {
     #[arg(long = "no-refresh", global = true)]
     pub no_refresh: bool,
 
+    /// Automatically accept third-party package license agreements
+    #[arg(short = 'l', long = "auto-agree-with-licenses", global = true)]
+    pub auto_agree_with_licenses: bool,
+
+    /// Automatically accept product license agreements (not package licenses)
+    #[arg(long = "auto-agree-with-product-licenses", global = true)]
+    pub auto_agree_with_product_licenses: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }

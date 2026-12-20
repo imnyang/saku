@@ -1752,6 +1752,10 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
                             char** error_out) {
     return guarded(error_out, [&]() {
         const auto start = Clock::now();
+        // Initialize the target first so trusted keys already in the rpm
+        // database are loaded into libzypp's trusted keyring before signature
+        // verification asks about a repository key.
+        ensure_target(*ctx);
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = *ctx->repo_manager;
         const zypp::RepoInfo repo = refresh_targets(*ctx, &alias, 1).front();

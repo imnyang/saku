@@ -8,8 +8,9 @@ use serde::de::DeserializeOwned;
 use crate::backend::refresh::{self, RepoImporter};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, KeyTrust, Package, PackageFilter, PackageKind, PlanActionGroup,
-    PlanRequest, RefreshReport, Repo, ResolverProblem, SigningKey, TransactionPlan,
+    DownloadMode, Event, EventSink, KeyTrust, Package, PackageFilter, PackageKind, Patch,
+    PlanActionGroup, PlanRequest, RefreshReport, Repo, ResolverProblem, SigningKey,
+    TransactionPlan,
 };
 use crate::config::Config;
 use crate::download::metadata::RepoSet;
@@ -121,6 +122,7 @@ unsafe extern "C" {
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn saku_patches(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
 
     fn saku_resolve(
         ctx: *mut SakuCtx,
@@ -413,6 +415,16 @@ impl Backend for ZyppBackend {
         Ok(response.packages)
     }
 
+    fn patches(&self) -> Result<Vec<Patch>> {
+        #[derive(serde::Deserialize)]
+        struct Patches {
+            patches: Vec<Patch>,
+        }
+
+        let response: Patches = self.call_no_arg(saku_patches)?;
+        Ok(response.patches)
+    }
+
     fn resolve(
         &self,
         request: &PlanRequest,
@@ -423,6 +435,7 @@ impl Backend for ZyppBackend {
             PlanActionGroup::Remove => "remove",
             PlanActionGroup::Update => "update",
             PlanActionGroup::Dup => "dup",
+            PlanActionGroup::Patch => "patch",
         };
         let action = cstring(action)?;
         let kind = cstring(request.kind.as_str())?;

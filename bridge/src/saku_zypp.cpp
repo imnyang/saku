@@ -760,13 +760,13 @@ void add_lock_conflict(zypp::Resolver& resolver, const zypp::PoolItem& item) {
     resolver.addConflict(cap);
 }
 
-std::string packages_json(std::vector<PackageEntry> entries) {
+std::string entries_json(const char* key, std::vector<PackageEntry> entries) {
     std::sort(entries.begin(), entries.end(), [](const PackageEntry& lhs, const PackageEntry& rhs) {
         return lhs.first < rhs.first;
     });
 
     std::ostringstream out;
-    out << "{\"packages\":[";
+    out << "{\"" << key << "\":[";
     bool first = true;
     for (const auto& entry : entries) {
         if (!first) {
@@ -777,6 +777,14 @@ std::string packages_json(std::vector<PackageEntry> entries) {
     }
     out << "]}";
     return out.str();
+}
+
+std::string packages_json(std::vector<PackageEntry> entries) {
+    return entries_json("packages", std::move(entries));
+}
+
+std::string patches_json(std::vector<PackageEntry> entries) {
+    return entries_json("patches", std::move(entries));
 }
 
 void ensure_target(saku_ctx& ctx) {
@@ -1540,6 +1548,68 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                                 problem_callback, problem_userdata)) {
             throw_resolution_failure(*resolver);
         }
+    } else if (action == "patch") {
+        if (specs.empty()) {
+            // Apply every needed patch, like `zypper patch`. Optional patches
+            // are skipped unless requested explicitly.
+            const zypp::ResPoolProxy& proxy = zypp::ResPool::instance().proxy();
+            for (auto it = proxy.byKindBegin(zypp::ResKind::patch);
+                 it != proxy.byKindEnd(zypp::ResKind::patch); ++it) {
+                const zypp::ui::Selectable::constPtr selectable = *it;
+                if (!selectable || !selectable->isNeeded()) {
+                    continue;
+                }
+                zypp::PoolItem candidate = selectable->candidateObj();
+                if (!candidate) {
+                    continue;
+                }
+                try {
+                    zypp::Patch::constPtr patch =
+                        zypp::asKind<zypp::Patch>(candidate.satSolvable());
+                    if (patch && patch->categoryEnum() == zypp::Patch::CAT_OPTIONAL) {
+                        continue;
+                    }
+                } catch (...) {
+                }
+                zypp::ui::Selectable::Ptr mutable_selectable =
+                    zypp::ui::Selectable::get(candidate);
+                if (!mutable_selectable) {
+                    continue;
+                }
+                mark_requested(requested_names, mutable_selectable);
+                if (mutable_selectable->hasLocks()) {
+                    add_lock_require(*resolver, candidate);
+                    continue;
+                }
+                mutable_selectable->setOnSystem(candidate, zypp::ResStatus::USER);
+            }
+        } else {
+            for (const auto& spec : specs) {
+                zypp::ui::Selectable::Ptr selectable =
+                    find_selectable(spec, false, zypp::ResKind::patch);
+                if (!selectable) {
+                    throw zypp::Exception("patch not found: " + spec);
+                }
+                mark_requested(requested_names, selectable);
+                if (selectable->isSatisfied()) {
+                    warnings.push_back("patch '" + spec + "' is already applied");
+                    continue;
+                }
+                zypp::PoolItem candidate = selectable->candidateObj();
+                if (!candidate) {
+                    throw zypp::Exception("patch has no installable candidate: " + spec);
+                }
+                if (selectable->hasLocks()) {
+                    add_lock_require(*resolver, candidate);
+                    continue;
+                }
+                selectable->setOnSystem(candidate, zypp::ResStatus::USER);
+            }
+        }
+        if (!solve_with_prompts(*resolver, [&]() { return resolver->resolvePool(); },
+                                problem_callback, problem_userdata)) {
+            throw_resolution_failure(*resolver);
+        }
     } else if (action == "remove") {
         // zypper forces resolution for remove by default: if removing a
         // package would break its dependents, remove those as well instead of
@@ -2003,6 +2073,83 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             }
         }
         return packages_json(std::move(entries));
+    });
+}
+
+char* saku_patches(saku_ctx* ctx, char** error_out) {
+    return guarded(error_out, [&]() {
+        load_repository_pool(*ctx);
+
+        std::vector<PackageEntry> entries;
+        const zypp::ResPoolProxy& proxy = zypp::ResPool::instance().proxy();
+        const std::set<std::string>* repos = repo_filter_for(*ctx);
+        for (auto it = proxy.byKindBegin(zypp::ResKind::patch);
+             it != proxy.byKindEnd(zypp::ResKind::patch); ++it) {
+            const zypp::ui::Selectable::constPtr selectable = *it;
+            if (!selectable) {
+                continue;
+            }
+            zypp::PoolItem selected = selectable->candidateObj();
+            if (!selected) {
+                selected = selectable->installedObj();
+            }
+            if (!selected) {
+                continue;
+            }
+            const std::string repo = safe_repo_alias(selected.satSolvable());
+            if (repos != nullptr && repos->find(repo) == repos->end()) {
+                continue;
+            }
+
+            std::string category;
+            std::string severity;
+            std::string summary;
+            bool reboot_required = false;
+            try {
+                zypp::Patch::constPtr patch =
+                    zypp::asKind<zypp::Patch>(selected.satSolvable());
+                if (patch) {
+                    category = patch->category();
+                    severity = patch->severity();
+                    reboot_required = patch->rebootSuggested();
+                }
+            } catch (...) {
+            }
+            try {
+                summary = selected->lookupStrAttribute(zypp::sat::SolvAttr::summary);
+            } catch (...) {
+            }
+
+            const bool installed = selectable->installedObj() ? true : false;
+            const bool needed = selectable->isBroken() || selectable->isNeeded();
+            std::string status;
+            if (selectable->isUnwanted()) {
+                status = "unwanted";
+            } else if (selectable->isBroken()) {
+                status = "needed";
+            } else if (selectable->isSatisfied()) {
+                status = "applied";
+            } else if (!selectable->isRelevant()) {
+                status = "not-needed";
+            } else {
+                status = "undetermined";
+            }
+
+            std::ostringstream out;
+            out << "{\"name\":" << json_escape(selectable->name())
+                << ",\"version\":" << json_escape(selected->edition().asString())
+                << ",\"arch\":" << json_escape(selected->arch().asString())
+                << ",\"repo\":" << json_escape(repo)
+                << ",\"category\":" << json_escape(category)
+                << ",\"severity\":" << json_escape(severity)
+                << ",\"status\":" << json_escape(status)
+                << ",\"needed\":" << json_bool(needed)
+                << ",\"installed\":" << json_bool(installed)
+                << ",\"reboot_required\":" << json_bool(reboot_required)
+                << ",\"summary\":" << json_escape(summary) << "}";
+            entries.emplace_back(selectable->name(), out.str());
+        }
+        return patches_json(std::move(entries));
     });
 }
 

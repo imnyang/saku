@@ -565,6 +565,75 @@ fn license_blocks_non_interactive_text_mode_without_flag() {
     );
 }
 
+#[test]
+fn list_patches_shows_needed_and_all() {
+    let value = saku(&["--json", "list-patches"]);
+    let patches = value["patches"].as_array().expect("patches array");
+    assert!(!patches.is_empty());
+    assert!(patches.iter().all(|patch| patch["needed"] == true));
+    assert!(patches.iter().all(|patch| patch["status"] == "needed"));
+
+    let security = patches
+        .iter()
+        .find(|patch| patch["name"] == "openSUSE-2026-1")
+        .expect("security patch listed");
+    assert_eq!(security["category"], "security");
+    assert_eq!(security["severity"], "critical");
+    assert_eq!(security["reboot_required"], true);
+
+    let all = saku(&["--json", "lp", "--all"]);
+    let all_patches = all["patches"].as_array().expect("patches array");
+    assert!(all_patches.len() > patches.len());
+    assert!(
+        all_patches
+            .iter()
+            .any(|patch| patch["name"] == "openSUSE-2025-99" && patch["status"] == "applied")
+    );
+}
+
+#[test]
+fn patch_applies_needed_patches_and_reports_reboot() {
+    let state = std::env::temp_dir().join(format!(
+        "saku-mock-patch-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&state);
+
+    let dry = run_saku(&["--json", "patch", "--dry-run"], Some(&state));
+    assert_eq!(dry["dry_run"], true);
+    assert!(dry["result"].is_null());
+    let actions = dry["plan"]["actions"].as_array().expect("actions array");
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "openSUSE-2026-1")
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "openSUSE-2026-2")
+    );
+
+    let applied = run_saku(&["--json", "p", "--yes"], Some(&state));
+    assert_eq!(applied["result"]["reboot_required"], true);
+    assert!(
+        applied["plan"]["actions"]
+            .as_array()
+            .expect("actions array")
+            .iter()
+            .any(|action| action["name"] == "openSUSE-2026-1")
+    );
+
+    let remaining = run_saku(&["--json", "list-patches"], Some(&state));
+    assert!(remaining["patches"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_file(&state);
+}
+
 fn installed_names(value: &Value) -> Vec<String> {
     let mut names: Vec<String> = value["packages"]
         .as_array()

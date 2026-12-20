@@ -300,6 +300,38 @@ pub enum Command {
         yes: bool,
     },
 
+    /// Install needed patches
+    #[command(alias = "p")]
+    Patch {
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
+        /// Download packages but do not install them
+        #[arg(short = 'd', long = "download-only")]
+        download_only: bool,
+
+        /// Download mode: default, only, in-advance, in-heaps, as-needed
+        #[arg(long = "download-mode", value_enum, default_value_t = DownloadMode::Default)]
+        download_mode: DownloadMode,
+
+        /// Do not install recommended packages
+        #[arg(long = "no-recommends")]
+        no_recommends: bool,
+
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+
+    /// List available patches
+    #[command(alias = "lp")]
+    ListPatches {
+        /// List all patches, not only applicable ones
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
+
     /// Distribution upgrade
     Dup {
         /// Restrict the upgrade to the specified repository (repeatable)

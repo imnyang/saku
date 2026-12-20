@@ -138,6 +138,7 @@ pub trait Backend {
     fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>>;
     fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
+    fn patches(&self) -> Result<Vec<Patch>>;
 
     /// Resolve a request into a cached, commit-ready transaction plan.
     fn resolve(
@@ -245,6 +246,24 @@ pub struct PackageFilter {
     pub kind: PackageKind,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Patch {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+    pub repo: String,
+    pub category: String,
+    #[serde(default)]
+    pub severity: String,
+    /// zypper-style patch status: needed, applied, not-needed, unwanted, ...
+    pub status: String,
+    pub needed: bool,
+    pub installed: bool,
+    #[serde(default)]
+    pub reboot_required: bool,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanActionKind {
@@ -274,6 +293,7 @@ pub enum PlanActionGroup {
     Remove,
     Update,
     Dup,
+    Patch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -98,6 +98,8 @@ sudo saku install vim git
 sudo saku install ./foo.rpm
 sudo saku remove vim --clean-deps
 sudo saku dup
+sudo saku patch                  # install needed patches
+saku list-patches --all          # list applicable or all patches
 saku self-update --check         # check whether a newer release exists
 sudo saku self-update
 ```
@@ -108,6 +110,8 @@ sudo saku self-update
 | `reinstall` | `ri` | Reinstall packages |
 | `remove` | `rm` | Remove packages |
 | `update` | `up` | Update installed packages |
+| `patch` | `p` | Install needed patches |
+| `list-patches` | `lp` | List applicable patches (`--all` for every patch) |
 | `dup` | | Upgrade the distribution |
 | `search` | `se` | Search packages |
 | `info` | `if` | Show package details |
@@ -126,8 +130,8 @@ rest.
 
 ## Differences from zypper
 
-- Repositories with `autorefresh` enabled are refreshed automatically before `install`, `update`
-  and `dup`, at most once every 10 minutes. Use `--no-refresh` to skip this check. Failing
+- Repositories with `autorefresh` enabled are refreshed automatically before `install`, `update`,
+  `dup` and `patch`, at most once every 10 minutes. Use `--no-refresh` to skip this check. Failing
   repositories are reported as warnings and the command continues with cached metadata.
 - Unknown repository and package signing keys are not trusted silently: `saku` asks whether to
   reject the key, trust it temporarily, or trust and import it. Use `--gpg-auto-import-keys` to

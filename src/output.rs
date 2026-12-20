@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::backend::{
     CleanReport, CommitReport, Event, EventSink, KeyTrust, LicenseAgreement, LicensePackage,
-    Package, PackageKind, PlanAction, PlanActionKind, RefreshReport, Repo, RepoRefresh,
+    Package, PackageKind, Patch, PlanAction, PlanActionKind, RefreshReport, Repo, RepoRefresh,
     ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::error::{Error, Result};
@@ -205,6 +205,37 @@ impl Printer {
                     package.arch.clone(),
                     package.repo.clone(),
                     package.summary.clone(),
+                ]
+            })
+            .collect();
+        print_table(&headers, &rows);
+    }
+
+    pub fn patches(&self, patches: &[Patch]) {
+        if self.json {
+            self.emit_json(&json!({ "patches": patches }));
+            return;
+        }
+
+        if patches.is_empty() {
+            println!("No patches found.");
+            return;
+        }
+
+        let headers = [
+            "Repository", "Name", "Category", "Severity", "Status", "Version", "Summary",
+        ];
+        let rows: Vec<Vec<String>> = patches
+            .iter()
+            .map(|patch| {
+                vec![
+                    patch.repo.clone(),
+                    patch.name.clone(),
+                    patch.category.clone(),
+                    patch.severity.clone(),
+                    patch.status.clone(),
+                    patch.version.clone(),
+                    patch.summary.clone(),
                 ]
             })
             .collect();

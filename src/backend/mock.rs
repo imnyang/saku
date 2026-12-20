@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
     DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, Package, PackageFilter,
-    PackageKind, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport, Repo,
-    RepoRefresh, TransactionPlan,
+    PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, RefreshReport,
+    Repo, RepoRefresh, TransactionPlan,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -33,6 +33,7 @@ pub struct MockBackend {
 struct MockState {
     repos: Vec<Repo>,
     catalog: Vec<Package>,
+    patches: Vec<Patch>,
     installed: BTreeMap<String, String>,
     plans: HashMap<String, TransactionPlan>,
     locks: Vec<String>,
@@ -46,7 +47,7 @@ struct PersistedState {
 
 impl MockBackend {
     pub fn new(config: &Config) -> Result<Self> {
-        let (seed_repos, catalog, mut installed) = seed();
+        let (seed_repos, catalog, patches, mut installed) = seed();
         let repos = repo_file::load_dir(&config.repos_dir)?.unwrap_or(seed_repos);
         let state_file = std::env::var_os("SAKU_MOCK_STATE").map(PathBuf::from);
 
@@ -62,6 +63,7 @@ impl MockBackend {
             state: Mutex::new(MockState {
                 repos,
                 catalog,
+                patches,
                 installed,
                 plans: HashMap::new(),
                 locks: Vec::new(),
@@ -293,12 +295,47 @@ impl Backend for MockBackend {
         Ok(packages)
     }
 
+    fn patches(&self) -> Result<Vec<Patch>> {
+        let state = self.state.lock().unwrap();
+        let allowed = self.allowed_repos();
+        let mut patches: Vec<Patch> = state
+            .patches
+            .iter()
+            .filter(|patch| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&patch.repo))
+            })
+            .map(|patch| {
+                let installed_version = state.installed.get(&patch.name);
+                let installed = installed_version.is_some();
+                let needed = installed_version.is_none_or(|version| version != &patch.version);
+                Patch {
+                    installed,
+                    needed,
+                    status: if needed {
+                        "needed".to_string()
+                    } else {
+                        "applied".to_string()
+                    },
+                    ..patch.clone()
+                }
+            })
+            .collect();
+        patches.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(patches)
+    }
+
     fn resolve(
         &self,
         request: &PlanRequest,
         _conflicts: &mut dyn ConflictResolver,
     ) -> Result<TransactionPlan> {
-        if request.kind != PackageKind::Package {
+        let valid_kind = match request.action {
+            PlanActionGroup::Patch => request.kind == PackageKind::Patch,
+            _ => request.kind == PackageKind::Package,
+        };
+        if !valid_kind {
             return Err(Error::PackageNotFound(
                 request.specs.first().cloned().unwrap_or_default(),
             ));
@@ -358,6 +395,51 @@ impl Backend for MockBackend {
                         state.installed.get(name).cloned(),
                         true,
                     ));
+                }
+            }
+
+            PlanActionGroup::Patch => {
+                let wanted: Vec<Patch> = if request.specs.is_empty() {
+                    state
+                        .patches
+                        .iter()
+                        .filter(|patch| {
+                            active_repo(&allowed, &patch.repo)
+                                && from_match_repo(&request.from_repos, &patch.repo)
+                                && patch.category != "optional"
+                                && state
+                                    .installed
+                                    .get(&patch.name)
+                                    .is_none_or(|version| version != &patch.version)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    request
+                        .specs
+                        .iter()
+                        .map(|spec| {
+                            state
+                                .patches
+                                .iter()
+                                .find(|patch| patch.name == *spec && active_repo(&allowed, &patch.repo))
+                                .cloned()
+                                .ok_or_else(|| Error::PackageNotFound(spec.clone()))
+                        })
+                        .collect::<Result<_>>()?
+                };
+
+                for patch in wanted {
+                    let installed = state.installed.get(&patch.name).cloned();
+                    if installed.as_deref() == Some(patch.version.as_str()) {
+                        warnings.push(format!("patch '{}' is already applied", patch.name));
+                        continue;
+                    }
+                    let kind = match installed {
+                        Some(_) => PlanActionKind::Upgrade,
+                        None => PlanActionKind::Install,
+                    };
+                    actions.push(patch_action_for(kind, &patch, installed, true));
                 }
             }
 
@@ -468,6 +550,13 @@ impl Backend for MockBackend {
             .remove(plan_id)
             .ok_or_else(|| Error::PlanNotFound(plan_id.to_string()))?;
 
+        let reboot_required = plan.actions.iter().any(|action| {
+            state
+                .patches
+                .iter()
+                .any(|patch| patch.name == action.name && patch.reboot_required)
+        });
+
         if !download_only {
             for action in &plan.actions {
                 let version = action
@@ -505,7 +594,7 @@ impl Backend for MockBackend {
             actions: plan.actions.len(),
             download_bytes: plan.download_bytes,
             install_bytes: plan.install_bytes,
-            reboot_required: false,
+            reboot_required,
         })
     }
 
@@ -541,6 +630,31 @@ impl Backend for MockBackend {
             .locks
             .retain(|lock| lock != &entry);
         Ok(())
+    }
+}
+
+fn active_repo(allowed: &Option<HashSet<String>>, repo: &str) -> bool {
+    allowed.as_ref().is_none_or(|set| set.contains(repo))
+}
+
+fn from_match_repo(from_repos: &[String], repo: &str) -> bool {
+    from_repos.is_empty() || from_repos.iter().any(|allowed| allowed == repo)
+}
+
+fn patch_action_for(
+    kind: PlanActionKind,
+    patch: &Patch,
+    before: Option<String>,
+    requested: bool,
+) -> PlanAction {
+    PlanAction {
+        kind,
+        name: patch.name.clone(),
+        arch: patch.arch.clone(),
+        repo: patch.repo.clone(),
+        version_before: before,
+        version_after: Some(patch.version.clone()),
+        requested,
     }
 }
 
@@ -635,7 +749,36 @@ fn pkg(
     }
 }
 
-fn seed() -> (Vec<Repo>, Vec<Package>, BTreeMap<String, String>) {
+fn patch(
+    name: &str,
+    version: &str,
+    repo: &str,
+    category: &str,
+    severity: &str,
+    summary: &str,
+    reboot_required: bool,
+) -> Patch {
+    Patch {
+        name: name.to_string(),
+        version: version.to_string(),
+        arch: "noarch".to_string(),
+        repo: repo.to_string(),
+        category: category.to_string(),
+        severity: severity.to_string(),
+        status: String::new(),
+        needed: false,
+        installed: false,
+        reboot_required,
+        summary: summary.to_string(),
+    }
+}
+
+fn seed() -> (
+    Vec<Repo>,
+    Vec<Package>,
+    Vec<Patch>,
+    BTreeMap<String, String>,
+) {
     let repos = vec![
         repo(
             "repo-oss",
@@ -732,11 +875,42 @@ fn seed() -> (Vec<Repo>, Vec<Package>, BTreeMap<String, String>) {
         ),
     ];
 
+    let patches = vec![
+        patch(
+            "openSUSE-2026-1",
+            "1-1",
+            "repo-update",
+            "security",
+            "critical",
+            "Security update for kernel-default",
+            true,
+        ),
+        patch(
+            "openSUSE-2026-2",
+            "1-1",
+            "repo-update",
+            "recommended",
+            "moderate",
+            "Recommended update for vim",
+            false,
+        ),
+        patch(
+            "openSUSE-2025-99",
+            "1-1",
+            "repo-update",
+            "optional",
+            "low",
+            "Optional update for git",
+            false,
+        ),
+    ];
+
     let mut installed = BTreeMap::new();
     installed.insert("libzypp".to_string(), "17.38.17-1.1".to_string());
     installed.insert("zypper".to_string(), "1.14.102-1.1".to_string());
     installed.insert("kernel-default".to_string(), "6.12.6-1.1".to_string());
     installed.insert("vim".to_string(), "9.0.1-1.1".to_string());
+    installed.insert("openSUSE-2025-99".to_string(), "1-1".to_string());
 
-    (repos, catalog, installed)
+    (repos, catalog, patches, installed)
 }

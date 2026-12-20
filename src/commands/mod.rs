@@ -125,6 +125,7 @@ pub fn dispatch(
                 | Command::Search { .. }
                 | Command::Info { .. }
                 | Command::Packages { .. }
+                | Command::ListPatches { .. }
                 | Command::Locks
         )
     {
@@ -401,6 +402,44 @@ pub fn dispatch(
             )?;
         }
 
+        Command::Patch {
+            dry_run,
+            download_only,
+            download_mode,
+            no_recommends,
+            yes,
+        } => {
+            apply(
+                backend,
+                out,
+                PlanRequest {
+                    action: PlanActionGroup::Patch,
+                    specs: Vec::new(),
+                    force: false,
+                    kind: PackageKind::Patch,
+                    no_recommends,
+                    clean_deps: false,
+                    force_resolution: None,
+                    from_repos: Vec::new(),
+                },
+                ApplyOptions {
+                    dry_run,
+                    download_only,
+                    download_mode,
+                    yes,
+                    no_refresh,
+                },
+            )?;
+        }
+
+        Command::ListPatches { all } => {
+            let mut patches = backend.patches()?;
+            if !all {
+                patches.retain(|patch| patch.needed);
+            }
+            out.patches(&patches);
+        }
+
         Command::Dup {
             from,
             dry_run,
@@ -533,7 +572,10 @@ fn apply(
     if !no_refresh
         && matches!(
             request.action,
-            PlanActionGroup::Install | PlanActionGroup::Update | PlanActionGroup::Dup
+            PlanActionGroup::Install
+                | PlanActionGroup::Update
+                | PlanActionGroup::Dup
+                | PlanActionGroup::Patch
         )
     {
         auto_refresh(backend, out)?;

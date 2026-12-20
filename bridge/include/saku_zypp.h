@@ -129,6 +129,9 @@ char* saku_packages(saku_ctx* ctx,
                     const char* kind,
                     char** error_out);
 
+/* Lists known patches with zypper-style status/category/severity metadata. */
+char* saku_patches(saku_ctx* ctx, char** error_out);
+
 char* saku_resolve(saku_ctx* ctx,
                    const char* action,
                    const char* const* specs,

@@ -285,46 +285,63 @@ impl Backend for MockBackend {
         Ok(results)
     }
 
-    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
-        if kind != PackageKind::Package {
-            return Err(Error::PackageNotFound(spec.to_string()));
+    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>> {
+        if kind != PackageKind::Package && !specs.is_empty() {
+            return Err(Error::PackageNotFound(specs[0].clone()));
         }
         let state = self.state.lock().unwrap();
         let allowed = self.allowed_repos();
-        let package = state
-            .catalog
-            .iter()
-            .find(|package| {
-                package.name == spec
-                    && allowed
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&package.repo))
-            })
-            .ok_or_else(|| Error::PackageNotFound(spec.to_string()))?;
-        Ok(vec![view(package, &state.installed)])
+        let mut results = Vec::new();
+        for spec in specs {
+            let package = state
+                .catalog
+                .iter()
+                .find(|package| {
+                    package.name == *spec
+                        && allowed
+                            .as_ref()
+                            .is_none_or(|set| set.contains(&package.repo))
+                })
+                .ok_or_else(|| Error::PackageNotFound(spec.clone()))?;
+            results.push(view(package, &state.installed));
+        }
+        Ok(results)
     }
 
-    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+    fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>> {
         if kind != PackageKind::Package {
-            return Ok(Vec::new());
-        }
-        let spec = spec.trim();
-        if spec.is_empty() {
             return Ok(Vec::new());
         }
         let state = self.state.lock().unwrap();
         let allowed = self.allowed_repos();
-        let mut results: Vec<Package> = state
-            .catalog
-            .iter()
-            .filter(|package| {
-                allowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&package.repo))
-                    && provides_package(package, spec)
-            })
-            .map(|package| view(package, &state.installed))
-            .collect();
+        let mut results = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for capability in capabilities {
+            let capability = capability.trim();
+            if capability.is_empty() {
+                continue;
+            }
+            for package in state
+                .catalog
+                .iter()
+                .filter(|package| {
+                    allowed
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&package.repo))
+                        && provides_package(package, capability)
+                })
+                .map(|package| view(package, &state.installed))
+            {
+                if seen.insert((
+                    package.name.clone(),
+                    package.version.clone(),
+                    package.arch.clone(),
+                    package.repo.clone(),
+                )) {
+                    results.push(package);
+                }
+            }
+        }
         results.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(results)
     }

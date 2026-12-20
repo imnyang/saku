@@ -3161,85 +3161,108 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
     });
 }
 
-char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_out) {
+char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
+                const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         load_repository_pool(*ctx, true);
 
-        const std::string name = spec != nullptr ? spec : "";
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
-        std::vector<IdentId> idents;
-        IdentId exact = 0;
-        if (exact_ident(res_kind, name, exact)) {
-            idents.push_back(exact);
-        } else {
-            idents = provided_idents(res_kind, name);
-        }
-        if (idents.empty()) {
-            throw zypp::Exception("package/capability not found: " + name);
-        }
+        std::vector<std::string> names;
+        names.reserve(spec_count);
+        std::vector<std::vector<IdentId>> idents_per_spec;
+        idents_per_spec.reserve(spec_count);
+        std::unordered_set<IdentId> wanted;
 
-        std::unordered_set<IdentId> wanted(idents.begin(), idents.end());
-        FastCatalog catalog = build_catalog(res_kind, &wanted, true);
-
-        // Like Selectable::get() fallback: prefer the first provider with a
-        // candidate, otherwise fall back to the first provider found.
-        IdentId chosen = 0;
-        for (const IdentId ident : idents) {
-            const auto it = catalog.find(ident);
-            if (it == catalog.end()) {
-                continue;
+        for (size_t i = 0; i < spec_count; ++i) {
+            const std::string name = specs[i] != nullptr ? specs[i] : "";
+            std::vector<IdentId> idents;
+            IdentId exact = 0;
+            if (exact_ident(res_kind, name, exact)) {
+                idents.push_back(exact);
+            } else {
+                idents = provided_idents(res_kind, name);
             }
-            if (it->second.candidate) {
-                chosen = ident;
-                break;
+            if (idents.empty()) {
+                throw zypp::Exception("package/capability not found: " + name);
+            }
+            for (const IdentId ident : idents) {
+                wanted.insert(ident);
+            }
+            names.push_back(name);
+            idents_per_spec.push_back(std::move(idents));
+        }
+        if (names.empty()) {
+            return std::string("{\"packages\":[]}");
+        }
+
+        FastCatalog catalog = build_catalog(res_kind, &wanted, true);
+        const std::set<std::string>* repos = repo_filter_for(*ctx);
+        std::string out = "{\"packages\":[";
+        for (size_t i = 0; i < names.size(); ++i) {
+            // Like Selectable::get() fallback: prefer the first provider with a
+            // candidate, otherwise fall back to the first provider found.
+            IdentId chosen = 0;
+            for (const IdentId ident : idents_per_spec[i]) {
+                const auto it = catalog.find(ident);
+                if (it == catalog.end()) {
+                    continue;
+                }
+                if (it->second.candidate) {
+                    chosen = ident;
+                    break;
+                }
+                if (chosen == 0) {
+                    chosen = ident;
+                }
             }
             if (chosen == 0) {
-                chosen = ident;
+                throw zypp::Exception("package/capability not found: " + names[i]);
             }
-        }
-        if (chosen == 0) {
-            throw zypp::Exception("package/capability not found: " + name);
-        }
 
-        FastPackageEntry& entry = catalog.at(chosen);
-        const zypp::sat::Solvable selected =
-            entry.candidate ? entry.candidate : entry.installed;
-        if (!selected) {
-            throw zypp::Exception("package not found: " + name);
+            FastPackageEntry& entry = catalog.at(chosen);
+            const zypp::sat::Solvable selected =
+                entry.candidate ? entry.candidate : entry.installed;
+            if (!selected) {
+                throw zypp::Exception("package not found: " + names[i]);
+            }
+            if (repos != nullptr
+                && repos->find(safe_repo_alias(selected)) == repos->end()) {
+                throw zypp::Exception("package not found: " + names[i]);
+            }
+            if (i > 0) {
+                out.push_back(',');
+            }
+            append_package_json(out, entry.name, res_kind, selected, entry.installed);
         }
-        const std::set<std::string>* repos = repo_filter_for(*ctx);
-        if (repos != nullptr
-            && repos->find(safe_repo_alias(selected)) == repos->end()) {
-            throw zypp::Exception("package not found: " + name);
-        }
-        std::string json =
-            package_entry_json(entry.name, res_kind, selected, entry.installed);
-        return packages_json({{entry.name, std::move(json)}});
+        out.append("]}");
+        return out;
     });
 }
 
-char* saku_what_provides(saku_ctx* ctx, const char* spec, const char* kind,
-                         char** error_out) {
+char* saku_what_provides(saku_ctx* ctx, const char* const* specs, size_t spec_count,
+                         const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
         load_repository_pool(*ctx, true);
 
-        const std::string capability_text = spec != nullptr ? spec : "";
-        if (capability_text.empty()) {
-            throw zypp::Exception("capability must not be empty");
-        }
-        zypp::Capability capability(capability_text);
-        if (!capability) {
-            throw zypp::Exception("invalid capability: " + capability_text);
-        }
-
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         std::unordered_set<IdentId> idents;
-        for (const IdentId ident : provided_idents(res_kind, capability_text)) {
-            idents.insert(ident);
+        for (size_t i = 0; i < spec_count; ++i) {
+            const std::string capability_text = specs[i] != nullptr ? specs[i] : "";
+            if (capability_text.empty()) {
+                throw zypp::Exception("capability must not be empty");
+            }
+            zypp::Capability capability(capability_text);
+            if (!capability) {
+                throw zypp::Exception("invalid capability: " + capability_text);
+            }
+            for (const IdentId ident : provided_idents(res_kind, capability_text)) {
+                idents.insert(ident);
+            }
         }
         FastCatalog catalog = build_catalog(res_kind, &idents, true);
         const std::set<std::string>* repos = repo_filter_for(*ctx);
         std::vector<PackageEntry> entries;
+        entries.reserve(catalog.size());
         for (auto& [ident, entry] : catalog) {
             (void)ident;
             const zypp::sat::Solvable selected =

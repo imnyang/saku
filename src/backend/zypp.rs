@@ -125,13 +125,15 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn saku_info(
         ctx: *mut SakuCtx,
-        spec: *const c_char,
+        specs: *const *const c_char,
+        spec_count: usize,
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_what_provides(
         ctx: *mut SakuCtx,
-        spec: *const c_char,
+        specs: *const *const c_char,
+        spec_count: usize,
         kind: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
@@ -442,31 +444,48 @@ impl Backend for ZyppBackend {
         Ok(response.packages)
     }
 
-    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>> {
         #[derive(serde::Deserialize)]
         struct Packages {
             packages: Vec<Package>,
         }
 
-        let spec = cstring(spec)?;
+        let (owned, pointers) = cstring_vec(specs)?;
         let kind = cstring(kind.as_str())?;
         let mut error = ptr::null_mut();
-        let output = unsafe { saku_info(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let output = unsafe {
+            saku_info(
+                self.ctx,
+                pointers.as_ptr(),
+                pointers.len(),
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        drop(owned);
         let response: Packages = parse_output(output, error)?;
         Ok(response.packages)
     }
 
-    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+    fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>> {
         #[derive(serde::Deserialize)]
         struct Packages {
             packages: Vec<Package>,
         }
 
-        let spec = cstring(spec)?;
+        let (owned, pointers) = cstring_vec(capabilities)?;
         let kind = cstring(kind.as_str())?;
         let mut error = ptr::null_mut();
-        let output =
-            unsafe { saku_what_provides(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let output = unsafe {
+            saku_what_provides(
+                self.ctx,
+                pointers.as_ptr(),
+                pointers.len(),
+                kind.as_ptr(),
+                &mut error,
+            )
+        };
+        drop(owned);
         let response: Packages = parse_output(output, error)?;
         Ok(response.packages)
     }

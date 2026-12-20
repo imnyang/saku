@@ -386,27 +386,12 @@ pub fn dispatch(
         }
 
         Command::Info { specs, kind } => {
-            let mut packages = Vec::new();
-            for spec in &specs {
-                packages.extend(backend.info(spec, kind)?);
-            }
+            let packages = backend.info(&specs, kind)?;
             out.package_details(&packages);
         }
 
         Command::WhatProvides { capabilities, kind } => {
-            let mut packages: Vec<crate::backend::Package> = Vec::new();
-            for capability in &capabilities {
-                for package in backend.what_provides(capability, kind)? {
-                    if !packages.iter().any(|existing| {
-                        existing.name == package.name
-                            && existing.version == package.version
-                            && existing.arch == package.arch
-                            && existing.repo == package.repo
-                    }) {
-                        packages.push(package);
-                    }
-                }
-            }
+            let packages = backend.what_provides(&capabilities, kind)?;
             out.packages(&packages);
         }
 

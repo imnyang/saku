@@ -384,6 +384,27 @@ fn search_installed_only_filters_results() {
 }
 
 #[test]
+fn batch_queries_return_all_requested_items() {
+    let value = saku(&["--json", "info", "vim", "git"]);
+    let names: Vec<&str> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["vim", "git"]);
+
+    let value = saku(&["--json", "what-provides", "vi", "web_browser"]);
+    let names: Vec<&str> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["firefox", "vim"]);
+}
+
+#[test]
 fn search_json_finds_packages() {
     let value = saku(&["--json", "search", "vim"]);
     let packages = value["packages"].as_array().expect("packages array");

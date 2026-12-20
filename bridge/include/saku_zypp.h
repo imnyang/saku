@@ -137,9 +137,14 @@ char* saku_search(saku_ctx* ctx,
                   int installed_only,
                   const char* kind,
                   char** error_out);
-char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+char* saku_info(saku_ctx* ctx,
+                const char* const* specs,
+                size_t spec_count,
+                const char* kind,
+                char** error_out);
 char* saku_what_provides(saku_ctx* ctx,
-                         const char* spec,
+                         const char* const* specs,
+                         size_t spec_count,
                          const char* kind,
                          char** error_out);
 char* saku_packages(saku_ctx* ctx,

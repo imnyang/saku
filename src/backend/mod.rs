@@ -144,8 +144,8 @@ pub trait Backend {
         kind: PackageKind,
         installed_only: bool,
     ) -> Result<Vec<Package>>;
-    fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
-    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
+    fn info(&self, specs: &[String], kind: PackageKind) -> Result<Vec<Package>>;
+    fn what_provides(&self, capabilities: &[String], kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
     fn patches(&self) -> Result<Vec<Patch>>;
 

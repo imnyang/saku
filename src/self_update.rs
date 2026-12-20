@@ -169,17 +169,17 @@ fn download_release(checksum_url: &Url, archive_url: &Url, target: &Path) -> Res
             .bytes(checksum_url, 4096)
             .await
             .map_err(|err| update_error(format!("cannot download {checksum_url}: {err}")))?;
-        let text = std::str::from_utf8(&sum)
-            .map_err(|_| update_error(format!("invalid checksum file at {checksum_url}")))?;
-        let hex = parse_sha256(text)
-            .ok_or_else(|| update_error(format!("invalid checksum file at {checksum_url}")))?;
-        let checksum = Checksum::new("sha256", &hex)
-            .ok_or_else(|| update_error(format!("invalid checksum file at {checksum_url}")))?;
         let name = archive_url
             .path_segments()
             .and_then(|mut segments| segments.next_back())
             .unwrap_or("saku.tar.gz")
             .to_string();
+        let text = std::str::from_utf8(&sum)
+            .map_err(|_| update_error(format!("invalid checksum file at {checksum_url}")))?;
+        let hex = parse_sha256(text, &name)
+            .ok_or_else(|| update_error(format!("invalid checksum file at {checksum_url}")))?;
+        let checksum = Checksum::new("sha256", &hex)
+            .ok_or_else(|| update_error(format!("invalid checksum file at {checksum_url}")))?;
         let job = Job {
             name,
             urls: vec![archive_url.clone()],
@@ -195,15 +195,29 @@ fn download_release(checksum_url: &Url, archive_url: &Url, target: &Path) -> Res
     })
 }
 
-fn parse_sha256(text: &str) -> Option<String> {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+fn parse_sha256(text: &str, archive_name: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim);
     let line = lines.next()?;
-    if lines.next().is_some() {
+    if line.is_empty() || lines.next().is_some() {
         return None;
     }
-    let hex = line.split_whitespace().next()?;
-    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| hex.to_ascii_lowercase())
+    let mut fields = line.split_whitespace();
+    let hex = fields.next()?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(filename) = fields.next() {
+        // sha256sum's binary-mode marker is optional; the filename itself must
+        // name the archive being downloaded when the checksum file includes it.
+        let filename = filename.strip_prefix('*').unwrap_or(filename);
+        if filename != archive_name {
+            return None;
+        }
+    }
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
@@ -496,6 +510,58 @@ mod tests {
     }
 
     #[test]
+    fn rejects_checksum_for_a_different_archive_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), "9.9.9");
+        let hex = sha256_hex(&archive);
+        let arch = std::env::consts::ARCH;
+        let sum = format!("{hex}  saku-other-{arch}.tar.gz\n");
+        let (url, requests) = serve_release_parts("9.9.9", archive, Some(&sum));
+        let prefix = prepare_installed_prefix();
+
+        let err =
+            run_with_base(Some(prefix.path()), url.as_str(), std::env::consts::ARCH).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid checksum file"),
+            "unexpected error: {err}"
+        );
+        assert_installed_files_unchanged(prefix.path());
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with(".tar.gz"))
+        );
+    }
+
+    #[test]
+    fn rejects_extra_checksum_lines_without_touching_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), "9.9.9");
+        let hex = sha256_hex(&archive);
+        let arch = std::env::consts::ARCH;
+        let sum = format!("{hex}  saku-{arch}.tar.gz\n{hex}  saku-{arch}.tar.gz\n");
+        let (url, requests) = serve_release_parts("9.9.9", archive, Some(&sum));
+        let prefix = prepare_installed_prefix();
+
+        let err =
+            run_with_base(Some(prefix.path()), url.as_str(), std::env::consts::ARCH).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid checksum file"),
+            "unexpected error: {err}"
+        );
+        assert_installed_files_unchanged(prefix.path());
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with(".tar.gz"))
+        );
+    }
+
+    #[test]
     fn rejects_invalid_checksum_file_without_touching_installed_files() {
         let dir = tempfile::tempdir().unwrap();
         let archive = build_archive(dir.path(), "9.9.9");
@@ -563,16 +629,42 @@ mod tests {
 
     #[test]
     fn parses_checksums_and_versions() {
+        let archive = "saku-x86_64.tar.gz";
+        let valid = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let lower = valid.to_ascii_lowercase();
+        assert_eq!(
+            parse_sha256(&format!("{valid}  {archive}\n"), archive),
+            Some(lower.clone())
+        );
+        // A bare checksum and sha256sum's binary-mode marker are accepted.
+        assert_eq!(parse_sha256(valid, archive), Some(lower.clone()));
+        assert_eq!(
+            parse_sha256(&format!("{valid} *{archive}\n"), archive),
+            Some(lower.clone())
+        );
+        // A filename for another archive is rejected even when the digest is valid.
+        assert_eq!(
+            parse_sha256(&format!("{valid}  saku-aarch64.tar.gz\n"), archive),
+            None
+        );
+        // Extra fields, extra lines and blank lines are malformed.
+        assert_eq!(
+            parse_sha256(&format!("{valid}  {archive} extra\n"), archive),
+            None
+        );
         assert_eq!(
             parse_sha256(
-                "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789  file\n"
+                &format!("{valid}  {archive}\n{valid}  {archive}\n"),
+                archive
             ),
-            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into())
+            None
         );
-        assert_eq!(parse_sha256("not a checksum"), None);
-        assert_eq!(parse_sha256(""), None);
-        let valid = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        assert_eq!(parse_sha256(&format!("{valid}\n{valid}\n")), None);
+        assert_eq!(
+            parse_sha256(&format!("\n{valid}  {archive}\n"), archive),
+            None
+        );
+        assert_eq!(parse_sha256("not a checksum", archive), None);
+        assert_eq!(parse_sha256("", archive), None);
         assert!(version_is_newer("0.2.0", "0.1.1"));
         assert!(!version_is_newer("0.1.1", "0.1.1"));
         assert!(!version_is_newer("0.1.0", "0.1.1"));

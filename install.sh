@@ -1,14 +1,17 @@
 #!/bin/sh
 # Installs saku from the latest GitHub release.
 #
-#   ./install.sh                  install to /usr/local
-#   PREFIX=/usr ./install.sh      install somewhere else
+#   ./install.sh                  install to /usr
+#   PREFIX=/usr/local ./install.sh    install somewhere else
 #   VERSION=0.3.0 ./install.sh    install a certain version
 #   ./install.sh --uninstall      remove it again (same PREFIX)
+#
+# /usr is the default because openSUSE's sudo secure_path leaves out
+# /usr/local/bin, so a binary installed there is invisible to "sudo saku".
 set -eu
 
 RELEASES=https://github.com/imnyang/saku/releases
-PREFIX=${PREFIX:-/usr/local}
+PREFIX=${PREFIX:-/usr}
 VERSION=${VERSION:-}
 
 PROGRAM=bin/saku
@@ -87,6 +90,10 @@ main() {
     if [ "$found" != "$PREFIX/$PROGRAM" ]; then
         echo "Note: your shell runs ${found:-no saku}, not $PREFIX/$PROGRAM. Check PATH."
     fi
+    case ":$PATH:" in
+        *":$PREFIX/bin:"*) ;;
+        *) echo "Note: $PREFIX/bin is not on your PATH. \"sudo saku\" will not find it either." ;;
+    esac
 }
 
 # Called last, so that a partly downloaded script does nothing.

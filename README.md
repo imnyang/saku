@@ -74,10 +74,11 @@ On openSUSE Tumbleweed, x86_64 or aarch64:
 curl -fsSL https://imnya.ng/saku.sh | sh
 ```
 
-This installs the latest release to `/usr/local`, including the man page and completions for bash, zsh
-and fish. Set `PREFIX` to install somewhere else, or `VERSION` to pick a release. To update an
-installed copy, run `saku self-update --check` and then `sudo saku self-update`. To remove saku, run
-`./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
+This installs the latest release to `/usr` — openSUSE's sudo `secure_path` leaves out `/usr/local/bin`,
+so a copy installed there would be invisible to `sudo saku`. The man page and completions for bash,
+zsh and fish are installed too. Set `PREFIX` to install somewhere else, or `VERSION` to pick a
+release. To update an installed copy, run `saku self-update --check` and then `sudo saku self-update`.
+To remove saku, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 
@@ -86,7 +87,7 @@ To build from source instead:
 ```sh
 sudo zypper install rust cargo gcc-c++ cmake pkg-config libzypp-devel
 cargo build --release
-sudo install -m755 target/release/saku /usr/local/bin/
+sudo install -m755 target/release/saku /usr/bin/
 ```
 
 ## Usage

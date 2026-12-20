@@ -3,6 +3,7 @@ use std::env;
 fn main() {
     println!("cargo:rerun-if-changed=bridge");
     println!("cargo:rerun-if-env-changed=SAKU_SKIP_BRIDGE_BUILD");
+    println!("cargo:rerun-if-env-changed=SAKU_MINISIGN_PUBKEY");
 
     if env::var_os("CARGO_FEATURE_ZYPP").is_none() {
         return;

@@ -1231,6 +1231,7 @@ dependencies = [
  "quick-xml",
  "rayon",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

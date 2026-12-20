@@ -81,6 +81,11 @@ installed copy, run `saku self-update --check` and then `sudo saku self-update`.
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 
+`saku self-update` verifies the release archive's minisign Ed25519 signature with the public key
+embedded at build time, in addition to checking its SHA-256 checksum. It fails closed if the
+`.minisig` asset is missing or invalid, or if the build has no signing key configured. Builds
+without `SAKU_MINISIGN_PUBKEY` still build, but refuse to self-update.
+
 To build from source instead:
 
 ```sh
@@ -172,6 +177,24 @@ The tests in `tests/real.rs` read the running system and are skipped unless `SAK
 also need a test package; the command to build it is at the top of `tests/fixtures/saku-fixture.spec`.
 
 The C++ code that talks to libzypp is in `bridge/`, the downloader in `src/download/`.
+
+### Release signing
+
+Release maintainers need an Ed25519 minisign key pair and these GitHub repository settings:
+
+- `SAKU_MINISIGN_PUBKEY` variable: the base64 public key line from `minisign.pub` (the full
+  two-line public key file also works).
+- `MINISIGN_SECRET_KEY` secret: the contents of `minisign.key`.
+- `MINISIGN_PASSWORD` secret: the password protecting `minisign.key`.
+
+Generate an Ed25519 key pair with `minisign -G` (on minisign 2.x, pass `-E` as well, since it
+otherwise defaults to SLH-DSA). The release workflow installs
+`minisign`, builds with `SAKU_MINISIGN_PUBKEY`, and uploads a `saku-<arch>.tar.gz.minisig` asset
+next to every archive. For local builds that should support self-update:
+
+```sh
+SAKU_MINISIGN_PUBKEY="$(sed -n 2p minisign.pub)" cargo build --release
+```
 
 ## License
 

@@ -128,8 +128,18 @@ sudo saku self-update
 | `refresh` | `ref` | Refresh repository metadata |
 | `repos` | `lr` | List repositories, or save them with `--export` |
 | `addrepo`, `modifyrepo`, `rmrepo`, `renamerepo` | `ar`, `mr`, `rr`, `nr` | Add, modify, remove or rename a repository |
+| `services`, `addservice`, `modifyservice`, `removeservice`, `refresh-services` | `ls`, `as`, `ms`, `rs`, `refs` | List and manage repository index services |
 | `locks` | `ll` | List package locks |
-| `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
+| `addlock`, `removelock`, `cleanlocks` | `al`, `rl`, `cl` | Add, remove or clean package locks |
+| `locales`, `addlocale`, `removelocale` | `lloc`, `aloc`, `rloc` | List and manage requested locales |
+| `verify` | `ve` | Verify and repair installed package dependencies |
+| `source-install` | `si` | Install source packages and their build dependencies |
+| `install-new-recommends` | `inr` | Install newly recommended packages |
+| `removeptf` | `rmptf` | Remove PTFs, preferring to replace dependent packages |
+| `purge-kernels` | | Remove old kernels according to `multiversion.kernels` |
+| `download` | | Download RPMs to a directory (`--directory`, default `.`) |
+| `licenses` | | Report licenses and EULAs of installed packages |
+| `shell` | `sh` | Read commands from stdin or an interactive prompt |
 | `ps` | | List running processes using deleted files (`-s`, `--print`) |
 | `needs-rebooting` | | Check for the reboot-needed flag (exit code 102 when set) |
 | `versioncmp` | `vcmp` | Compare two version strings (exit 0/11/12) |
@@ -138,10 +148,12 @@ sudo saku self-update
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
 | `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 
-Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`). The global
-`-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is accepted as a shortcut for `--root`.
-Use `--json` for machine-readable output and `--root DIR` to work on another root. See
-`saku help <command>` for the rest.
+Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
+`--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
+accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
+options include `-q`/`--quiet`, `--json`, `--color`/`--no-color`, `--terse`, `-A`/`--no-abbrev`,
+`-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys` and `--no-refresh`.
+`?` is accepted as a help alias. See `saku help <command>` for the rest.
 
 ## Differences from zypper
 
@@ -157,8 +169,15 @@ license agreements must be accepted before commit (`--yes` does not accept licen
 Real differences from zypper:
 
 - The transaction plan does not list packages that disappear because another package replaces them.
-- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`). There is no shell
-  mode or support for zypper plugins or services.
+- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`).
+- `download` writes RPMs to the current directory (or `--directory DIR`) rather than zypper's package
+  cache, and `download --all-matches` is not implemented.
+- `removelocale` updates the requested locales list but does not remove already installed language
+  packages; `addlocale` installs matching packages unless `--no-packages` is given.
+- `source-install` and `removeptf` use libzypp's solver on a best-effort basis. `source-install`
+  requires source package metadata from an enabled repository.
+- Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
+  plugins. Some advanced `modifyservice` RIS list options (`--ar-to-enable`, etc.) are not implemented.
 - Repository metadata and packages are downloaded by saku's Rust downloader rather than libzypp's,
   which is why `refresh` is faster. Set `SAKU_DOWNLOADER=libzypp` to use libzypp's downloader.
 

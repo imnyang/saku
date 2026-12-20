@@ -1,7 +1,8 @@
 #![cfg(feature = "mock")]
 
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -48,6 +49,54 @@ fn run_saku(args: &[&str], state: Option<&Path>) -> Value {
             String::from_utf8_lossy(&output.stdout),
         )
     })
+}
+
+fn run_saku_stdin(args: &[&str], input: &str, state: Option<&Path>) -> std::process::Output {
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command
+        .args(args)
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(state) = state {
+        command.env("SAKU_MOCK_STATE", state);
+    }
+    let mut child = command.spawn().expect("failed to spawn saku");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn temp_state(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "saku-mock-{name}-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn temp_root(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "saku-mock-root-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    path
 }
 
 #[test]
@@ -995,6 +1044,304 @@ fn needs_rebooting_reports_flag_and_exit_code() {
     assert!(String::from_utf8_lossy(&human.stdout).contains("Reboot is suggested"));
 
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn global_compat_flags_quiet_color_terse_and_help_alias() {
+    // --quiet suppresses normal human output but not JSON.
+    let quiet = run_raw(&["--quiet", "repos"]);
+    assert!(quiet.status.success());
+    assert!(
+        quiet.stdout.is_empty(),
+        "stdout: {:?}",
+        String::from_utf8_lossy(&quiet.stdout)
+    );
+    let value = saku(&["--json", "--quiet", "repos"]);
+    assert!(!value["repos"].as_array().unwrap().is_empty());
+
+    // --terse prints pipe-separated rows without a header.
+    let terse = run_raw(&["--terse", "repos"]);
+    assert!(terse.status.success());
+    let stdout = String::from_utf8_lossy(&terse.stdout);
+    assert!(stdout.contains("repo-oss|Yes|Yes|"), "stdout: {stdout}");
+    assert!(!stdout.contains("Alias"), "stdout: {stdout}");
+
+    // --no-abbrev and --no-gpg-checks are accepted in global positions.
+    let value = saku(&["--json", "-A", "--no-gpg-checks", "repos"]);
+    assert!(value["repos"].is_array());
+    let value = saku(&["--json", "--no-abbrev", "repos", "--no-gpg-checks"]);
+    assert!(value["repos"].is_array());
+
+    // --color forces ANSI output even when stdout is not a terminal;
+    // --no-color keeps output plain.
+    let colored = run_raw(&["--color", "install", "htop", "--dry-run", "--no-refresh"]);
+    assert!(colored.status.success());
+    assert!(
+        String::from_utf8_lossy(&colored.stdout).contains("\x1b["),
+        "expected ANSI escape in colored plan"
+    );
+    let plain = run_raw(&["--no-color", "install", "htop", "--dry-run", "--no-refresh"]);
+    assert!(plain.status.success());
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("\x1b["));
+
+    // Short -r and --no-confirm aliases.
+    let value = saku(&["--json", "-r", "repo-oss", "repos"]);
+    assert_eq!(value["repos"].as_array().unwrap().len(), 1);
+    let state = temp_state("no-confirm");
+    let value = run_saku(
+        &["--json", "install", "htop", "--no-confirm", "--no-refresh"],
+        Some(&state),
+    );
+    assert_eq!(value["result"]["actions"], 1);
+    let _ = std::fs::remove_file(&state);
+
+    // ? is a help alias.
+    let help = run_raw(&["?"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+}
+
+#[test]
+fn download_command_writes_packages_to_directory() {
+    let dry = saku(&["--json", "download", "htop", "--dry-run", "--no-refresh"]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["plan"]["actions"][0]["name"], "htop");
+
+    let directory = temp_root("download");
+    let value = saku(&[
+        "--json",
+        "download",
+        "--directory",
+        directory.to_str().unwrap(),
+        "htop",
+        "--no-refresh",
+    ]);
+    let downloaded = value["downloaded"].as_array().expect("downloaded array");
+    assert_eq!(downloaded.len(), 1);
+    let path = std::path::PathBuf::from(downloaded[0].as_str().unwrap());
+    assert!(path.starts_with(&directory));
+    assert!(path.is_file(), "missing {}", path.display());
+    assert_eq!(
+        path.file_name().unwrap().to_string_lossy(),
+        "htop-3.3.0-1.1.x86_64.rpm"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn licenses_lists_installed_packages() {
+    let value = saku(&["--json", "licenses"]);
+    let packages = value["packages"].as_array().expect("licenses array");
+    let libzypp = packages
+        .iter()
+        .find(|package| package["name"] == "libzypp")
+        .expect("libzypp installed");
+    assert_eq!(libzypp["license"], "GPL-3.0-or-later");
+    assert_eq!(libzypp["version"], "17.38.17-1.1");
+
+    let human = run_raw(&["licenses"]);
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("libzypp-17.38.17-1.1 (package)"));
+    assert!(stdout.contains("License: GPL-3.0-or-later"));
+}
+
+#[test]
+fn locales_manage_requested_locales_under_root() {
+    let root = temp_root("locales");
+    let root_arg = root.to_str().unwrap().to_string();
+
+    let value = saku(&[
+        "--json",
+        "--root",
+        &root_arg,
+        "addlocale",
+        "de",
+        "fr",
+        "--no-packages",
+    ]);
+    assert_eq!(value["added"], serde_json::json!(["de", "fr"]));
+    let content = std::fs::read_to_string(root.join("var/lib/zypp/RequestedLocales")).unwrap();
+    assert!(content.lines().any(|line| line.trim() == "de"));
+    assert!(content.lines().any(|line| line.trim() == "fr"));
+
+    let value = saku(&["--json", "--root", &root_arg, "locales"]);
+    let locales = value["locales"].as_array().unwrap();
+    assert_eq!(locales.len(), 2);
+    assert!(locales.iter().all(|locale| locale["requested"] == true));
+
+    let value = saku(&["--json", "--root", &root_arg, "lloc", "-a"]);
+    let locales = value["locales"].as_array().unwrap();
+    assert!(
+        locales
+            .iter()
+            .any(|locale| locale["code"] == "de" && locale["requested"] == true)
+    );
+    assert!(
+        locales
+            .iter()
+            .any(|locale| locale["code"] == "en" && locale["requested"] == false)
+    );
+
+    let value = saku(&["--json", "--root", &root_arg, "locales", "-p", "en*"]);
+    let locales = value["locales"].as_array().unwrap();
+    assert!(locales.iter().all(|locale| locale["code"] != "de"));
+    assert!(locales.iter().any(|locale| locale["code"] == "en_US"));
+
+    let value = saku(&[
+        "--json",
+        "--root",
+        &root_arg,
+        "removelocale",
+        "de",
+        "--no-packages",
+    ]);
+    assert_eq!(value["removed"], serde_json::json!(["de"]));
+    let value = saku(&["--json", "--root", &root_arg, "locales"]);
+    assert_eq!(value["locales"].as_array().unwrap().len(), 1);
+    assert_eq!(value["locales"][0]["code"], "fr");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cleanlocks_removes_duplicate_and_empty_locks() {
+    let state = temp_state("cleanlocks");
+    std::fs::write(
+        &state,
+        r#"{"installed":{},"locks":["package:bash","package:bash","package:"]}"#,
+    )
+    .unwrap();
+
+    let value = run_saku(&["--json", "cleanlocks", "-d"], Some(&state));
+    assert_eq!(value["cleanlocks"]["removed"], 1);
+    let locks = run_saku(&["--json", "locks"], Some(&state));
+    assert_eq!(
+        locks["locks"],
+        serde_json::json!(["package:bash", "package:"])
+    );
+
+    let value = run_saku(&["--json", "cl", "-e"], Some(&state));
+    assert_eq!(value["cleanlocks"]["removed"], 1);
+    let locks = run_saku(&["--json", "locks"], Some(&state));
+    assert_eq!(locks["locks"], serde_json::json!(["package:bash"]));
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn verify_inr_purge_kernels_and_removeptf() {
+    let human = run_raw(&["verify", "--no-refresh"]);
+    assert!(human.status.success());
+    assert!(
+        String::from_utf8_lossy(&human.stdout)
+            .contains("Dependencies of all installed packages are satisfied.")
+    );
+
+    let value = saku(&["--json", "verify", "--dry-run", "--no-refresh"]);
+    assert!(value["plan"]["actions"].as_array().unwrap().is_empty());
+
+    let value = saku(&["--json", "inr", "--dry-run", "--no-refresh"]);
+    assert_eq!(value["dry_run"], true);
+    assert!(value["plan"]["actions"].is_array());
+
+    let value = saku(&["--json", "purge-kernels", "--dry-run", "--no-refresh"]);
+    assert_eq!(value["dry_run"], true);
+
+    let value = saku(&["--json", "rmptf", "vim", "--dry-run", "--no-refresh"]);
+    let actions = value["plan"]["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["kind"] == "remove" && action["name"] == "vim")
+    );
+
+    let output = run_raw(&["source-install", "vim", "--dry-run", "--no-refresh"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source package not found"));
+}
+
+#[test]
+fn services_lifecycle_and_refresh() {
+    let state = temp_state("services");
+
+    let value = run_saku(
+        &[
+            "--json",
+            "addservice",
+            "https://example.test/repo/repoindex.xml",
+            "mycap",
+            "--name",
+            "Caption",
+            "-f",
+        ],
+        Some(&state),
+    );
+    let service = &value["service"];
+    assert_eq!(service["alias"], "mycap");
+    assert_eq!(service["name"], "Caption");
+    assert_eq!(service["enabled"], true);
+    assert_eq!(service["autorefresh"], true);
+    assert_eq!(service["type"], "RIS");
+
+    let value = run_saku(&["--json", "services"], Some(&state));
+    assert_eq!(value["services"].as_array().unwrap().len(), 1);
+    assert_eq!(value["services"][0]["alias"], "mycap");
+
+    let value = run_saku(
+        &[
+            "--json",
+            "modifyservice",
+            "mycap",
+            "--name",
+            "NewName",
+            "--disable",
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    let service = &value["service"];
+    assert_eq!(service["name"], "NewName");
+    assert_eq!(service["enabled"], false);
+    assert_eq!(service["autorefresh"], false);
+
+    let value = run_saku(&["--json", "services", "-E"], Some(&state));
+    assert!(value["services"].as_array().unwrap().is_empty());
+
+    let value = run_saku(&["--json", "refresh-services"], Some(&state));
+    assert_eq!(value["refreshed"], true);
+
+    let value = run_saku(&["--json", "removeservice", "mycap"], Some(&state));
+    assert_eq!(value["removed"], "mycap");
+    let value = run_saku(&["--json", "services"], Some(&state));
+    assert!(value["services"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn shell_runs_commands_from_stdin() {
+    let output = run_saku_stdin(
+        &["--json", "--no-refresh", "shell"],
+        "repos\nlocks\nexit\n",
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut stream = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    let first = stream.next().expect("first doc").unwrap();
+    assert!(
+        first["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["alias"] == "repo-oss")
+    );
+    let second = stream.next().expect("second doc").unwrap();
+    assert_eq!(second["locks"], serde_json::json!([]));
+    assert!(stream.next().is_none());
 }
 
 fn installed_names(value: &Value) -> Vec<String> {

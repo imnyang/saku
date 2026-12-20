@@ -47,10 +47,18 @@ start from the Tumbleweed `20261216` snapshot; everything else uses the current 
 | `clean` | 23 ms (21 ms – 26 ms) | 21 ms (20 ms – 22 ms) | 1.1x |
 | `search vim` | 339 ms (336 ms – 346 ms) | 333 ms (322 ms – 337 ms) | 1.0x |
 | `search -d editor` | 393 ms (390 ms – 419 ms) | 385 ms (379 ms – 392 ms) | 1.0x |
+| `search -i bash` | 369 ms (348 ms – 375 ms) | 17 ms (17 ms – 21 ms) | 21.5x |
 | `info git` | 347 ms (337 ms – 349 ms) | 326 ms (322 ms – 350 ms) | 1.1x |
+| `info (2 packages)` | 363 ms (351 ms – 366 ms) | 152 ms (147 ms – 266 ms) | 2.4x |
 | `packages` | 756 ms (749 ms – 786 ms) | 669 ms (662 ms – 687 ms) | 1.1x |
 | `packages --installed` | 418 ms (410 ms – 425 ms) | 334 ms (322 ms – 350 ms) | 1.3x |
 | `packages --updates` | 343 ms (338 ms – 356 ms) | 342 ms (327 ms – 351 ms) | 1.0x |
+| `list-updates -a` | 359 ms (354 ms – 382 ms) | 193 ms (187 ms – 223 ms) | 1.9x |
+| `patches` | 305 ms (303 ms – 318 ms) | 255 ms (250 ms – 265 ms) | 1.2x |
+| `list-patches --all` | 321 ms (303 ms – 367 ms) | 258 ms (256 ms – 270 ms) | 1.2x |
+| `locales` | 53 ms (50 ms – 57 ms) | 154 ms (152 ms – 161 ms) | 0.3x |
+| `services` | 22 ms (17 ms – 22 ms) | 13 ms (13 ms – 24 ms) | 1.6x |
+| `licenses` | 427 ms (417 ms – 478 ms) | 20 ms (17 ms – 22 ms) | 21.4x |
 | `refresh (unchanged)` | 2.69 s (2.41 s – 2.71 s) | 610 ms (569 ms – 912 ms) | 4.4x |
 | `refresh --force` | 13.35 s (12.90 s – 13.92 s) | 1.22 s (1.17 s – 1.86 s) | 10.9x |
 | `refresh (no cache)` | 14.99 s (14.82 s – 15.99 s) | 3.76 s (3.69 s – 4.01 s) | 4.0x |

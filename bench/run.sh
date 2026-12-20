@@ -61,10 +61,18 @@ bench 'clean'                         current  'zypper -n install --download-onl
 
 bench 'search vim'                    current  :  "$z search -t package vim"        'search vim'
 bench 'search -d editor'              current  :  "$z search -d -t package editor"  'search -d editor'
+bench 'search -i bash'                current  :  "$z search -i bash"               'search -i bash'
 bench 'info git'                      current  :  "$z info git"                     'info git'
+bench 'info (2 packages)'             current  :  "$z info bash vim"                'info bash vim'
 bench 'packages'                      current  :  "$z packages"                     'packages'
 bench 'packages --installed'          current  :  "$z search -i -t package"         'packages --installed'
 bench 'packages --updates'            outdated :  "$z list-updates -a"              'packages --updates'
+bench 'list-updates -a'               outdated :  "$z lu -a"                        'lu -a'
+bench 'patches'                       current  :  "$z patches"                      'patches'
+bench 'list-patches --all'            current  :  "$z lp --all"                     'list-patches --all'
+bench 'locales'                       current  :  "$z locales"                      'locales'
+bench 'services'                      current  :  "$z services"                     'services'
+bench 'licenses'                      current  :  "$z licenses"                     'licenses'
 
 bench 'refresh (unchanged)'           current  :  'refresh'                         'refresh'
 bench 'refresh --force'               current  :  'refresh --force'                 'refresh --force'

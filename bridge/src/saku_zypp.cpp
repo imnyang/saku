@@ -853,11 +853,12 @@ FastCatalog build_catalog(const zypp::ResKind& kind,
             if (!solv || !solv.isKind(kind)) {
                 continue;
             }
+            const IdentId ident = solv.ident().id();
             if (only_idents != nullptr
-                && only_idents->find(solv.ident().id()) == only_idents->end()) {
+                && only_idents->find(ident) == only_idents->end()) {
                 continue;
             }
-            auto [it, inserted] = catalog.try_emplace(solv.ident().id());
+            auto [it, inserted] = catalog.try_emplace(ident);
             FastPackageEntry& entry = it->second;
             if (inserted) {
                 entry.name = solv.name();
@@ -870,11 +871,12 @@ FastCatalog build_catalog(const zypp::ResKind& kind,
         if (!solv || solv.isSystem() || !solv.isKind(kind)) {
             continue;
         }
+        const IdentId ident = solv.ident().id();
         if (only_idents != nullptr
-            && only_idents->find(solv.ident().id()) == only_idents->end()) {
+            && only_idents->find(ident) == only_idents->end()) {
             continue;
         }
-        auto [it, inserted] = catalog.try_emplace(solv.ident().id());
+        auto [it, inserted] = catalog.try_emplace(ident);
         FastPackageEntry& entry = it->second;
         if (inserted) {
             entry.name = solv.name();
@@ -937,10 +939,12 @@ struct PackageJsonRef {
 
 std::string packages_json_refs(const zypp::ResKind& kind,
                                std::vector<PackageJsonRef>& refs) {
-    std::sort(refs.begin(), refs.end(),
-              [](const PackageJsonRef& lhs, const PackageJsonRef& rhs) {
-                  return *lhs.name < *rhs.name;
-              });
+    if (refs.size() > 1) {
+        std::sort(refs.begin(), refs.end(),
+                  [](const PackageJsonRef& lhs, const PackageJsonRef& rhs) {
+                      return *lhs.name < *rhs.name;
+                  });
+    }
     std::string out;
     out.reserve(refs.size() * 160 + 16);
     out.append("{\"packages\":[");
@@ -1067,11 +1071,7 @@ struct Selection {
                 sel.available.push_back(item);
             }
         }
-        std::sort(sel.installed.begin(), sel.installed.end(),
-                  [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
-                      return installed_before(lhs.satSolvable(), rhs.satSolvable());
-                  });
-        sort_available_items(sel.available);
+        sel.sort_items();
         return sel;
     }
 
@@ -1088,14 +1088,19 @@ struct Selection {
     }
 
     void sort_items() {
-        std::sort(installed.begin(), installed.end(),
-                  [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
-                      return installed_before(lhs.satSolvable(), rhs.satSolvable());
-                  });
+        if (installed.size() > 1) {
+            std::sort(installed.begin(), installed.end(),
+                      [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
+                          return installed_before(lhs.satSolvable(), rhs.satSolvable());
+                      });
+        }
         sort_available_items(available);
     }
 
     static void sort_available_items(std::vector<zypp::PoolItem>& available) {
+        if (available.size() <= 1) {
+            return;
+        }
         struct Entry {
             zypp::PoolItem item;
             bool black;
@@ -1425,13 +1430,38 @@ Selection find_selection(const std::string& spec, bool installed_only,
             }
         }
 
+        // Resolve all providers in one grouped pass over the pool instead of
+        // issuing a separate PoolQuery per provided name.
+        std::unordered_map<IdentId, size_t> ident_index;
+        ident_index.reserve(idents.size());
+        std::vector<Selection> selections(idents.size());
+        for (size_t i = 0; i < idents.size(); ++i) {
+            ident_index.emplace(idents[i].first, i);
+            selections[i].kind = kind;
+            selections[i].name = idents[i].second;
+        }
+        if (!idents.empty()) {
+            for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
+                if (!solv || !solv.isKind(kind)) {
+                    continue;
+                }
+                const auto found = ident_index.find(solv.ident().id());
+                if (found == ident_index.end()) {
+                    continue;
+                }
+                zypp::PoolItem item(solv);
+                if (item) {
+                    selections[found->second].add_item(item);
+                }
+            }
+        }
+
         Selection fallback;
-        for (const auto& [ident, name] : idents) {
-            (void)ident;
-            Selection candidate = Selection::find(kind, name);
+        for (auto& candidate : selections) {
             if (!candidate.exists) {
                 continue;
             }
+            candidate.sort_items();
             if (installed_only) {
                 if (candidate.installed_obj()) {
                     return candidate;
@@ -1520,9 +1550,12 @@ void add_lock_conflict(zypp::Resolver& resolver, const zypp::PoolItem& item) {
 }
 
 std::string entries_json(const char* key, std::vector<PackageEntry> entries) {
-    std::sort(entries.begin(), entries.end(), [](const PackageEntry& lhs, const PackageEntry& rhs) {
-        return lhs.first < rhs.first;
-    });
+    if (entries.size() > 1) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const PackageEntry& lhs, const PackageEntry& rhs) {
+                      return lhs.first < rhs.first;
+                  });
+    }
 
     std::ostringstream out;
     out << "{\"" << key << "\":[";
@@ -2138,27 +2171,49 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
     std::vector<std::pair<std::string, std::vector<std::string>>> licenses;
 
     // Installed packages grouped by ident, so each transaction step can find
-    // its previous version without building a ResPoolProxy.
-    std::unordered_map<IdentId, std::vector<zypp::PoolItem>> installed_by_ident;
-    const zypp::Repository system_repo =
-        zypp::sat::Pool::instance().findSystemRepo();
-    if (system_repo) {
-        for (const auto& installed_solv : system_repo.solvables()) {
-            if (!installed_solv) {
-                continue;
-            }
-            zypp::PoolItem item(installed_solv);
-            if (item) {
-                installed_by_ident[installed_solv.ident().id()].push_back(item);
-            }
+    // its previous version without building a ResPoolProxy. Only collect the
+    // idents referenced by the transaction; a full scan/sort of the installed
+    // pool is wasteful when only a few packages are affected.
+    std::unordered_set<IdentId> plan_idents;
+    for (const auto& step : transaction.action()) {
+        if (step.stepType() == zypp::sat::Transaction::TRANSACTION_IGNORE) {
+            continue;
         }
-        for (auto& [ident, items] : installed_by_ident) {
-            (void)ident;
-            std::sort(items.begin(), items.end(),
-                      [](const zypp::PoolItem& lhs, const zypp::PoolItem& rhs) {
-                          return installed_before(lhs.satSolvable(),
-                                                  rhs.satSolvable());
-                      });
+        const zypp::sat::Solvable solv = step.satSolvable();
+        if (solv) {
+            plan_idents.insert(solv.ident().id());
+        }
+    }
+    std::unordered_map<IdentId, std::vector<zypp::PoolItem>> installed_by_ident;
+    if (!plan_idents.empty()) {
+        const zypp::Repository system_repo =
+            zypp::sat::Pool::instance().findSystemRepo();
+        if (system_repo) {
+            installed_by_ident.reserve(plan_idents.size());
+            for (const auto& installed_solv : system_repo.solvables()) {
+                if (!installed_solv) {
+                    continue;
+                }
+                const IdentId ident = installed_solv.ident().id();
+                if (plan_idents.find(ident) == plan_idents.end()) {
+                    continue;
+                }
+                zypp::PoolItem item(installed_solv);
+                if (item) {
+                    installed_by_ident[ident].push_back(item);
+                }
+            }
+            for (auto& [ident, items] : installed_by_ident) {
+                (void)ident;
+                if (items.size() > 1) {
+                    std::sort(items.begin(), items.end(),
+                              [](const zypp::PoolItem& lhs,
+                                 const zypp::PoolItem& rhs) {
+                                  return installed_before(lhs.satSolvable(),
+                                                          rhs.satSolvable());
+                              });
+                }
+            }
         }
     }
 
@@ -3444,6 +3499,7 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             load_system_only(*ctx);
             FastCatalog catalog = build_catalog(res_kind, nullptr, false);
             std::vector<PackageJsonRef> refs;
+            refs.reserve(catalog.size());
             for (auto& [ident, entry] : catalog) {
                 (void)ident;
                 if (!entry.installed) {
@@ -3465,6 +3521,7 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             }
             FastCatalog catalog = build_catalog(res_kind, nullptr, true);
             std::vector<PackageJsonRef> refs;
+            refs.reserve(catalog.size());
             for (auto& [ident, entry] : catalog) {
                 (void)ident;
                 zypp::sat::Solvable update;
@@ -3501,6 +3558,7 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
             (installed_only || available_only) ? &idents : nullptr;
         FastCatalog catalog = build_catalog(res_kind, filter, true);
         std::vector<PackageJsonRef> refs;
+        refs.reserve(catalog.size());
         for (auto& [ident, entry] : catalog) {
             (void)ident;
             if (installed_only && !entry.installed) {
@@ -3905,17 +3963,23 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         // difference over the whole call.
         std::vector<zypp::Pathname> measured;
         if (all_repos) {
-            // Includes cache directories of repositories that no longer exist.
-            measured = {options.repoPackagesCachePath, options.repoSolvCachePath,
-                        options.repoRawCachePath};
+            // Includes cache directories of repositories that no longer exist,
+            // but only those belonging to the requested categories.
+            if (packages != 0) {
+                measured.push_back(options.repoPackagesCachePath);
+            }
+            if (metadata != 0) {
+                measured.push_back(options.repoSolvCachePath);
+                // zypper drops the installed packages' cache with the others.
+                targets.push_back(options.repoSolvCachePath / "@System");
+            }
+            if (raw_metadata != 0) {
+                measured.push_back(options.repoRawCachePath);
+            }
             measured.insert(measured.end(), alternate_packages.begin(),
                             alternate_packages.end());
             if (raw_metadata != 0 && system_root) {
                 measured.push_back(geoip);
-            }
-            if (metadata != 0) {
-                // zypper drops the installed packages' cache with the others.
-                targets.push_back(options.repoSolvCachePath / "@System");
             }
         } else {
             measured = targets;

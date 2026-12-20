@@ -451,6 +451,7 @@ pub fn dispatch(
                     clean_deps: false,
                     force_resolution: None,
                     from_repos,
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -492,6 +493,7 @@ pub fn dispatch(
                     clean_deps,
                     force_resolution,
                     from_repos: Vec::new(),
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -528,6 +530,7 @@ pub fn dispatch(
                     clean_deps: false,
                     force_resolution: None,
                     from_repos,
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -564,6 +567,7 @@ pub fn dispatch(
                     clean_deps: false,
                     force_resolution: None,
                     from_repos,
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -596,6 +600,7 @@ pub fn dispatch(
                     clean_deps: false,
                     force_resolution: None,
                     from_repos: Vec::new(),
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -638,6 +643,7 @@ pub fn dispatch(
                     clean_deps: false,
                     force_resolution: None,
                     from_repos,
+                    plan_only: false,
                 },
                 ApplyOptions {
                     dry_run,
@@ -763,6 +769,8 @@ fn apply(
         auto_agree_with_licenses,
         auto_agree_with_product_licenses,
     } = options;
+    let mut request = request;
+    request.plan_only = dry_run;
     if !no_refresh
         && matches!(
             request.action,

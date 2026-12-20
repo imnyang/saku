@@ -162,6 +162,7 @@ char* saku_resolve(saku_ctx* ctx,
                    int no_recommends,
                    int clean_deps,
                    int force_resolution,
+                   int plan_only,
                    saku_problem_cb problem_callback,
                    void* problem_userdata,
                    char** error_out);

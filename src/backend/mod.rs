@@ -365,6 +365,9 @@ pub struct PlanRequest {
     /// remain visible to the solver for dependencies.
     #[serde(default)]
     pub from_repos: Vec<String>,
+    /// The plan will not be committed, so no target object is needed.
+    #[serde(default)]
+    pub plan_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]

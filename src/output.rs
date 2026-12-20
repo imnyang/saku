@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -195,20 +195,34 @@ impl Printer {
         }
 
         let headers = ["S", "Name", "Version", "Arch", "Repo", "Summary"];
-        let rows: Vec<Vec<String>> = packages
-            .iter()
-            .map(|package| {
-                vec![
-                    if package.is_installed() { "i" } else { " " }.to_string(),
-                    package.name.clone(),
-                    package.version.clone(),
-                    package.arch.clone(),
-                    package.repo.clone(),
-                    package.summary.clone(),
-                ]
-            })
-            .collect();
-        print_table(&headers, &rows);
+        let mut widths: [usize; 6] = [1, 4, 7, 4, 4, 7];
+        for package in packages {
+            widths[1] = widths[1].max(package.name.chars().count());
+            widths[2] = widths[2].max(package.version.chars().count());
+            widths[3] = widths[3].max(package.arch.chars().count());
+            widths[4] = widths[4].max(package.repo.chars().count());
+            widths[5] = widths[5].max(package.summary.chars().count());
+        }
+
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let _ = write_table_row(&mut out, &headers, &widths);
+        let separators: [String; 6] = std::array::from_fn(|index| "-".repeat(widths[index]));
+        let separator_refs: [&str; 6] = std::array::from_fn(|index| separators[index].as_str());
+        let _ = write_table_row(&mut out, &separator_refs, &widths);
+        for package in packages {
+            let status = if package.is_installed() { "i" } else { " " };
+            let cells: [&str; 6] = [
+                status,
+                package.name.as_str(),
+                package.version.as_str(),
+                package.arch.as_str(),
+                package.repo.as_str(),
+                package.summary.as_str(),
+            ];
+            let _ = write_table_row(&mut out, &cells, &widths);
+        }
+        let _ = out.flush();
     }
 
     pub fn patches(&self, patches: &[Patch]) {
@@ -1880,35 +1894,42 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
         }
     }
 
-    print_row(
-        &headers.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        &widths,
-    );
-    print_row(
-        &widths
-            .iter()
-            .map(|width| "-".repeat(*width))
-            .collect::<Vec<_>>(),
-        &widths,
-    );
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let _ = write_table_row(&mut out, headers, &widths);
+    let separators: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+    let separator_refs: Vec<&str> = separators.iter().map(String::as_str).collect();
+    let _ = write_table_row(&mut out, &separator_refs, &widths);
     for row in rows {
-        print_row(row, &widths);
+        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        let _ = write_table_row(&mut out, &cells, &widths);
     }
+    let _ = out.flush();
 }
 
-fn print_row(cells: &[String], widths: &[usize]) {
-    let mut line = String::new();
+fn write_table_row<W: Write>(out: &mut W, cells: &[&str], widths: &[usize]) -> io::Result<()> {
+    const SPACES: &[u8] = b"                                                                ";
     for (index, cell) in cells.iter().enumerate() {
         if index > 0 {
-            line.push_str(" | ");
+            out.write_all(b" | ")?;
         }
-        line.push_str(cell);
-        if index + 1 < cells.len() {
-            let padding = widths[index].saturating_sub(cell.chars().count());
-            line.push_str(&" ".repeat(padding));
+        if index + 1 == cells.len() {
+            out.write_all(cell.trim_end().as_bytes())?;
+        } else {
+            out.write_all(cell.as_bytes())?;
+            let mut padding = widths
+                .get(index)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(cell.chars().count());
+            while padding > 0 {
+                let chunk = padding.min(SPACES.len());
+                out.write_all(&SPACES[..chunk])?;
+                padding -= chunk;
+            }
         }
     }
-    println!("{}", line.trim_end());
+    out.write_all(b"\n")
 }
 
 fn process_services(processes: &[ProcessInfo]) -> Vec<String> {

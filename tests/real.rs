@@ -305,6 +305,73 @@ fn real_search_finds_available_package() {
 }
 
 #[test]
+fn real_installed_listing_reports_installed_versions() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "packages", "--installed"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(!packages.is_empty(), "live system must have packages");
+    for package in packages {
+        assert_eq!(
+            package["version"], package["installed_version"],
+            "installed listing must show the installed version: {package}"
+        );
+        assert!(
+            !package["repo"].as_str().unwrap_or_default().is_empty(),
+            "installed package must name a repository: {package}"
+        );
+    }
+}
+
+#[test]
+fn real_updates_are_installable_candidates() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "packages", "--updates"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    for package in packages {
+        assert!(package["installed_version"].is_string(), "{package}");
+        assert_ne!(
+            package["version"], package["installed_version"],
+            "update must differ from installed version: {package}"
+        );
+        assert!(
+            !package["repo"].as_str().unwrap_or_default().is_empty(),
+            "update must name its repository: {package}"
+        );
+    }
+}
+
+#[test]
+fn real_installed_search_and_batched_info() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "search", "bash", "--installed-only"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(!packages.is_empty(), "bash is part of a live system");
+    assert!(
+        packages
+            .iter()
+            .all(|package| package["installed_version"].is_string())
+    );
+
+    let value = run_saku(&["--json", "info", "bash", "rpm"]);
+    let names: Vec<&str> = value["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|package| package["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["bash", "rpm"]);
+}
+
+#[test]
 fn real_dup_dry_run_shape() {
     if !real_enabled() {
         return skip_real();

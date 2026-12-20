@@ -381,8 +381,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     }
     let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
     let chunk_count = bytes.len() / 4;
-    for index in 0..chunk_count {
-        let chunk = &bytes[index * 4..index * 4 + 4];
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
         let last = index + 1 == chunk_count;
         let v0 = base64_value(chunk[0])?;
         let v1 = base64_value(chunk[1])?;
@@ -453,11 +452,8 @@ fn blake2b512(data: &[u8]) -> [u8; 64] {
 
     fn compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
         let mut m = [0u64; 16];
-        for (index, word) in m.iter_mut().enumerate() {
-            let start = index * 8;
-            let bytes: [u8; 8] = block[start..start + 8]
-                .try_into()
-                .expect("chunk is 8 bytes");
+        for (word, bytes) in m.iter_mut().zip(block.as_slice().chunks_exact(8)) {
+            let bytes: [u8; 8] = bytes.try_into().expect("chunk is 8 bytes");
             *word = u64::from_le_bytes(bytes);
         }
         let mut v = [0u64; 16];
@@ -667,14 +663,14 @@ mod tests {
 
     fn decode_hex(text: &str) -> Vec<u8> {
         assert_eq!(text.len() & 1, 0);
-        let bytes = text.as_bytes();
-        let mut output = Vec::with_capacity(bytes.len() / 2);
-        for index in (0..bytes.len()).step_by(2) {
-            let high = (bytes[index] as char).to_digit(16).unwrap() as u8;
-            let low = (bytes[index + 1] as char).to_digit(16).unwrap() as u8;
-            output.push((high << 4) | low);
-        }
-        output
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let high = (pair[0] as char).to_digit(16).unwrap() as u8;
+                let low = (pair[1] as char).to_digit(16).unwrap() as u8;
+                (high << 4) | low
+            })
+            .collect()
     }
 
     fn sha256_hex(data: &[u8]) -> String {

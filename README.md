@@ -179,13 +179,15 @@ Real differences from zypper:
 - The transaction plan does not list packages that disappear because another package replaces them.
 - Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`).
 - `download` writes RPMs to the current directory (or `--directory DIR`) rather than zypper's package
-  cache, and `download --all-matches` is not implemented.
+  cache. `--all-matches` downloads the best version per matched package and may include dependencies
+  selected by the solver.
 - `removelocale` updates the requested locales list but does not remove already installed language
   packages; `addlocale` installs matching packages unless `--no-packages` is given.
 - `source-install` and `removeptf` use libzypp's solver on a best-effort basis. `source-install`
   requires source package metadata from an enabled repository.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
-  plugins. Some advanced `modifyservice` RIS list options (`--ar-to-enable`, etc.) are not implemented.
+  plugins. Some legacy short aliases (`-r`, `-R`, `-l`) cannot be used with `modifyservice` because
+  saku reserves them as global options; the long forms work.
 - Repository metadata and packages are downloaded by saku's Rust downloader rather than libzypp's,
   which is why `refresh` is faster. Set `SAKU_DOWNLOADER=libzypp` to use libzypp's downloader.
 

@@ -832,20 +832,25 @@ fn verify_inr_purge_and_removeptf_commit_paths() {
 }
 
 #[test]
-fn download_aliases_installed_packages_and_all_matches_errors() {
-    let unsupported = run_saku(
+fn download_aliases_installed_packages_and_all_matches() {
+    let matched = run_json(
         &[
             "--json",
             "download",
             "htop",
             "--all-matches",
+            "--dry-run",
             "--no-refresh",
         ],
         None,
     );
-    assert!(!unsupported.status.success());
+    assert_eq!(matched["dry_run"], true);
     assert!(
-        String::from_utf8_lossy(&unsupported.stderr).contains("--all-matches is not supported")
+        matched["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["name"] == "htop")
     );
 
     let state = temp_state("download");

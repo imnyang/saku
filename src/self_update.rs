@@ -196,7 +196,12 @@ fn download_release(checksum_url: &Url, archive_url: &Url, target: &Path) -> Res
 }
 
 fn parse_sha256(text: &str) -> Option<String> {
-    let hex = text.split_whitespace().next()?;
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let hex = line.split_whitespace().next()?;
     (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| hex.to_ascii_lowercase())
 }
@@ -373,23 +378,34 @@ mod tests {
         fs::read(archive).unwrap()
     }
 
-    fn serve_release(version: &str) -> (Url, Requests) {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = build_archive(dir.path(), version);
-        let hex = sha256_hex(&archive);
+    fn serve_release_parts(
+        version: &str,
+        archive: Vec<u8>,
+        checksum: Option<&str>,
+    ) -> (Url, Requests) {
         let arch = std::env::consts::ARCH;
         let tag_path = format!("/releases/tag/v{version}");
         let tag_location = tag_path.clone().into_bytes();
         let sum_path = format!("/latest/download/saku-{arch}.tar.gz.sha256");
         let archive_path = format!("/latest/download/saku-{arch}.tar.gz");
-        let sum = format!("{hex}  saku-{arch}.tar.gz\n").into_bytes();
-        let (url, requests) = serve(vec![
+        let mut files: Vec<(&str, u16, Vec<u8>)> = vec![
             ("/latest", 302, tag_location),
             (tag_path.as_str(), 200, b"<html></html>".to_vec()),
-            (sum_path.as_str(), 200, sum),
-            (archive_path.as_str(), 200, archive),
-        ]);
-        (url, requests)
+        ];
+        if let Some(sum) = checksum {
+            files.push((sum_path.as_str(), 200, sum.as_bytes().to_vec()));
+        }
+        files.push((archive_path.as_str(), 200, archive));
+        serve(files)
+    }
+
+    fn serve_release(version: &str) -> (Url, Requests) {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), version);
+        let hex = sha256_hex(&archive);
+        let arch = std::env::consts::ARCH;
+        let sum = format!("{hex}  saku-{arch}.tar.gz\n");
+        serve_release_parts(version, archive, Some(&sum))
     }
 
     #[test]
@@ -434,8 +450,90 @@ mod tests {
             fs::read_to_string(prefix.path().join(DATA_FILES[0])).unwrap(),
             "new share/man/man1/saku.1 9.9.9"
         );
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|path| path.ends_with(".sha256")));
+        assert!(requests.iter().any(|path| path.ends_with(".tar.gz")));
+    }
+
+    fn assert_installed_files_unchanged(prefix: &Path) {
+        assert_eq!(fs::read(prefix.join(BIN_FILE)).unwrap(), b"old binary");
+        assert_eq!(fs::read(prefix.join(DATA_FILES[0])).unwrap(), b"old man");
+    }
+
+    fn prepare_installed_prefix() -> tempfile::TempDir {
+        let prefix = tempfile::tempdir().unwrap();
+        fs::create_dir_all(prefix.path().join("bin")).unwrap();
+        fs::write(prefix.path().join(BIN_FILE), b"old binary").unwrap();
+        fs::create_dir_all(prefix.path().join("share/man/man1")).unwrap();
+        fs::write(prefix.path().join(DATA_FILES[0]), b"old man").unwrap();
+        prefix
+    }
+
+    #[test]
+    fn rejects_checksum_mismatch_without_touching_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), "9.9.9");
+        let wrong = "0".repeat(64);
+        let arch = std::env::consts::ARCH;
+        let sum = format!("{wrong}  saku-{arch}.tar.gz\n");
+        let (url, requests) = serve_release_parts("9.9.9", archive, Some(&sum));
+        let prefix = prepare_installed_prefix();
+
+        let err =
+            run_with_base(Some(prefix.path()), url.as_str(), std::env::consts::ARCH).unwrap_err();
+        assert!(
+            err.to_string().contains("checksum"),
+            "unexpected error: {err}"
+        );
+        assert_installed_files_unchanged(prefix.path());
         assert!(
             requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with(".tar.gz"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_checksum_file_without_touching_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), "9.9.9");
+        let (url, requests) = serve_release_parts("9.9.9", archive, Some("not a checksum\n"));
+        let prefix = prepare_installed_prefix();
+
+        let err =
+            run_with_base(Some(prefix.path()), url.as_str(), std::env::consts::ARCH).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid checksum file"),
+            "unexpected error: {err}"
+        );
+        assert_installed_files_unchanged(prefix.path());
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with(".tar.gz"))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_checksum_file_without_touching_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build_archive(dir.path(), "9.9.9");
+        let (url, requests) = serve_release_parts("9.9.9", archive, None);
+        let prefix = prepare_installed_prefix();
+
+        let err =
+            run_with_base(Some(prefix.path()), url.as_str(), std::env::consts::ARCH).unwrap_err();
+        assert!(
+            err.to_string().contains(".sha256"),
+            "unexpected error: {err}"
+        );
+        assert_installed_files_unchanged(prefix.path());
+        assert!(
+            !requests
                 .lock()
                 .unwrap()
                 .iter()
@@ -472,6 +570,9 @@ mod tests {
             Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into())
         );
         assert_eq!(parse_sha256("not a checksum"), None);
+        assert_eq!(parse_sha256(""), None);
+        let valid = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        assert_eq!(parse_sha256(&format!("{valid}\n{valid}\n")), None);
         assert!(version_is_newer("0.2.0", "0.1.1"));
         assert!(!version_is_newer("0.1.1", "0.1.1"));
         assert!(!version_is_newer("0.1.0", "0.1.1"));

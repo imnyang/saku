@@ -56,6 +56,35 @@ impl PackageFile {
     }
 }
 
+/// Acquire a download lane while continuing to drain progress events.
+async fn wait_for_lane(
+    lanes: &Arc<Semaphore>,
+    receiver: &mut mpsc::UnboundedReceiver<Progress>,
+    meter: &mut Meter,
+    sink: &mut dyn EventSink,
+) -> tokio::sync::OwnedSemaphorePermit {
+    loop {
+        match lanes.clone().try_acquire_owned() {
+            Ok(permit) => return permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                tokio::select! {
+                    permit = lanes.clone().acquire_owned() => {
+                        return permit.expect("never closed");
+                    }
+                    progress = receiver.recv() => {
+                        if let Some(progress) = progress {
+                            meter.update(progress, sink);
+                        }
+                    }
+                }
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                unreachable!("lane semaphore is never closed")
+            }
+        }
+    }
+}
+
 /// Download what is missing. Files that fail are left for libzypp.
 pub fn prefetch(set: PackageSet, sink: &mut dyn EventSink) -> Result<(), FetchError> {
     if !set.settings.enabled() {
@@ -85,12 +114,14 @@ pub fn prefetch(set: PackageSet, sink: &mut dyn EventSink) -> Result<(), FetchEr
         let _ = sender.send(Progress::Expect(
             jobs.iter().filter_map(|job| job.size).sum(),
         ));
+        let mut meter = Meter::default();
         let mut tasks = JoinSet::new();
-        // Acquiring a lane before spawning keeps task start order deterministic:
-        // the small probe files really go first, one per mirror.
+        // Driving lane acquisition by hand keeps task start order deterministic
+        // (the small probe files really go first, one per mirror) while still
+        // consuming progress events as downloads run.
         let lanes = Arc::new(Semaphore::new(max_connections));
         for job in jobs {
-            let permit = lanes.clone().acquire_owned().await.expect("never closed");
+            let permit = wait_for_lane(&lanes, &mut receiver, &mut meter, sink).await;
             let (fetcher, sender) = (fetcher.clone(), sender.clone());
             tasks.spawn(async move {
                 let _permit = permit;
@@ -99,7 +130,6 @@ pub fn prefetch(set: PackageSet, sink: &mut dyn EventSink) -> Result<(), FetchEr
             });
         }
         drop(sender);
-        let mut meter = Meter::default();
         while let Some(progress) = receiver.recv().await {
             meter.update(progress, sink);
         }

@@ -150,6 +150,7 @@ struct RepoBuilder {
     gpgkey: Option<String>,
     priority: i32,
     autorefresh: bool,
+    keeppackages: bool,
 }
 
 impl RepoBuilder {
@@ -163,6 +164,7 @@ impl RepoBuilder {
             gpgkey: None,
             priority: DEFAULT_PRIORITY,
             autorefresh: false,
+            keeppackages: false,
         }
     }
 
@@ -174,6 +176,7 @@ impl RepoBuilder {
             "gpgcheck" => self.gpg_check = parse_bool(value, true),
             "gpgkey" => self.gpgkey = value.split_whitespace().next().map(str::to_string),
             "autorefresh" => self.autorefresh = parse_bool(value, false),
+            "keeppackages" => self.keeppackages = parse_bool(value, false),
             "priority" => self.priority = parse_priority(value),
             _ => {}
         }
@@ -189,6 +192,7 @@ impl RepoBuilder {
             gpgkey: self.gpgkey,
             priority: self.priority,
             autorefresh: self.autorefresh,
+            keeppackages: self.keeppackages,
         }
     }
 }
@@ -214,8 +218,8 @@ pub fn parse_priority(value: &str) -> i32 {
 }
 
 /// Serializes repositories into zypper-style `.repo` text, as written by
-/// `zypper lr --export`. Fields saku does not track (`path`, `type`,
-/// `keeppackages`) are omitted; the result round-trips through [`parse`].
+/// `zypper lr --export`. Fields saku does not track (`path`, `type`) are
+/// omitted; the result round-trips through [`parse`].
 pub fn to_ini(repos: &[Repo]) -> String {
     let mut text = String::new();
     for repo in repos {
@@ -224,6 +228,7 @@ pub fn to_ini(repos: &[Repo]) -> String {
         text.push_str(&format!("enabled = {}\n", u8::from(repo.enabled)));
         text.push_str(&format!("autorefresh = {}\n", u8::from(repo.autorefresh)));
         text.push_str(&format!("baseurl = {}\n", repo.url));
+        text.push_str(&format!("keeppackages = {}\n", u8::from(repo.keeppackages)));
         text.push_str(&format!("gpgcheck = {}\n", u8::from(repo.gpg_check)));
         if let Some(gpgkey) = &repo.gpgkey {
             text.push_str(&format!("gpgkey = {gpgkey}\n"));
@@ -273,6 +278,7 @@ enabled = 0
 gpgcheck = 0
 gpgkey = https://one.example/key.asc
 autorefresh = 1
+keeppackages = 1
 priority = 10
 
 [two]
@@ -293,6 +299,7 @@ unknown=ignored
             Some("https://one.example/key.asc")
         );
         assert!(repos[0].autorefresh);
+        assert!(repos[0].keeppackages);
         assert_eq!(repos[0].priority, 10);
 
         assert_eq!(repos[1].alias, "two");
@@ -301,6 +308,7 @@ unknown=ignored
         assert!(repos[1].gpg_check);
         assert_eq!(repos[1].gpgkey, None);
         assert!(!repos[1].autorefresh);
+        assert!(!repos[1].keeppackages);
         assert_eq!(repos[1].priority, DEFAULT_PRIORITY);
     }
 
@@ -334,11 +342,13 @@ unknown=ignored
             gpgkey: Some("https://download.opensuse.org/repo/key.asc".into()),
             priority: DEFAULT_PRIORITY,
             autorefresh: true,
+            keeppackages: true,
         }];
 
         let text = to_ini(&repos);
         let parsed = parse(&text);
         assert_eq!(parsed, repos);
+        assert!(text.contains("keeppackages = 1"));
         // Default priority is omitted from the export, like zypper does.
         assert!(!text.contains("priority"));
     }

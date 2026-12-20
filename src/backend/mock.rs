@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, Package, PackageFilter,
-    PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest, ProcessFile,
-    ProcessInfo, RefreshReport, Repo, RepoRefresh, TransactionPlan,
+    DownloadMode, Event, EventSink, LicenseAgreement, LicensePackage, ModifyRepoRequest, Package,
+    PackageFilter, PackageKind, Patch, PlanAction, PlanActionGroup, PlanActionKind, PlanRequest,
+    ProcessFile, ProcessInfo, RefreshReport, Repo, RepoRefresh, TransactionPlan,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -154,11 +154,43 @@ impl Backend for MockBackend {
             enabled: request.enabled,
             gpg_check: request.gpg_check,
             gpgkey: request.gpgkey.clone(),
-            priority: request.priority.unwrap_or(99),
+            priority: request
+                .priority
+                .map(|priority| if priority >= 1 { priority } else { 99 })
+                .unwrap_or(99),
             autorefresh: request.autorefresh,
+            keeppackages: request.keeppackages,
         };
         state.repos.push(repo.clone());
         Ok(repo)
+    }
+
+    fn modify_repo(&self, request: &ModifyRepoRequest) -> Result<Repo> {
+        let mut state = self.state.lock().unwrap();
+        let repo = state
+            .repos
+            .iter_mut()
+            .find(|repo| repo.alias == request.alias)
+            .ok_or_else(|| Error::RepoNotFound(request.alias.clone()))?;
+        if let Some(name) = &request.name {
+            repo.name = name.clone();
+        }
+        if let Some(enabled) = request.enabled {
+            repo.enabled = enabled;
+        }
+        if let Some(gpg_check) = request.gpg_check {
+            repo.gpg_check = gpg_check;
+        }
+        if let Some(priority) = request.priority {
+            repo.priority = if priority >= 1 { priority } else { 99 };
+        }
+        if let Some(autorefresh) = request.autorefresh {
+            repo.autorefresh = autorefresh;
+        }
+        if let Some(keeppackages) = request.keeppackages {
+            repo.keeppackages = keeppackages;
+        }
+        Ok(repo.clone())
     }
 
     fn remove_repo(&self, alias: &str) -> Result<()> {
@@ -263,6 +295,31 @@ impl Backend for MockBackend {
             })
             .ok_or_else(|| Error::PackageNotFound(spec.to_string()))?;
         Ok(vec![view(package, &state.installed)])
+    }
+
+    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+        if kind != PackageKind::Package {
+            return Ok(Vec::new());
+        }
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state = self.state.lock().unwrap();
+        let allowed = self.allowed_repos();
+        let mut results: Vec<Package> = state
+            .catalog
+            .iter()
+            .filter(|package| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&package.repo))
+                    && provides_package(package, spec)
+            })
+            .map(|package| view(package, &state.installed))
+            .collect();
+        results.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(results)
     }
 
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>> {
@@ -728,6 +785,35 @@ fn has_update(package: &Package) -> bool {
     )
 }
 
+fn provides_package(package: &Package, spec: &str) -> bool {
+    let base_spec = spec.split_whitespace().next().unwrap_or(spec);
+    if package.name == spec || package.name == base_spec {
+        return true;
+    }
+    let capabilities: &[&str] = match package.name.as_str() {
+        "firefox" => &["web_browser", "firefox-esr"],
+        "git" => &["git-core"],
+        "kernel-default" => &["kernel"],
+        "vim" => &["vi"],
+        "zypper" => &["package_manager"],
+        _ => &[],
+    };
+    if capabilities.contains(&spec) || capabilities.contains(&base_spec) {
+        return true;
+    }
+    if let Some(inner) = base_spec
+        .strip_prefix("command(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return inner == package.name.as_str();
+    }
+    // Shared library capabilities look like `libfoo.so.1()(64bit)`.
+    if let Some((provider, _)) = base_spec.split_once(".so") {
+        return !provider.is_empty() && provider == package.name.as_str();
+    }
+    false
+}
+
 fn resolve_installed<'a>(installed: &'a BTreeMap<String, String>, spec: &str) -> Option<&'a str> {
     installed.get_key_value(spec).map(|(name, _)| name.as_str())
 }
@@ -784,6 +870,7 @@ fn repo(alias: &str, name: &str, url: &str) -> Repo {
         gpgkey: None,
         priority: 99,
         autorefresh: true,
+        keeppackages: false,
     }
 }
 

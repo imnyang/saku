@@ -75,7 +75,22 @@ char* saku_add_repo(saku_ctx* ctx,
                     int gpg_check,
                     int priority,
                     int autorefresh,
+                    int keeppackages,
                     char** error_out);
+
+/*
+ * Applies changes to an existing repository. `name` is NULL when unchanged;
+ * boolean and priority arguments use -1 for unchanged.
+ */
+char* saku_modify_repo(saku_ctx* ctx,
+                       const char* alias,
+                       const char* name,
+                       int enabled,
+                       int gpg_check,
+                       int priority,
+                       int autorefresh,
+                       int keeppackages,
+                       char** error_out);
 
 char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out);
 
@@ -122,6 +137,10 @@ char* saku_search(saku_ctx* ctx,
                   const char* kind,
                   char** error_out);
 char* saku_info(saku_ctx* ctx, const char* spec, const char* kind, char** error_out);
+char* saku_what_provides(saku_ctx* ctx,
+                         const char* spec,
+                         const char* kind,
+                         char** error_out);
 char* saku_packages(saku_ctx* ctx,
                     int installed_only,
                     int available_only,

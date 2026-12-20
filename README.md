@@ -115,10 +115,11 @@ sudo saku self-update
 | `dup` | | Upgrade the distribution |
 | `search` | `se` | Search packages |
 | `info` | `if` | Show package details |
+| `what-provides` | `wp` | Find packages providing a capability |
 | `packages` | `pa` | List packages (`--installed`, `--available`, `--updates`) |
 | `refresh` | `ref` | Refresh repository metadata |
 | `repos` | `lr` | List repositories, or save them with `--export` |
-| `addrepo`, `rmrepo` | `ar`, `rr` | Add or remove a repository |
+| `addrepo`, `modifyrepo`, `rmrepo` | `ar`, `mr`, `rr` | Add, modify or remove a repository |
 | `locks` | `ll` | List package locks |
 | `addlock`, `removelock` | `al`, `rl` | Add or remove a package lock |
 | `ps` | | List running processes using deleted files (`-s`, `--print`) |
@@ -144,8 +145,8 @@ rest.
   unattended mode.
 - The transaction plan does not list packages that disappear because another package replaces them.
 - `--repo` hides all other repositories from queries, refreshes and the resolver. `--from`
-  restricts install/reinstall candidates and `dup` upgrades, while other repositories still
-  satisfy dependencies. `update` does not accept `--from`.
+  restricts install/reinstall/update candidates and `dup` upgrades, while other repositories
+  still satisfy dependencies.
 - There is no XML output, shell mode or support for zypper plugins.
 
 ## Troubleshooting

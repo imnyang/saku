@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use serde_json::json;
 
 use crate::backend::{
-    AddRepoRequest, Backend, CleanRequest, ConflictResolver, DownloadMode, PackageFilter,
-    PackageKind, PlanActionGroup, PlanRequest, Repo, ResolverProblem,
+    AddRepoRequest, Backend, CleanRequest, ConflictResolver, DownloadMode, ModifyRepoRequest,
+    PackageFilter, PackageKind, PlanActionGroup, PlanRequest, Repo, ResolverProblem,
 };
 use crate::cli::Command;
 use crate::error::{Error, Result};
@@ -13,17 +13,25 @@ use crate::output::Printer;
 
 /// Resolve repository specs (alias, name, number or URI) to aliases.
 pub fn resolve_repo_specs(repos: &[Repo], specs: &[String]) -> Result<Vec<String>> {
+    resolve_repo_specs_impl(repos, specs, true)
+}
+
+fn resolve_repo_specs_impl(
+    repos: &[Repo],
+    specs: &[String],
+    require_enabled: bool,
+) -> Result<Vec<String>> {
     let mut aliases: Vec<String> = Vec::new();
     for spec in specs {
-        let Some((index, repo)) = repos
+        let Some(repo) = repos
             .iter()
             .enumerate()
             .find(|(index, repo)| repo_matches(repo, index + 1, spec))
+            .map(|(_, repo)| repo)
         else {
             return Err(Error::RepoNotFound(spec.clone()));
         };
-        let _ = index;
-        if !repo.enabled {
+        if require_enabled && !repo.enabled {
             return Err(Error::Backend(format!(
                 "repository '{}' is disabled",
                 repo.alias
@@ -61,6 +69,16 @@ fn resolve_from_repos(backend: &dyn Backend, specs: &[String]) -> Result<Vec<Str
     resolve_repo_specs(&backend.repos()?, specs)
 }
 
+fn normalize_priority(priority: Option<i32>) -> Option<i32> {
+    priority.map(|value| {
+        if value >= 1 {
+            value
+        } else {
+            crate::repo_file::DEFAULT_PRIORITY
+        }
+    })
+}
+
 fn add_repo_requests(
     url: String,
     alias: Option<String>,
@@ -68,7 +86,10 @@ fn add_repo_requests(
     disabled: bool,
     no_gpgcheck: bool,
     priority: Option<i32>,
+    refresh: bool,
+    keeppackages: bool,
 ) -> Result<Vec<AddRepoRequest>> {
+    let priority = normalize_priority(priority);
     let Some(entries) = crate::repo_file::load_source(&url)? else {
         return Ok(vec![AddRepoRequest {
             url,
@@ -78,7 +99,8 @@ fn add_repo_requests(
             gpg_check: !no_gpgcheck,
             gpgkey: None,
             priority,
-            autorefresh: true,
+            autorefresh: refresh,
+            keeppackages,
         }]);
     };
 
@@ -105,7 +127,12 @@ fn add_repo_requests(
                 gpg_check: if no_gpgcheck { false } else { entry.gpg_check },
                 gpgkey: entry.gpgkey,
                 priority: priority.or(Some(entry.priority)),
-                autorefresh: entry.autorefresh,
+                autorefresh: if refresh { true } else { entry.autorefresh },
+                keeppackages: if keeppackages {
+                    true
+                } else {
+                    entry.keeppackages
+                },
             }
         })
         .collect())
@@ -128,6 +155,7 @@ pub fn dispatch(
             Command::Repos { .. }
                 | Command::Search { .. }
                 | Command::Info { .. }
+                | Command::WhatProvides { .. }
                 | Command::Packages { .. }
                 | Command::ListPatches { .. }
                 | Command::Locks
@@ -172,8 +200,19 @@ pub fn dispatch(
             disabled,
             no_gpgcheck,
             priority,
+            refresh,
+            keeppackages,
         } => {
-            let requests = add_repo_requests(url, alias, name, disabled, no_gpgcheck, priority)?;
+            let requests = add_repo_requests(
+                url,
+                alias,
+                name,
+                disabled,
+                no_gpgcheck,
+                priority,
+                refresh,
+                keeppackages,
+            )?;
             let mut repos = Vec::new();
             for request in &requests {
                 match backend.add_repo(request) {
@@ -195,6 +234,116 @@ pub fn dispatch(
             } else {
                 for repo in &repos {
                     out.note(format!("Repository '{}' added.", repo.alias));
+                }
+            }
+        }
+
+        Command::Modifyrepo {
+            repos: repo_specs,
+            all,
+            name,
+            enable,
+            disable,
+            check,
+            no_check,
+            priority,
+            refresh,
+            no_autorefresh,
+            keep_packages,
+            no_keep_packages,
+        } => {
+            if enable && disable {
+                return Err(Error::Backend(
+                    "cannot use --enable and --disable together".into(),
+                ));
+            }
+            if check && no_check {
+                return Err(Error::Backend(
+                    "cannot use --check and --no-check together".into(),
+                ));
+            }
+            let disable_refresh = no_autorefresh || (no_refresh && !refresh);
+            if refresh && disable_refresh {
+                return Err(Error::Backend(
+                    "cannot enable and disable automatic refresh together".into(),
+                ));
+            }
+            if keep_packages && no_keep_packages {
+                return Err(Error::Backend(
+                    "cannot use --keep-packages and --no-keep-packages together".into(),
+                ));
+            }
+
+            let enabled = if enable {
+                Some(true)
+            } else if disable {
+                Some(false)
+            } else {
+                None
+            };
+            let gpg_check = if check {
+                Some(true)
+            } else if no_check {
+                Some(false)
+            } else {
+                None
+            };
+            let autorefresh = if refresh {
+                Some(true)
+            } else if disable_refresh {
+                Some(false)
+            } else {
+                None
+            };
+            let keeppackages = if keep_packages {
+                Some(true)
+            } else if no_keep_packages {
+                Some(false)
+            } else {
+                None
+            };
+            let priority = normalize_priority(priority);
+
+            if name.is_none()
+                && enabled.is_none()
+                && gpg_check.is_none()
+                && priority.is_none()
+                && autorefresh.is_none()
+                && keeppackages.is_none()
+            {
+                return Err(Error::Backend("no repository changes requested".into()));
+            }
+
+            let known = backend.repos()?;
+            let aliases: Vec<String> = if all {
+                known.iter().map(|repo| repo.alias.clone()).collect()
+            } else {
+                resolve_repo_specs_impl(&known, &repo_specs, false)?
+            };
+
+            let mut modified = Vec::new();
+            for alias in aliases {
+                let request = ModifyRepoRequest {
+                    alias,
+                    name: name.clone(),
+                    enabled,
+                    gpg_check,
+                    priority,
+                    autorefresh,
+                    keeppackages,
+                };
+                modified.push(backend.modify_repo(&request)?);
+            }
+
+            if out.json_mode() {
+                if modified.len() == 1 {
+                    out.emit_json(&json!({ "repo": &modified[0] }));
+                } else {
+                    out.emit_json(&json!({ "repos": &modified }));
+                }
+            } else {
+                for repo in &modified {
+                    out.note(format!("Repository '{}' modified.", repo.alias));
                 }
             }
         }
@@ -243,6 +392,23 @@ pub fn dispatch(
                 packages.extend(backend.info(spec, kind)?);
             }
             out.package_details(&packages);
+        }
+
+        Command::WhatProvides { capabilities, kind } => {
+            let mut packages: Vec<crate::backend::Package> = Vec::new();
+            for capability in &capabilities {
+                for package in backend.what_provides(capability, kind)? {
+                    if !packages.iter().any(|existing| {
+                        existing.name == package.name
+                            && existing.version == package.version
+                            && existing.arch == package.arch
+                            && existing.repo == package.repo
+                    }) {
+                        packages.push(package);
+                    }
+                }
+            }
+            out.packages(&packages);
         }
 
         Command::Packages {
@@ -376,6 +542,7 @@ pub fn dispatch(
 
         Command::Update {
             specs,
+            from,
             dry_run,
             download_only,
             download_mode,
@@ -383,6 +550,7 @@ pub fn dispatch(
             no_recommends,
             yes,
         } => {
+            let from_repos = resolve_from_repos(backend, &from)?;
             apply(
                 backend,
                 out,
@@ -394,7 +562,7 @@ pub fn dispatch(
                     no_recommends,
                     clean_deps: false,
                     force_resolution: None,
-                    from_repos: Vec::new(),
+                    from_repos,
                 },
                 ApplyOptions {
                     dry_run,

@@ -124,6 +124,7 @@ pub trait Backend {
     /// Hide all repositories except `aliases` from repository-based commands.
     fn set_repo_filter(&self, aliases: &[String]) -> Result<()>;
     fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo>;
+    fn modify_repo(&self, request: &ModifyRepoRequest) -> Result<Repo>;
     fn remove_repo(&self, alias: &str) -> Result<()>;
     fn refresh(
         &self,
@@ -138,6 +139,7 @@ pub trait Backend {
 
     fn search(&self, query: &str, descriptions: bool, kind: PackageKind) -> Result<Vec<Package>>;
     fn info(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
+    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>>;
     fn packages(&self, filter: &PackageFilter) -> Result<Vec<Package>>;
     fn patches(&self) -> Result<Vec<Patch>>;
 
@@ -180,6 +182,8 @@ pub struct Repo {
     pub gpgkey: Option<String>,
     pub priority: i32,
     pub autorefresh: bool,
+    #[serde(default)]
+    pub keeppackages: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +196,20 @@ pub struct AddRepoRequest {
     pub gpgkey: Option<String>,
     pub priority: Option<i32>,
     pub autorefresh: bool,
+    #[serde(default)]
+    pub keeppackages: bool,
+}
+
+/// Changes to apply to an existing repository. `None` keeps the current value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifyRepoRequest {
+    pub alias: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub gpg_check: Option<bool>,
+    pub priority: Option<i32>,
+    pub autorefresh: Option<bool>,
+    pub keeppackages: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]

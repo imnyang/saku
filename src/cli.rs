@@ -93,6 +93,71 @@ pub enum Command {
         /// Repository priority (lower wins)
         #[arg(long, value_name = "N")]
         priority: Option<i32>,
+
+        /// Enable automatic refresh of the repository
+        #[arg(short = 'f', long = "refresh")]
+        refresh: bool,
+
+        /// Keep downloaded packages in the cache
+        #[arg(short = 'k', long = "keeppackages", alias = "keep-packages")]
+        keeppackages: bool,
+    },
+
+    /// Modify repository properties
+    #[command(alias = "mr")]
+    Modifyrepo {
+        /// Repository aliases, names, numbers or URIs (repeatable)
+        #[arg(
+            required_unless_present = "all",
+            num_args = 1..,
+            value_name = "ALIAS|NAME|#|URI"
+        )]
+        repos: Vec<String>,
+
+        /// Apply the changes to all repositories
+        #[arg(short = 'a', long)]
+        all: bool,
+
+        /// Human-readable repository name
+        #[arg(short = 'n', long, value_name = "NAME")]
+        name: Option<String>,
+
+        /// Enable the repository
+        #[arg(short = 'e', long)]
+        enable: bool,
+
+        /// Disable the repository
+        #[arg(short = 'd', long)]
+        disable: bool,
+
+        /// Enable GPG signature checking
+        #[arg(short = 'c', long = "check", alias = "gpgcheck")]
+        check: bool,
+
+        /// Disable GPG signature checking
+        #[arg(short = 'C', long = "no-check", alias = "no-gpgcheck")]
+        no_check: bool,
+
+        /// Repository priority (lower wins)
+        #[arg(short = 'p', long, value_name = "N")]
+        priority: Option<i32>,
+
+        /// Enable automatic refresh of the repository
+        #[arg(short = 'f', long = "refresh")]
+        refresh: bool,
+
+        /// Disable automatic refresh of the repository (verbatim `-F`; the
+        /// global `--no-refresh` flag is also honored for this command)
+        #[arg(short = 'F', long = "no-autorefresh")]
+        no_autorefresh: bool,
+
+        /// Keep downloaded packages in the cache
+        #[arg(short = 'k', long = "keep-packages", alias = "keeppackages")]
+        keep_packages: bool,
+
+        /// Do not keep downloaded packages in the cache
+        #[arg(short = 'K', long = "no-keep-packages", alias = "no-keeppackages")]
+        no_keep_packages: bool,
     },
 
     /// Remove a repository
@@ -137,6 +202,17 @@ pub enum Command {
     Info {
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
+
+        /// Package type
+        #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
+        kind: PackageKind,
+    },
+
+    /// Search for packages providing a capability
+    #[command(alias = "wp")]
+    WhatProvides {
+        #[arg(required = true, num_args = 1.., value_name = "CAPABILITY")]
+        capabilities: Vec<String>,
 
         /// Package type
         #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
@@ -274,6 +350,10 @@ pub enum Command {
         /// Packages to update (all installed packages when omitted)
         #[arg(value_name = "SPEC")]
         specs: Vec<String>,
+
+        /// Restrict the update to the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
 
         /// Solve and print the transaction without committing
         #[arg(short = 'D', long)]

@@ -10,8 +10,9 @@ use crate::backend::procfs;
 use crate::backend::refresh::{self, RepoImporter};
 use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
-    DownloadMode, Event, EventSink, KeyTrust, Package, PackageFilter, PackageKind, Patch,
-    PlanActionGroup, PlanRequest, ProcessInfo, RefreshReport, Repo, ResolverProblem, SigningKey,
+    DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest, Package, PackageFilter,
+    PackageKind, Patch, PlanActionGroup, PlanRequest, ProcessInfo, RefreshReport, Repo,
+    ResolverProblem, SigningKey,
     TransactionPlan,
 };
 use crate::config::Config;
@@ -68,6 +69,18 @@ unsafe extern "C" {
         gpg_check: c_int,
         priority: c_int,
         autorefresh: c_int,
+        keeppackages: c_int,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_modify_repo(
+        ctx: *mut SakuCtx,
+        alias: *const c_char,
+        name: *const c_char,
+        enabled: c_int,
+        gpg_check: c_int,
+        priority: c_int,
+        autorefresh: c_int,
+        keeppackages: c_int,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_remove_repo(
@@ -111,6 +124,12 @@ unsafe extern "C" {
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_info(
+        ctx: *mut SakuCtx,
+        spec: *const c_char,
+        kind: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn saku_what_provides(
         ctx: *mut SakuCtx,
         spec: *const c_char,
         kind: *const c_char,
@@ -289,10 +308,46 @@ impl Backend for ZyppBackend {
                 request.gpg_check as c_int,
                 request.priority.unwrap_or(0),
                 request.autorefresh as c_int,
+                request.keeppackages as c_int,
                 &mut error,
             )
         };
         let response: Added = parse_output(output, error)?;
+        Ok(response.repo)
+    }
+
+    fn modify_repo(&self, request: &ModifyRepoRequest) -> Result<Repo> {
+        #[derive(serde::Deserialize)]
+        struct Modified {
+            repo: Repo,
+        }
+
+        let alias = cstring(&request.alias)?;
+        let name = request
+            .name
+            .as_deref()
+            .map(cstring)
+            .transpose()?;
+        let optional_flag = |value: Option<bool>| match value {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_modify_repo(
+                self.ctx,
+                alias.as_ptr(),
+                name.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
+                optional_flag(request.enabled),
+                optional_flag(request.gpg_check),
+                request.priority.unwrap_or(-1),
+                optional_flag(request.autorefresh),
+                optional_flag(request.keeppackages),
+                &mut error,
+            )
+        };
+        let response: Modified = parse_output(output, error)?;
         Ok(response.repo)
     }
 
@@ -393,6 +448,21 @@ impl Backend for ZyppBackend {
         let kind = cstring(kind.as_str())?;
         let mut error = ptr::null_mut();
         let output = unsafe { saku_info(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
+    }
+
+    fn what_provides(&self, spec: &str, kind: PackageKind) -> Result<Vec<Package>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<Package>,
+        }
+
+        let spec = cstring(spec)?;
+        let kind = cstring(kind.as_str())?;
+        let mut error = ptr::null_mut();
+        let output =
+            unsafe { saku_what_provides(self.ctx, spec.as_ptr(), kind.as_ptr(), &mut error) };
         let response: Packages = parse_output(output, error)?;
         Ok(response.packages)
     }

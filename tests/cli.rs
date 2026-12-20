@@ -164,21 +164,33 @@ fn from_restricts_install_candidates() {
 }
 
 #[test]
-fn from_restricts_dup_but_update_rejects_it() {
+fn from_restricts_dup_and_update_candidates() {
     let value = saku(&["--json", "dup", "--from", "repo-oss", "--dry-run"]);
     let actions = value["plan"]["actions"].as_array().expect("actions array");
     assert!(actions.iter().any(|a| a["name"] == "vim"));
     assert!(actions.iter().all(|a| a["repo"] == "repo-oss"));
     assert!(!actions.iter().any(|a| a["name"] == "kernel-default"));
 
+    let value = saku(&["--json", "update", "--from", "repo-oss", "--dry-run"]);
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    assert!(actions.iter().any(|a| a["name"] == "vim"));
+    assert!(actions.iter().all(|a| a["repo"] == "repo-oss"));
+    assert!(!actions.iter().any(|a| a["name"] == "kernel-default"));
+
+    let value = saku(&["--json", "update", "--from", "repo-update", "--dry-run"]);
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    assert!(actions.iter().any(|a| a["name"] == "kernel-default"));
+    assert!(actions.iter().all(|a| a["repo"] == "repo-update"));
+    assert!(!actions.iter().any(|a| a["name"] == "vim"));
+
     let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
     let output = Command::new(env!("CARGO_BIN_EXE_saku"))
-        .args(["--json", "update", "--from", "repo-oss", "--dry-run"])
+        .args(["--json", "update", "--from", "no-such-repo", "--dry-run"])
         .env("SAKU_REPOS_DIR", repos_dir)
         .output()
         .expect("failed to run saku");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--from"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
 }
 
 #[test]
@@ -257,9 +269,108 @@ fn addrepo_parses_repo_file() {
         "https://git.mizuki.guru/api/packages/imnyang/rpm/repository.key"
     );
     assert_eq!(repo["autorefresh"], false);
+    assert_eq!(repo["keeppackages"], false);
 
-    let value = saku(&["--json", "addrepo", repo_file, "rpm"]);
+    let value = saku(&["--json", "addrepo", repo_file, "rpm", "-f", "-k"]);
     assert_eq!(value["repo"]["alias"], "rpm");
+    assert_eq!(value["repo"]["autorefresh"], true);
+    assert_eq!(value["repo"]["keeppackages"], true);
+}
+
+#[test]
+fn addrepo_flags_set_refresh_and_keeppackages() {
+    let value = saku(&[
+        "--json",
+        "addrepo",
+        "https://example.test/repo/",
+        "example",
+        "--refresh",
+        "--keeppackages",
+    ]);
+    let repo = &value["repo"];
+    assert_eq!(repo["alias"], "example");
+    assert_eq!(repo["autorefresh"], true);
+    assert_eq!(repo["keeppackages"], true);
+
+    let value = saku(&["--json", "ar", "https://example.test/other/", "other"]);
+    assert_eq!(value["repo"]["autorefresh"], false);
+    assert_eq!(value["repo"]["keeppackages"], false);
+}
+
+#[test]
+fn modifyrepo_updates_repository_properties() {
+    let value = saku(&[
+        "--json",
+        "mr",
+        "repo-oss",
+        "--name",
+        "Renamed",
+        "--disable",
+        "--no-check",
+        "--priority",
+        "42",
+        "--keep-packages",
+        "--no-refresh",
+    ]);
+    let repo = &value["repo"];
+    assert_eq!(repo["alias"], "repo-oss");
+    assert_eq!(repo["name"], "Renamed");
+    assert_eq!(repo["enabled"], false);
+    assert_eq!(repo["gpg_check"], false);
+    assert_eq!(repo["priority"], 42);
+    assert_eq!(repo["keeppackages"], true);
+    assert_eq!(repo["autorefresh"], false);
+
+    let value = saku(&[
+        "--json",
+        "modifyrepo",
+        "repo-update",
+        "--enable",
+        "--check",
+        "--refresh",
+        "--no-keep-packages",
+    ]);
+    let repo = &value["repo"];
+    assert_eq!(repo["enabled"], true);
+    assert_eq!(repo["gpg_check"], true);
+    assert_eq!(repo["autorefresh"], true);
+    assert_eq!(repo["keeppackages"], false);
+
+    let value = saku(&[
+        "--json",
+        "modifyrepo",
+        "repo-oss",
+        "--no-refresh",
+    ]);
+    assert_eq!(value["repo"]["autorefresh"], false);
+
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "modifyrepo", "no-such-repo", "--priority", "1"])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no-such-repo"));
+}
+
+#[test]
+fn what_provides_lists_packages_for_capabilities() {
+    let value = saku(&["--json", "what-provides", "vim"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(packages.iter().any(|package| package["name"] == "vim"));
+
+    let value = saku(&["--json", "wp", "vi"]);
+    let packages = value["packages"].as_array().expect("packages array");
+    assert!(packages.iter().any(|package| package["name"] == "vim"));
+
+    let value = saku(&["--json", "what-provides", "no-such-capability"]);
+    assert!(
+        value["packages"]
+            .as_array()
+            .expect("packages array")
+            .is_empty()
+    );
 }
 
 #[test]

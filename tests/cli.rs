@@ -336,12 +336,7 @@ fn modifyrepo_updates_repository_properties() {
     assert_eq!(repo["autorefresh"], true);
     assert_eq!(repo["keeppackages"], false);
 
-    let value = saku(&[
-        "--json",
-        "modifyrepo",
-        "repo-oss",
-        "--no-refresh",
-    ]);
+    let value = saku(&["--json", "modifyrepo", "repo-oss", "--no-refresh"]);
     assert_eq!(value["repo"]["autorefresh"], false);
 
     let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
@@ -612,7 +607,10 @@ fn license_requires_explicit_auto_agree_flag() {
     );
     assert!(!output.status.success(), "--yes must not accept a license");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Demo License Agreement"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Demo License Agreement"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("license-demo"), "stderr: {stderr}");
     assert!(
         stderr.contains("--auto-agree-with-licenses"),

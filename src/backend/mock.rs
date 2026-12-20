@@ -360,11 +360,7 @@ impl Backend for MockBackend {
         let mut patches: Vec<Patch> = state
             .patches
             .iter()
-            .filter(|patch| {
-                allowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&patch.repo))
-            })
+            .filter(|patch| allowed.as_ref().is_none_or(|set| set.contains(&patch.repo)))
             .map(|patch| {
                 let installed_version = state.installed.get(&patch.name);
                 let installed = installed_version.is_some();
@@ -481,7 +477,9 @@ impl Backend for MockBackend {
                             state
                                 .patches
                                 .iter()
-                                .find(|patch| patch.name == *spec && active_repo(&allowed, &patch.repo))
+                                .find(|patch| {
+                                    patch.name == *spec && active_repo(&allowed, &patch.repo)
+                                })
                                 .cloned()
                                 .ok_or_else(|| Error::PackageNotFound(spec.clone()))
                         })
@@ -569,10 +567,7 @@ impl Backend for MockBackend {
                 requires_acceptance: true,
                 display_name: action.name.clone(),
             };
-            if let Some(agreement) = licenses
-                .iter_mut()
-                .find(|agreement| agreement.text == text)
-            {
+            if let Some(agreement) = licenses.iter_mut().find(|agreement| agreement.text == text) {
                 agreement.packages.push(package);
             } else {
                 licenses.push(LicenseAgreement {

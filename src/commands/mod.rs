@@ -79,6 +79,7 @@ fn normalize_priority(priority: Option<i32>) -> Option<i32> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_repo_requests(
     url: String,
     alias: Option<String>,
@@ -602,6 +603,8 @@ pub fn dispatch(
                     download_mode,
                     yes,
                     no_refresh,
+                    auto_agree_with_licenses,
+                    auto_agree_with_product_licenses,
                 },
             )?;
         }

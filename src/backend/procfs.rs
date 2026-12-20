@@ -26,10 +26,10 @@ pub fn scan_processes(root: &Path) -> Result<Vec<ProcessInfo>> {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if let Some(process) = scan_process(pid, &users) {
-            if !process.files.is_empty() {
-                processes.push(process);
-            }
+        if let Some(process) = scan_process(pid, &users)
+            && !process.files.is_empty()
+        {
+            processes.push(process);
         }
     }
 
@@ -59,21 +59,9 @@ fn scan_process(pid: u32, users: &Users) -> Option<ProcessInfo> {
 
     if let Ok(maps) = fs::read_to_string(dir.join("maps")) {
         for line in maps.lines() {
-            if let Some((path, deleted)) = parse_maps_line(line) {
-                if deleted {
-                    files.entry(path.clone()).or_insert(ProcessFile {
-                        path,
-                        deleted: true,
-                        package: None,
-                    });
-                }
-            }
-        }
-    }
-
-    if let Ok(target) = fs::read_link(dir.join("exe")) {
-        if let Some((path, deleted)) = split_deleted_target(&target.to_string_lossy()) {
-            if deleted {
+            if let Some((path, deleted)) = parse_maps_line(line)
+                && deleted
+            {
                 files.entry(path.clone()).or_insert(ProcessFile {
                     path,
                     deleted: true,
@@ -83,19 +71,30 @@ fn scan_process(pid: u32, users: &Users) -> Option<ProcessInfo> {
         }
     }
 
+    if let Ok(target) = fs::read_link(dir.join("exe"))
+        && let Some((path, deleted)) = split_deleted_target(&target.to_string_lossy())
+        && deleted
+    {
+        files.entry(path.clone()).or_insert(ProcessFile {
+            path,
+            deleted: true,
+            package: None,
+        });
+    }
+
     if let Ok(entries) = fs::read_dir(dir.join("fd")) {
         for entry in entries.flatten() {
             let Ok(target) = fs::read_link(entry.path()) else {
                 continue;
             };
-            if let Some((path, deleted)) = split_deleted_target(&target.to_string_lossy()) {
-                if deleted {
-                    files.entry(path.clone()).or_insert(ProcessFile {
-                        path,
-                        deleted: true,
-                        package: None,
-                    });
-                }
+            if let Some((path, deleted)) = split_deleted_target(&target.to_string_lossy())
+                && deleted
+            {
+                files.entry(path.clone()).or_insert(ProcessFile {
+                    path,
+                    deleted: true,
+                    package: None,
+                });
             }
         }
     }
@@ -173,8 +172,8 @@ fn split_deleted_target(target: &str) -> Option<(String, bool)> {
 
 fn service_from_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
-        let is_systemd = line.starts_with("0::/system.slice/")
-            || line.contains(":name=systemd:/system.slice/");
+        let is_systemd =
+            line.starts_with("0::/system.slice/") || line.contains(":name=systemd:/system.slice/");
         if !is_systemd {
             continue;
         }
@@ -182,10 +181,10 @@ fn service_from_cgroup(content: &str) -> Option<String> {
             continue;
         };
         for segment in rest.split('/') {
-            if let Some(unit) = segment.strip_suffix(".service") {
-                if !unit.is_empty() {
-                    return Some(unit.to_string());
-                }
+            if let Some(unit) = segment.strip_suffix(".service")
+                && !unit.is_empty()
+            {
+                return Some(unit.to_string());
             }
         }
     }
@@ -279,11 +278,7 @@ fn rpm_owners(root: &Path, paths: &[String]) -> HashMap<String, String> {
             continue;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(name) = stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-        {
+        if let Some(name) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
             owners.insert(path.clone(), name.to_string());
         }
     }
@@ -296,20 +291,21 @@ mod tests {
 
     #[test]
     fn parses_map_lines_and_deleted_suffix() {
-        let normal =
-            "7f00-7f01 r-xp 00000000 08:01 1234 /usr/lib64/libfoo.so.1";
+        let normal = "7f00-7f01 r-xp 00000000 08:01 1234 /usr/lib64/libfoo.so.1";
         assert_eq!(
             parse_maps_line(normal),
             Some(("/usr/lib64/libfoo.so.1".to_string(), false))
         );
 
-        let deleted =
-            "7f00-7f01 r-xp 00000000 08:01 1234 /usr/lib64/libfoo.so.1 (deleted)";
+        let deleted = "7f00-7f01 r-xp 00000000 08:01 1234 /usr/lib64/libfoo.so.1 (deleted)";
         assert_eq!(
             parse_maps_line(deleted),
             Some(("/usr/lib64/libfoo.so.1".to_string(), true))
         );
-        assert_eq!(parse_maps_line("7f00-7f01 rw-p 00000000 00:00 0 [heap]"), None);
+        assert_eq!(
+            parse_maps_line("7f00-7f01 rw-p 00000000 00:00 0 [heap]"),
+            None
+        );
     }
 
     #[test]
@@ -335,6 +331,9 @@ mod tests {
 
         let nested = "0::/system.slice/foo.slice/bar.service/baz\n";
         assert_eq!(service_from_cgroup(nested), Some("bar".to_string()));
-        assert_eq!(service_from_cgroup("0::/user.slice/user-1000.slice\n"), None);
+        assert_eq!(
+            service_from_cgroup("0::/user.slice/user-1000.slice\n"),
+            None
+        );
     }
 }

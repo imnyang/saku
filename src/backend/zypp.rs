@@ -12,8 +12,7 @@ use crate::backend::{
     AddRepoRequest, Backend, CleanReport, CleanRequest, CommitReport, ConflictResolver,
     DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest, Package, PackageFilter,
     PackageKind, Patch, PlanActionGroup, PlanRequest, ProcessInfo, RefreshReport, Repo,
-    ResolverProblem, SigningKey,
-    TransactionPlan,
+    ResolverProblem, SigningKey, TransactionPlan,
 };
 use crate::config::Config;
 use crate::download::metadata::RepoSet;
@@ -323,11 +322,7 @@ impl Backend for ZyppBackend {
         }
 
         let alias = cstring(&request.alias)?;
-        let name = request
-            .name
-            .as_deref()
-            .map(cstring)
-            .transpose()?;
+        let name = request.name.as_deref().map(cstring).transpose()?;
         let optional_flag = |value: Option<bool>| match value {
             Some(true) => 1,
             Some(false) => 0,

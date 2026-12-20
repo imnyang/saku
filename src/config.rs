@@ -161,7 +161,14 @@ repo.refresh.delay = 25 # custom delay
 
     #[test]
     fn invalid_values_fall_back_to_default() {
-        for value in ["", "soon", "-1", "10 minutes", "1.5", "18446744073709551615"] {
+        for value in [
+            "",
+            "soon",
+            "-1",
+            "10 minutes",
+            "1.5",
+            "18446744073709551615",
+        ] {
             let content = format!("[main]\nrepo.refresh.delay = {value}\n");
             assert_eq!(
                 parse_refresh_delay(&content),

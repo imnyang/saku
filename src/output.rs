@@ -223,7 +223,13 @@ impl Printer {
         }
 
         let headers = [
-            "Repository", "Name", "Category", "Severity", "Status", "Version", "Summary",
+            "Repository",
+            "Name",
+            "Category",
+            "Severity",
+            "Status",
+            "Version",
+            "Summary",
         ];
         let rows: Vec<Vec<String>> = patches
             .iter()
@@ -1006,7 +1012,9 @@ impl Printer {
         print_table(&headers, &rows);
         println!();
         println!("You may wish to restart these processes.");
-        println!("See 'man zypper' for information about the meaning of values in the above table.");
+        println!(
+            "See 'man zypper' for information about the meaning of values in the above table."
+        );
         if reboot_required {
             println!();
             print_reboot_required();
@@ -1176,9 +1184,8 @@ impl Printer {
                 )));
             }
 
-            let prompt = format!(
-                "Do you agree with the terms of the license agreement for {names}? [y/N] "
-            );
+            let prompt =
+                format!("Do you agree with the terms of the license agreement for {names}? [y/N] ");
             if !self.confirm(&prompt)? {
                 self.note(format!(
                     "Aborting installation due to user disagreement with {names} license."

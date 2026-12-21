@@ -4449,25 +4449,49 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
         }
 
         load_repository_pool(*ctx, true);
-        std::vector<zypp::Locale> requested;
+        // libzypp's Solvable::supportsLocale(Locale) matches exact normalized
+        // Locale equality (Locale strips '.encoding' and '@modifier'), with no
+        // implicit language fallback. Group requested indices by that Locale so
+        // each solvable's supported locale set only needs to be read once.
+        std::unordered_map<zypp::Locale, std::vector<size_t>> requested;
         requested.reserve(names.size());
-        for (const auto& name : names) {
-            requested.emplace_back(name);
+        for (size_t i = 0; i < names.size(); ++i) {
+            requested[zypp::Locale(names[i])].push_back(i);
         }
-        std::vector<std::unordered_set<IdentId>> locale_idents(requested.size());
+        std::vector<std::unordered_set<IdentId>> locale_idents(names.size());
         std::unordered_set<IdentId> all_idents;
         for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
             if (!solv || !solv.isKind(zypp::ResKind::package)) {
                 continue;
             }
-            for (size_t i = 0; i < requested.size(); ++i) {
-                try {
-                    if (solv.supportsLocale(requested[i])) {
-                        const IdentId ident = solv.ident().id();
-                        locale_idents[i].insert(ident);
-                        all_idents.insert(ident);
+            zypp::LocaleSet supported;
+            try {
+                supported = solv.getSupportedLocales();
+            } catch (...) {
+                continue;
+            }
+            if (supported.empty()) {
+                continue;
+            }
+            const IdentId ident = solv.ident().id();
+            auto record = [&](const std::vector<size_t>& indices) {
+                for (const size_t index : indices) {
+                    locale_idents[index].insert(ident);
+                }
+                all_idents.insert(ident);
+            };
+            if (supported.size() <= requested.size()) {
+                for (const auto& locale : supported) {
+                    const auto it = requested.find(locale);
+                    if (it != requested.end()) {
+                        record(it->second);
                     }
-                } catch (...) {
+                }
+            } else {
+                for (const auto& wanted : requested) {
+                    if (supported.find(wanted.first) != supported.end()) {
+                        record(wanted.second);
+                    }
                 }
             }
         }

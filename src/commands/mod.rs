@@ -188,11 +188,11 @@ fn apply_repo_filter(backend: &dyn Backend, specs: &[String]) -> Result<()> {
 
 fn show_packages(backend: &dyn Backend, out: &Printer, filter: &PackageFilter) -> Result<()> {
     if let Some(raw) = backend.packages_json(filter)? {
-        out.packages_json(&raw)?;
+        out.packages_json_for_kind(&raw, filter.kind)?;
         return Ok(());
     }
     let packages = backend.packages(filter)?;
-    out.packages(&packages);
+    out.packages_for_kind(&packages, filter.kind);
     Ok(())
 }
 
@@ -381,6 +381,8 @@ pub fn dispatch(
                             "exported": repos.len(),
                             "path": path.display().to_string(),
                         }));
+                    } else if out.xml_mode() {
+                        out.xml_repo_export(repos.len(), &path.display().to_string());
                     } else {
                         out.note(format!(
                             "{} repositories exported to {}",
@@ -432,6 +434,9 @@ pub fn dispatch(
                     out.emit_json(&json!({ "repos": &repos }));
                 }
             } else {
+                if out.xml_mode() {
+                    out.repos(&repos);
+                }
                 for repo in &repos {
                     out.note(format!("Repository '{}' added.", repo.alias));
                 }
@@ -542,6 +547,9 @@ pub fn dispatch(
                     out.emit_json(&json!({ "repos": &modified }));
                 }
             } else {
+                if out.xml_mode() {
+                    out.repos(&modified);
+                }
                 for repo in &modified {
                     out.note(format!("Repository '{}' modified.", repo.alias));
                 }
@@ -553,6 +561,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "removed": alias }));
             } else {
+                out.xml_message("info", format!("Repository '{alias}' removed."));
                 out.note(format!("Repository '{alias}' removed."));
             }
         }
@@ -587,6 +596,10 @@ pub fn dispatch(
                     "renamed": { "from": old_alias, "to": new_alias }
                 }));
             } else {
+                out.xml_message(
+                    "info",
+                    format!("Repository '{old_alias}' renamed to '{new_alias}'."),
+                );
                 out.note(format!(
                     "Repository '{old_alias}' renamed to '{new_alias}'."
                 ));
@@ -971,6 +984,7 @@ pub fn dispatch(
                     }
                 }));
             } else {
+                out.xml_patch_check(needed.len(), security);
                 out.line(format!(
                     "{} patches needed ({} security patches)",
                     needed.len(),
@@ -1092,19 +1106,21 @@ pub fn dispatch(
         } => {
             use std::cmp::Ordering;
             let order = crate::version::compare(&version1, &version2, match_release);
+            let result = match order {
+                Ordering::Less => "older",
+                Ordering::Equal => "same",
+                Ordering::Greater => "newer",
+            };
             if out.json_mode() {
                 out.emit_json(&json!({
                     "versioncmp": {
                         "version1": version1,
                         "version2": version2,
-                        "result": match order {
-                            Ordering::Less => "older",
-                            Ordering::Equal => "same",
-                            Ordering::Greater => "newer",
-                        },
+                        "result": result,
                     }
                 }));
             } else {
+                out.xml_versioncmp(&version1, &version2, result);
                 match order {
                     Ordering::Less => out.line(format!("{version1} is older than {version2}")),
                     Ordering::Equal => out.line(format!("{version1} matches {version2}")),
@@ -1123,6 +1139,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "target_os": target_os }));
             } else {
+                out.xml_key_value("target-os", &target_os);
                 out.line(target_os);
             }
         }
@@ -1132,6 +1149,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "architecture": architecture }));
             } else {
+                out.xml_key_value("system-architecture", &architecture);
                 out.line(architecture);
             }
         }
@@ -1141,6 +1159,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "added": spec, "kind": kind }));
             } else {
+                out.xml_message("info", format!("Lock added: {} ({})", spec, kind));
                 out.note(format!("Lock added: {} ({})", spec, kind));
             }
         }
@@ -1150,6 +1169,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "removed": spec, "kind": kind }));
             } else {
+                out.xml_message("info", format!("Lock removed: {} ({})", spec, kind));
                 out.note(format!("Lock removed: {} ({})", spec, kind));
             }
         }
@@ -1184,8 +1204,11 @@ pub fn dispatch(
                 build_deps_only: false,
                 no_build_deps: false,
             };
-            let allow_prompt =
-                !out.json_mode() && !yes && !non_interactive && std::io::stdin().is_terminal();
+            let allow_prompt = !out.json_mode()
+                && !out.xml_mode()
+                && !yes
+                && !non_interactive
+                && std::io::stdin().is_terminal();
             let plan = {
                 let mut conflicts = PromptResolver {
                     out: &mut *out,
@@ -1257,6 +1280,7 @@ pub fn dispatch(
                 }));
             } else {
                 for path in &downloaded {
+                    out.xml_download_result(path);
                     out.line(format!("Downloaded {path}"));
                 }
             }
@@ -1374,6 +1398,12 @@ pub fn dispatch(
                 if !transaction_ran {
                     out.emit_json(&json!({ "added": added, "locales": requested }));
                 }
+            } else if out.xml_mode() {
+                if added.is_empty() {
+                    out.xml_message("info", "No locales added.");
+                } else {
+                    out.xml_message("info", format!("Added locale(s): {}", added.join(", ")));
+                }
             } else if !added.is_empty() {
                 out.line(format!("Added locale(s): {}", added.join(", ")));
             }
@@ -1415,6 +1445,12 @@ pub fn dispatch(
             }
             if out.json_mode() {
                 out.emit_json(&json!({ "removed": removed, "locales": remaining }));
+            } else if out.xml_mode() {
+                if removed.is_empty() {
+                    out.xml_message("info", "No locales removed.");
+                } else {
+                    out.xml_message("info", format!("Removed locale(s): {}", removed.join(", ")));
+                }
             } else if !removed.is_empty() {
                 out.line(format!("Removed locale(s): {}", removed.join(", ")));
             }
@@ -1428,6 +1464,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "cleanlocks": { "removed": removed } }));
             } else {
+                out.xml_cleanlocks(removed);
                 out.line(format!("Removed {removed} locks."));
             }
         }
@@ -1662,6 +1699,8 @@ pub fn dispatch(
                     .collect();
                 if out.json_mode() {
                     out.emit_json(&json!({ "services": services, "repos": repos }));
+                } else if out.xml_mode() {
+                    out.services_with_repos(&services, &repos);
                 } else {
                     out.services(&services, uri, priority, show_details);
                     if !repos.is_empty() {
@@ -1707,6 +1746,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "service": service }));
             } else {
+                out.xml_message("info", format!("Service '{}' added.", service.alias));
                 out.line(format!("Service '{}' added.", service.alias));
             }
         }
@@ -1820,6 +1860,7 @@ pub fn dispatch(
                 }
             } else {
                 for service in &modified {
+                    out.xml_message("info", format!("Service '{}' modified.", service.alias));
                     out.line(format!("Service '{}' modified.", service.alias));
                 }
             }
@@ -1837,6 +1878,7 @@ pub fn dispatch(
             if out.json_mode() {
                 out.emit_json(&json!({ "removed": alias }));
             } else {
+                out.xml_message("info", format!("Service '{alias}' removed."));
                 out.line(format!("Service '{alias}' removed."));
             }
         }
@@ -1862,11 +1904,13 @@ pub fn dispatch(
                     }));
                 } else {
                     out.refresh(&report);
+                    out.xml_message("info", "Services refreshed.");
                     out.line("Services refreshed.");
                 }
             } else if out.json_mode() {
                 out.emit_json(&json!({ "refreshed": true }));
             } else {
+                out.xml_message("info", "Services refreshed.");
                 out.line("Services refreshed.");
             }
         }
@@ -1954,7 +1998,8 @@ fn apply(
         auto_refresh(backend, out)?;
     }
 
-    let allow_prompt = !out.json_mode() && !yes && std::io::stdin().is_terminal();
+    let allow_prompt =
+        !out.json_mode() && !out.xml_mode() && !yes && std::io::stdin().is_terminal();
     let plan = {
         let mut conflicts = PromptResolver {
             out: &mut *out,
@@ -2001,6 +2046,34 @@ fn apply(
             "download_only": download_only,
             "download_mode": download_mode,
         }));
+        return Ok(ApplyOutcome::Committed);
+    }
+
+    if out.xml_mode() {
+        out.plan(&plan, false);
+        if plan.is_empty() || dry_run {
+            return Ok(ApplyOutcome::Unchanged);
+        }
+        out.confirm_licenses(
+            &plan.licenses,
+            auto_agree_with_licenses,
+            auto_agree_with_product_licenses,
+        )?;
+        if !yes && !download_only {
+            return Err(Error::Backend(
+                "refusing to commit in --xmlout mode without --yes".into(),
+            ));
+        }
+        if download_only {
+            out.note(format!("Downloading {} package(s)...", plan.actions.len()));
+        } else {
+            out.note(format!("Committing {} action(s)...", plan.actions.len()));
+        }
+        if backend.name() == "zypp" {
+            out.commit_started(plan.actions.len());
+        }
+        let report = backend.commit(&plan.id, download_only, download_mode, out)?;
+        out.commit(&report);
         return Ok(ApplyOutcome::Committed);
     }
 

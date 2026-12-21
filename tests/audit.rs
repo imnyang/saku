@@ -149,12 +149,36 @@ fn supported_global_options_parse() {
             "--json",
             "repos",
         ],
+        vec!["--xmlout", "repos"],
+        vec!["-x", "repos"],
+        vec!["repos", "--xmlout"],
     ] {
         let output = run(&args);
         assert!(
             output.status.success(),
             "saku {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn xmlout_conflicts_with_json_and_terse() {
+    for args in [
+        vec!["--json", "--xmlout", "repos"],
+        vec!["--xmlout", "--json", "repos"],
+        vec!["--terse", "-x", "repos"],
+    ] {
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected a clap conflict for {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("xmlout") || stderr.contains("--json") || stderr.contains("--terse"),
+            "stderr: {stderr}"
         );
     }
 }

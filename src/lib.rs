@@ -10,6 +10,7 @@ pub mod output;
 mod repo_file;
 pub mod self_update;
 pub mod version;
+mod xmlout;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -32,6 +33,7 @@ fn output_options(cli: &Cli) -> OutputOptions {
         },
         terse: cli.terse,
         no_abbrev: cli.no_abbrev,
+        xml: cli.xmlout,
     }
 }
 
@@ -43,6 +45,19 @@ pub fn run(cli: Cli) -> Result<()> {
 /// Like [`run`], but returns the process exit code (e.g. 102 for
 /// `needs-rebooting` when a reboot is suggested).
 pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
+    if cli.xmlout
+        && matches!(
+            &cli.command,
+            Command::Shell
+                | Command::SelfUpdate { .. }
+                | Command::Completions { .. }
+                | Command::Man
+        )
+    {
+        return Err(error::Error::Backend(
+            "XML output is not supported for this command".into(),
+        ));
+    }
     if matches!(&cli.command, Command::Shell) {
         return run_shell(&cli);
     }
@@ -92,6 +107,19 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         _ => {}
     }
 
+    let mut printer =
+        Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
+    let result = run_command(cli, &mut printer);
+    if printer.xml_mode() {
+        if let Err(err) = &result {
+            printer.xml_error(&err.to_string());
+        }
+        printer.finish_xml();
+    }
+    result
+}
+
+fn run_command(cli: Cli, printer: &mut Printer) -> Result<ExitCode> {
     let mut config = Config::resolve(
         cli.root.clone(),
         cli.gpg_auto_import_keys,
@@ -113,8 +141,6 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         let aliases = commands::resolve_repo_specs(&repos, &cli.repo)?;
         backend.set_repo_filter(&aliases)?;
     }
-    let mut printer =
-        Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
 
     if printer.verbose() > 0 {
         printer.note(format!("backend: {}", backend.name()));
@@ -123,7 +149,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     commands::dispatch(
         backend.as_ref(),
         cli.command,
-        &mut printer,
+        printer,
         cli.no_refresh,
         cli.non_interactive,
         cli.auto_agree_with_licenses,
@@ -168,8 +194,9 @@ fn run_shell(outer: &Cli) -> Result<ExitCode> {
                 }
             })
             .collect();
-        let mut argv = vec!["saku".to_string()];
-        argv.extend(words);
+        let mut argv: Vec<std::ffi::OsString> = vec!["saku".into()];
+        argv.extend(words.into_iter().map(Into::into));
+        let argv = cli::normalize_argv(argv);
         let parsed = match Cli::try_parse_from(&argv) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -212,6 +239,17 @@ fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
     inner.no_abbrev |= outer.no_abbrev;
     inner.terse |= outer.terse;
     inner.json |= outer.json;
+    inner.xmlout |= outer.xmlout;
+    if outer.xmlout {
+        inner.json = false;
+        inner.terse = false;
+    } else if outer.json {
+        inner.xmlout = false;
+    }
+    if inner.xmlout {
+        inner.json = false;
+        inner.terse = false;
+    }
     inner.verbose = inner.verbose.max(outer.verbose);
     inner.details |= outer.details;
     inner.gpg_auto_import_keys |= outer.gpg_auto_import_keys;

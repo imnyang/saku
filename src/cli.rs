@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, Subcommand};
@@ -71,8 +72,12 @@ pub struct Cli {
     pub terse: bool,
 
     /// Emit machine-readable JSON
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "xmlout")]
     pub json: bool,
+
+    /// Emit zypper-compatible XML
+    #[arg(short = 'x', long = "xmlout", global = true, conflicts_with_all = ["json", "terse"])]
+    pub xmlout: bool,
 
     /// Increase log verbosity (repeatable)
     #[arg(short, long, global = true, action = ArgAction::Count)]
@@ -109,6 +114,69 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Rewrite the legacy `search -x` shorthand to `--match-exact` so the global
+/// `-x`/`--xmlout` short can be defined without clap conflicts.
+///
+/// Zypper accepts `-x` as a command-specific option after `search` and as the
+/// global XML flag before the command; preserve that behavior in argv
+/// normalization.
+pub fn normalize_argv(args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0;
+    let mut in_search = false;
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_string_lossy();
+        if !in_search {
+            if matches!(text.as_ref(), "search" | "se") {
+                in_search = true;
+            } else if matches!(
+                text.as_ref(),
+                "-c" | "--config"
+                    | "-R"
+                    | "--root"
+                    | "--installroot"
+                    | "-r"
+                    | "--repo"
+                    | "-D"
+                    | "--reposd-dir"
+                    | "-C"
+                    | "--cache-dir"
+                    | "--userdata"
+            ) {
+                out.push(args[index].clone());
+                if index + 1 < args.len() {
+                    out.push(args[index + 1].clone());
+                    index += 2;
+                    continue;
+                }
+            }
+            out.push(arg.clone());
+            index += 1;
+            continue;
+        }
+
+        if text == "--" {
+            out.extend(args[index..].iter().cloned());
+            break;
+        }
+        if text == "-x" {
+            out.push(OsString::from("--match-exact"));
+        } else if matches!(text.as_ref(), "-t" | "--type") {
+            out.push(arg.clone());
+            if index + 1 < args.len() {
+                out.push(args[index + 1].clone());
+                index += 2;
+                continue;
+            }
+        } else {
+            out.push(arg.clone());
+        }
+        index += 1;
+    }
+    out
 }
 
 #[derive(Debug, Subcommand)]
@@ -260,7 +328,7 @@ pub enum Command {
         search_descriptions: bool,
 
         /// Search for an exact match of the query
-        #[arg(short = 'x', long = "match-exact")]
+        #[arg(long = "match-exact")]
         match_exact: bool,
 
         /// Search for a match to partial words (default; accepted for zypper compatibility)

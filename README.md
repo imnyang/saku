@@ -159,8 +159,9 @@ sudo saku self-update
 Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 `--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
 accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
-options include `-q`/`--quiet`, `--json`, `--color`/`--no-color`, `--terse`, `-A`/`--no-abbrev`,
-`-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys`, `--no-refresh`,
+options include `-q`/`--quiet`, `--json`, `-x`/`--xmlout`, `--color`/`--no-color`, `--terse`,
+`-A`/`--no-abbrev`, `-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys`,
+`--no-refresh`,
 `--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`, `--userdata` and
 `--non-interactive-include-reboot-patches`. `?` is accepted as a help alias. See
 `saku help <command>` for the rest.
@@ -179,9 +180,24 @@ license agreements must be accepted before commit (`--yes` does not accept licen
 Real differences from zypper:
 
 - The transaction plan does not list packages that disappear because another package replaces them.
-- Machine-readable output is JSON (`--json`) only; there is no XML output (`-x`/`--xmlout`), and
-  `--promptids` and the `subcommand` helper are not implemented. `--terse` and `--ignore-unknown`
-  have no short `-t`/`-i` forms because those shorts are command options.
+- `-x`/`--xmlout` emits a zypper-style `<stream>` XML document and conflicts with `--json` and
+  `--terse`. It covers repository, package, patch, update, lock, license, locale, service,
+  refresh/clean, reboot, process and transaction commands (`repos`, `search`, `info`, `packages`,
+  `list-updates`, `patches`, `list-patches`, `patch-check`, `what-provides`, `patterns`,
+  `products`, `locks`, `licenses`, `locales`, `services`, `refresh`, `clean`, `needs-rebooting`,
+  `ps`, `download`,
+  `versioncmp`, `targetos`, `system-architecture`, and install/remove/update/verify/dup/patch
+  transactions). Query/list output follows zypper's `<repo-list>`, `<search-result>`,
+  `<pattern-list>`, `<product-list>`, `<update-status>`, `<locks>` and `<service-list>` elements;
+  transactions emit `<install-summary>`/`<commit-summary>`. Commands without a zypper XML schema
+  (for example `refresh`, `clean`, `licenses`, `locales`, `ps` and `needs-rebooting`) use
+  structured saku elements, and mutation confirmations use `<message type="info">`. XML mode is
+  non-interactive: colors, progress, prompts and prose notes are suppressed (diagnostics go to
+  stderr), and committing a transaction requires `--yes` (or `-n`). As in zypper, `-x` after
+  `search` still means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`,
+  `self-update` and `shell` reject `--xmlout`. `--promptids` and the `subcommand` helper are not
+  implemented. `--terse` and `--ignore-unknown` have no short `-t`/`-i` forms because those shorts
+  are command options.
 - The following zypper global options are not implemented: `--raw-cache-dir`, `--solv-cache-dir`,
   `--pkg-cache-dir`, `--servicesd-dir`, `--plus-repo`/`-p`, `--plus-content`,
   `--disable-repositories`, `--no-cd`, `--no-remote`, `--releasever`,

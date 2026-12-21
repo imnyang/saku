@@ -35,6 +35,7 @@ fn main() -> ExitCode {
         }
     }
 
+    let args = saku::cli::normalize_argv(args);
     let cli = Cli::parse_from(args);
 
     match saku::run_with_exit_code(cli) {

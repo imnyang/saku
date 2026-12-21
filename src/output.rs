@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use crate::backend::{
     TransactionPlan,
 };
 use crate::error::{Error, Result};
+use crate::xmlout;
 
 const ACTION_PREVIEW_LIMIT: usize = 12;
 
@@ -29,10 +31,14 @@ pub struct OutputOptions {
     pub color: Option<bool>,
     pub terse: bool,
     pub no_abbrev: bool,
+    pub xml: bool,
 }
 
 pub struct Printer {
     json: bool,
+    xml: bool,
+    xml_fragments: RefCell<String>,
+    xml_finished: Cell<bool>,
     verbose: u8,
     details: bool,
     quiet: bool,
@@ -133,6 +139,20 @@ struct PackageView<'a> {
     kind: PackageKind,
 }
 
+impl PackageView<'_> {
+    fn to_package(&self) -> Package {
+        Package {
+            name: self.name.to_string(),
+            version: self.version.to_string(),
+            installed_version: self.installed_version.as_ref().map(ToString::to_string),
+            arch: self.arch.to_string(),
+            repo: self.repo.to_string(),
+            summary: self.summary.to_string(),
+            kind: self.kind,
+        }
+    }
+}
+
 struct PackageRow<'a> {
     installed: bool,
     name: &'a str,
@@ -230,8 +250,10 @@ impl Printer {
     }
 
     pub fn with_options(json: bool, verbose: u8, details: bool, options: OutputOptions) -> Self {
-        let terminal = !json && io::stdout().is_terminal();
+        let xml = options.xml;
+        let terminal = !json && !xml && io::stdout().is_terminal();
         let color = !json
+            && !xml
             && !options.terse
             && match options.color {
                 Some(value) => value,
@@ -239,6 +261,9 @@ impl Printer {
             };
         Self {
             json,
+            xml,
+            xml_fragments: RefCell::new(String::new()),
+            xml_finished: Cell::new(false),
             verbose,
             details,
             quiet: options.quiet,
@@ -264,6 +289,79 @@ impl Printer {
 
     pub fn json_mode(&self) -> bool {
         self.json
+    }
+
+    pub fn xml_mode(&self) -> bool {
+        self.xml
+    }
+
+    fn push_xml(&self, fragment: String) {
+        if self.xml {
+            self.xml_fragments.borrow_mut().push_str(&fragment);
+        }
+    }
+
+    /// Append a structured XML message (only in XML mode).
+    pub fn xml_message(&self, kind: &str, message: impl AsRef<str>) {
+        if self.xml {
+            self.push_xml(xmlout::message(kind, message.as_ref()));
+        }
+    }
+
+    /// Finish the single `<stream>` XML document on stdout.
+    pub fn finish_xml(&self) {
+        if !self.xml || self.xml_finished.replace(true) {
+            return;
+        }
+        let fragments = self.xml_fragments.borrow();
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let _ = out.write_all(b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<stream>\n");
+        let _ = out.write_all(fragments.as_bytes());
+        let _ = out.write_all(b"</stream>\n");
+        let _ = out.flush();
+    }
+
+    pub fn xml_error(&self, message: &str) {
+        if self.xml {
+            self.push_xml(xmlout::message("error", message));
+        }
+    }
+
+    pub fn xml_repo_export(&self, count: usize, path: &str) {
+        if self.xml {
+            self.push_xml(xmlout::repo_export(count, path));
+        }
+    }
+
+    pub fn xml_download_result(&self, path: &str) {
+        if self.xml {
+            self.push_xml(xmlout::download_result(path));
+        }
+    }
+
+    pub fn xml_patch_check(&self, needed: usize, security: usize) {
+        if self.xml {
+            self.push_xml(xmlout::patch_check(needed, security));
+        }
+    }
+
+    pub fn xml_cleanlocks(&self, removed: usize) {
+        if self.xml {
+            self.push_xml(xmlout::cleanlocks(removed));
+        }
+    }
+
+    pub fn xml_versioncmp(&self, version1: &str, version2: &str, result: &str) {
+        if self.xml {
+            self.push_xml(xmlout::versioncmp(version1, version2, result));
+        }
+    }
+
+    pub fn xml_key_value(&self, tag: &str, value: &str) {
+        if self.xml {
+            self.push_xml(xmlout::key_value(tag, value));
+        }
     }
 
     pub fn verbose(&self) -> u8 {
@@ -293,7 +391,7 @@ impl Printer {
 
     /// Human-readable status line (stderr, so it never pollutes `--json`).
     pub fn note(&self, message: impl AsRef<str>) {
-        if self.quiet {
+        if self.quiet || self.xml {
             return;
         }
         eprintln!("{}", message.as_ref());
@@ -301,13 +399,17 @@ impl Printer {
 
     /// Print a normal human output line to stdout (unless quiet or JSON mode).
     pub fn line(&self, message: impl AsRef<str>) {
-        if self.json || self.quiet {
+        if self.json || self.xml || self.quiet {
             return;
         }
         println!("{}", message.as_ref());
     }
 
     pub fn repos(&self, repos: &[Repo]) {
+        if self.xml {
+            self.push_xml(xmlout::repos(repos));
+            return;
+        }
         if self.json {
             self.emit_json(&ReposOut { repos });
             return;
@@ -346,6 +448,10 @@ impl Printer {
     }
 
     pub fn packages(&self, packages: &[Package]) {
+        if self.xml {
+            self.push_xml(xmlout::search_result(packages));
+            return;
+        }
         if self.json {
             self.emit_json(&PackagesOut { packages });
             return;
@@ -368,7 +474,24 @@ impl Printer {
         self.print_package_rows(&rows);
     }
 
+    pub fn packages_for_kind(&self, packages: &[Package], kind: PackageKind) {
+        if self.xml {
+            self.push_xml(match kind {
+                PackageKind::Pattern => xmlout::patterns(packages),
+                PackageKind::Product => xmlout::products(packages),
+                PackageKind::Patch => xmlout::search_result(packages),
+                PackageKind::Package => xmlout::search_result(packages),
+            });
+            return;
+        }
+        self.packages(packages);
+    }
+
     pub fn list_updates(&self, packages: &[Package]) {
+        if self.xml {
+            self.push_xml(xmlout::updates(packages));
+            return;
+        }
         if self.json {
             self.emit_json(&PackagesOut { packages });
             return;
@@ -394,6 +517,12 @@ impl Printer {
     pub fn list_updates_json(&self, raw: &str) -> Result<()> {
         if self.json {
             return self.emit_raw_json(raw);
+        }
+        if self.xml {
+            let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+            let packages: Vec<Package> = doc.packages.iter().map(PackageView::to_package).collect();
+            self.push_xml(xmlout::updates(&packages));
+            return Ok(());
         }
         if self.quiet {
             return Ok(());
@@ -461,8 +590,22 @@ impl Printer {
     /// Print a package list from the backend's JSON response without
     /// allocating owned strings for every field.
     pub fn packages_json(&self, raw: &str) -> Result<()> {
+        self.packages_json_for_kind(raw, PackageKind::Package)
+    }
+
+    pub fn packages_json_for_kind(&self, raw: &str, kind: PackageKind) -> Result<()> {
         if self.json {
             return self.emit_raw_json(raw);
+        }
+        if self.xml {
+            let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+            let packages: Vec<Package> = doc.packages.iter().map(PackageView::to_package).collect();
+            self.push_xml(match kind {
+                PackageKind::Pattern => xmlout::patterns(&packages),
+                PackageKind::Product => xmlout::products(&packages),
+                PackageKind::Patch | PackageKind::Package => xmlout::search_result(&packages),
+            });
+            return Ok(());
         }
         if self.quiet {
             return Ok(());
@@ -535,6 +678,10 @@ impl Printer {
     }
 
     pub fn patches(&self, patches: &[Patch]) {
+        if self.xml {
+            self.push_xml(xmlout::patch_updates(patches));
+            return;
+        }
         if self.json {
             self.emit_json(&PatchesOut { patches });
             return;
@@ -590,6 +737,10 @@ impl Printer {
     }
 
     pub fn package_details(&self, packages: &[Package]) {
+        if self.xml {
+            self.push_xml(xmlout::details(packages));
+            return;
+        }
         if self.json {
             self.emit_json(&PackagesOut { packages });
             return;
@@ -638,6 +789,12 @@ impl Printer {
         if self.json {
             return self.emit_raw_json(raw);
         }
+        if self.xml {
+            let doc: PackagesDoc<'_> = serde_json::from_str(raw)?;
+            let packages: Vec<Package> = doc.packages.iter().map(PackageView::to_package).collect();
+            self.push_xml(xmlout::details(&packages));
+            return Ok(());
+        }
         if self.quiet {
             return Ok(());
         }
@@ -683,6 +840,10 @@ impl Printer {
     pub fn plan(&mut self, plan: &TransactionPlan, interactive: bool) {
         self.inline_plan = None;
 
+        if self.xml {
+            self.push_xml(xmlout::install_summary(plan));
+            return;
+        }
         if self.json || self.quiet {
             return;
         }
@@ -1106,6 +1267,10 @@ impl Printer {
         self.finish_progress();
         self.active_downloads.clear();
 
+        if self.xml {
+            self.push_xml(xmlout::commit_summary(report));
+            return;
+        }
         if self.json || self.quiet {
             return;
         }
@@ -1126,7 +1291,7 @@ impl Printer {
 
     /// Set up the install progress bar before a real zypp commit.
     pub fn commit_started(&mut self, _total: usize) {
-        if !self.quiet {
+        if !self.quiet && !self.xml {
             self.commit_started = Some(Instant::now());
         }
         self.active_downloads.clear();
@@ -1208,6 +1373,10 @@ impl Printer {
     pub fn refresh(&mut self, report: &RefreshReport) {
         self.finish_progress();
         let elapsed = self.refresh.take().map(|view| view.started.elapsed());
+        if self.xml {
+            self.push_xml(xmlout::refresh_report(report));
+            return;
+        }
         if self.json {
             self.emit_json(&RefreshOut { refresh: report });
             return;
@@ -1307,6 +1476,10 @@ impl Printer {
     }
 
     pub fn clean(&self, report: &CleanReport) {
+        if self.xml {
+            self.push_xml(xmlout::clean(report));
+            return;
+        }
         if self.json {
             self.emit_json(&json!({ "clean": report }));
             return;
@@ -1318,6 +1491,10 @@ impl Printer {
     }
 
     pub fn locks(&self, locks: &[String]) {
+        if self.xml {
+            self.push_xml(xmlout::locks(locks));
+            return;
+        }
         if self.json {
             self.emit_json(&LocksOut { locks });
             return;
@@ -1341,6 +1518,10 @@ impl Printer {
         print_format: Option<&str>,
         reboot_required: bool,
     ) {
+        if self.xml {
+            self.push_xml(xmlout::ps(processes, short, print_format, reboot_required));
+            return;
+        }
         if short >= 3 || print_format.is_some() {
             let services = process_services(processes);
             if self.json {
@@ -1446,6 +1627,10 @@ impl Printer {
     }
 
     pub fn needs_rebooting(&self, reboot_required: bool) {
+        if self.xml {
+            self.push_xml(xmlout::needs_rebooting(reboot_required));
+            return;
+        }
         if self.json {
             self.emit_json(&json!({ "reboot_required": reboot_required }));
             return;
@@ -1462,6 +1647,10 @@ impl Printer {
     }
 
     pub fn licenses(&self, licenses: &[PackageLicense]) {
+        if self.xml {
+            self.push_xml(xmlout::licenses(licenses));
+            return;
+        }
         if self.json {
             self.emit_json(&json!({ "packages": licenses }));
             return;
@@ -1490,6 +1679,10 @@ impl Printer {
     }
 
     pub fn locales(&self, locales: &[LocaleRow]) {
+        if self.xml {
+            self.push_xml(xmlout::locales(locales));
+            return;
+        }
         if self.json {
             self.emit_json(&json!({ "locales": locales }));
             return;
@@ -1535,6 +1728,10 @@ impl Printer {
         show_priority: bool,
         show_details: bool,
     ) {
+        if self.xml {
+            self.push_xml(xmlout::services(services, &[]));
+            return;
+        }
         if self.json {
             self.emit_json(&json!({ "services": services }));
             return;
@@ -1589,6 +1786,13 @@ impl Printer {
             })
             .collect();
         print_table(&headers, &rows);
+    }
+
+    pub fn services_with_repos(&self, services: &[Service], repos: &[Repo]) {
+        if self.xml {
+            self.push_xml(xmlout::services(services, repos));
+            return;
+        }
     }
 
     /// Interactive dependency-conflict prompt. Problems/solutions are printed
@@ -1665,7 +1869,7 @@ impl Printer {
         auto_agree_with_licenses: bool,
         auto_agree_with_product_licenses: bool,
     ) -> Result<bool> {
-        let interactive = !self.json && io::stdin().is_terminal();
+        let interactive = !self.json && !self.xml && io::stdin().is_terminal();
 
         for agreement in licenses {
             let mut shown: Vec<&LicensePackage> = Vec::new();
@@ -1717,7 +1921,7 @@ impl Printer {
                 text.push('\n');
             }
 
-            if self.json {
+            if self.json || self.xml {
                 eprint!("{text}");
             } else {
                 println!();
@@ -1757,7 +1961,7 @@ impl Printer {
     /// signing key. Prompts go to stderr so `--json` stdout stays clean.
     pub fn prompt_key_trust(&self, key: &SigningKey) -> KeyTrust {
         let allow_temporary = key.allow_temporary;
-        if self.json || !io::stdin().is_terminal() {
+        if self.json || self.xml || !io::stdin().is_terminal() {
             eprintln!(
                 "Signing key '{}' ({}) is not trusted; pass --gpg-auto-import-keys to import it automatically.",
                 key.name, key.fingerprint
@@ -1828,6 +2032,11 @@ impl Printer {
     /// Ask for confirmation on an interactive terminal. Returns `false` when
     /// stdin is not a terminal, which makes non-interactive invocations safe.
     pub fn confirm(&self, prompt: &str) -> Result<bool> {
+        if self.xml {
+            return Err(Error::Backend(
+                "refusing to prompt in XML output mode; pass --yes for non-interactive use".into(),
+            ));
+        }
         if !io::stdin().is_terminal() {
             return Err(Error::Backend(
                 "refusing to commit without confirmation; pass --yes for non-interactive use"
@@ -1853,7 +2062,7 @@ impl EventSink for Printer {
     }
 
     fn emit(&mut self, event: &Event) {
-        if self.json || self.quiet {
+        if self.json || self.xml || self.quiet {
             return;
         }
 
@@ -2036,6 +2245,12 @@ impl EventSink for Printer {
                 }
             }
         }
+    }
+}
+
+impl Drop for Printer {
+    fn drop(&mut self) {
+        self.finish_xml();
     }
 }
 

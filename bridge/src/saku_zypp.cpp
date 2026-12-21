@@ -1,4 +1,5 @@
 #include "saku_zypp.h"
+#include "json_writer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,8 +75,9 @@
  * Rust <-> libzypp bridge.
  *
  * All libzypp C++ types stay inside this file. Requests arrive as typed C
- * arguments; responses are JSON documents. Responses are assembled by hand
- * because they are small and the bridge should not grow a JSON dependency.
+ * arguments; responses are JSON documents. Responses are assembled with the
+ * small internal writer in json_writer.h because they are small and the
+ * bridge should not grow a JSON dependency.
  */
 
 // Exported by libzypp, but its header is not installed.
@@ -84,13 +86,14 @@ void IWantIt();
 }
 
 namespace {
-std::string json_escape(const std::string& value);
 std::string key_request_json(const zypp::PublicKey& key,
                              const zypp::KeyContext& context,
                              bool allow_temporary);
 }
 
 namespace saku_detail {
+
+using saku_json::Writer;
 
 // libzypp returns CheckSum by value but does not export its accessors, so they
 // cannot be linked. Naming the members in an explicit instantiation is the
@@ -214,11 +217,13 @@ struct PreloadReceiver
             speed = data.get<double>("dbps_current");
         }
 
-        std::ostringstream out;
-        out << "{\"percent\":" << value
-            << ",\"received\":" << static_cast<unsigned long long>(received)
-            << ",\"total\":" << static_cast<unsigned long long>(total)
-            << ",\"speed\":" << speed << "}";
+        Writer out;
+        out.begin_object();
+        out.number_field("percent", value);
+        out.number_field("received", static_cast<unsigned long long>(received));
+        out.number_field("total", static_cast<unsigned long long>(total));
+        out.number_field("speed", speed);
+        out.end_object();
         bridge->emit(2, out.str());
         return true;
     }
@@ -250,8 +255,10 @@ struct PreloadReceiver
             return;
         }
         last_value = -1;
-        std::ostringstream out;
-        out << "{\"file\":" << json_escape(downloadName(localfile, data)) << "}";
+        Writer out;
+        out.begin_object();
+        out.string_field("file", downloadName(localfile, data));
+        out.end_object();
         bridge->emit(5, out.str());
     }
 
@@ -260,8 +267,10 @@ struct PreloadReceiver
         if (bridge == nullptr) {
             return;
         }
-        std::ostringstream out;
-        out << "{\"file\":" << json_escape(downloadName(localfile, data)) << "}";
+        Writer out;
+        out.begin_object();
+        out.string_field("file", downloadName(localfile, data));
+        out.end_object();
         bridge->emit(6, out.str());
     }
 };
@@ -321,11 +330,13 @@ private:
             return;
         }
         last_percent = percent;
-        std::ostringstream out;
-        out << "{\"percent\":" << percent
-            << ",\"current\":" << bridge->install_current
-            << ",\"total\":" << bridge->install_total
-            << ",\"name\":" << json_escape(current_name) << "}";
+        Writer out;
+        out.begin_object();
+        out.number_field("percent", percent);
+        out.number_field("current", bridge->install_current);
+        out.number_field("total", bridge->install_total);
+        out.string_field("name", current_name);
+        out.end_object();
         bridge->emit(kind, out.str());
     }
 };
@@ -375,11 +386,13 @@ private:
             return;
         }
         last_percent = percent;
-        std::ostringstream out;
-        out << "{\"percent\":" << percent
-            << ",\"current\":" << bridge->remove_current
-            << ",\"total\":" << bridge->remove_total
-            << ",\"name\":" << json_escape(current_name) << "}";
+        Writer out;
+        out.begin_object();
+        out.number_field("percent", percent);
+        out.number_field("current", bridge->remove_current);
+        out.number_field("total", bridge->remove_total);
+        out.string_field("name", current_name);
+        out.end_object();
         bridge->emit(kind, out.str());
     }
 };
@@ -528,6 +541,34 @@ struct saku_ctx {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using saku_json::Writer;
+
+std::string json_object_with_string(std::string_view key,
+                                    std::string_view value) {
+    Writer out;
+    out.begin_object();
+    out.string_field(key, value);
+    out.end_object();
+    return out.take();
+}
+
+template <typename T>
+std::string json_object_with_number(std::string_view key, T value) {
+    Writer out;
+    out.begin_object();
+    out.number_field(key, value);
+    out.end_object();
+    return out.take();
+}
+
+std::string json_object_with_raw(std::string_view key,
+                                 std::string_view raw_value) {
+    Writer out;
+    out.begin_object();
+    out.raw_field(key, raw_value);
+    out.end_object();
+    return out.take();
+}
 
 void timing(const char* label, Clock::time_point start) {
     if (std::getenv("SAKU_TIMING") == nullptr) {
@@ -592,56 +633,6 @@ char* guarded(char** error_out, Fn&& fn) {
     }
 }
 
-void append_json_string(std::string& out, const std::string& value) {
-    out.push_back('"');
-    for (unsigned char c : value) {
-        switch (c) {
-        case '"':
-            out.append("\\\"");
-            break;
-        case '\\':
-            out.append("\\\\");
-            break;
-        case '\b':
-            out.append("\\b");
-            break;
-        case '\f':
-            out.append("\\f");
-            break;
-        case '\n':
-            out.append("\\n");
-            break;
-        case '\r':
-            out.append("\\r");
-            break;
-        case '\t':
-            out.append("\\t");
-            break;
-        default:
-            if (c < 0x20) {
-                const char* hex = "0123456789abcdef";
-                out.append("\\u00");
-                out.push_back(hex[(c >> 4) & 0x0f]);
-                out.push_back(hex[c & 0x0f]);
-            } else {
-                out.push_back(static_cast<char>(c));
-            }
-        }
-    }
-    out.push_back('"');
-}
-
-std::string json_escape(const std::string& value) {
-    std::string out;
-    out.reserve(value.size() + 2);
-    append_json_string(out, value);
-    return out;
-}
-
-std::string json_bool(bool value) {
-    return value ? "true" : "false";
-}
-
 std::string safe_repo_url(const zypp::RepoInfo& info) {
     try {
         return info.url().asString();
@@ -653,26 +644,30 @@ std::string safe_repo_url(const zypp::RepoInfo& info) {
 std::string key_request_json(const zypp::PublicKey& key,
                              const zypp::KeyContext& context,
                              bool allow_temporary) {
-    std::ostringstream out;
-    out << "{\"id\":" << json_escape(key.id())
-        << ",\"name\":" << json_escape(key.name())
-        << ",\"fingerprint\":" << json_escape(key.fingerprint())
-        << ",\"algorithm\":" << json_escape(key.algoName())
-        << ",\"created\":" << json_escape(key.created().asString())
-        << ",\"expires\":" << json_escape(key.expiresAsString())
-        << ",\"expired\":" << json_bool(key.expired())
-        << ",\"rpm_name\":" << json_escape(key.rpmName())
-        << ",\"repo\":";
+    Writer out;
+    out.begin_object();
+    out.string_field("id", key.id());
+    out.string_field("name", key.name());
+    out.string_field("fingerprint", key.fingerprint());
+    out.string_field("algorithm", key.algoName());
+    out.string_field("created", key.created().asString());
+    out.string_field("expires", key.expiresAsString());
+    out.boolean_field("expired", key.expired());
+    out.string_field("rpm_name", key.rpmName());
+    out.key("repo");
     if (context.empty()) {
-        out << "null";
+        out.null();
     } else {
         const zypp::RepoInfo info = context.repoInfo();
-        out << "{\"alias\":" << json_escape(info.alias())
-            << ",\"name\":" << json_escape(info.name())
-            << ",\"url\":" << json_escape(safe_repo_url(info)) << "}";
+        out.begin_object();
+        out.string_field("alias", info.alias());
+        out.string_field("name", info.name());
+        out.string_field("url", safe_repo_url(info));
+        out.end_object();
     }
-    out << ",\"allow_temporary\":" << json_bool(allow_temporary) << "}";
-    return out.str();
+    out.boolean_field("allow_temporary", allow_temporary);
+    out.end_object();
+    return out.take();
 }
 
 std::string safe_repo_gpgkey(const zypp::RepoInfo& info) {
@@ -707,30 +702,31 @@ const std::set<std::string>* repo_filter_for(const saku_ctx& ctx) {
 
 std::string repo_json(const zypp::RepoInfo& info, bool enabled_override = false) {
     const std::string gpgkey = safe_repo_gpgkey(info);
-    std::ostringstream out;
-    out << "{\"alias\":" << json_escape(info.alias())
-        << ",\"name\":" << json_escape(info.name())
-        << ",\"url\":" << json_escape(safe_repo_url(info))
-        << ",\"enabled\":" << json_bool(info.enabled() || enabled_override)
-        << ",\"gpg_check\":" << json_bool(info.gpgCheck())
-        << ",\"gpgkey\":";
-    if (gpgkey.empty()) {
-        out << "null";
-    } else {
-        out << json_escape(gpgkey);
-    }
-    out << ",\"priority\":" << info.priority()
-        << ",\"autorefresh\":" << json_bool(info.autorefresh())
-        << ",\"keeppackages\":" << json_bool(info.keepPackages())
-        << ",\"service\":";
     const std::string service = info.service();
-    if (service.empty()) {
-        out << "null";
+    Writer out;
+    out.begin_object();
+    out.string_field("alias", info.alias());
+    out.string_field("name", info.name());
+    out.string_field("url", safe_repo_url(info));
+    out.boolean_field("enabled", info.enabled() || enabled_override);
+    out.boolean_field("gpg_check", info.gpgCheck());
+    out.key("gpgkey");
+    if (gpgkey.empty()) {
+        out.null();
     } else {
-        out << json_escape(service);
+        out.string(gpgkey);
     }
-    out << "}";
-    return out.str();
+    out.number_field("priority", info.priority());
+    out.boolean_field("autorefresh", info.autorefresh());
+    out.boolean_field("keeppackages", info.keepPackages());
+    out.key("service");
+    if (service.empty()) {
+        out.null();
+    } else {
+        out.string(service);
+    }
+    out.end_object();
+    return out.take();
 }
 
 std::string service_json(const zypp::ServiceInfo& info) {
@@ -744,33 +740,28 @@ std::string service_json(const zypp::ServiceInfo& info) {
         type = info.type().asString();
     } catch (...) {
     }
-    std::ostringstream out;
-    out << "{\"alias\":" << json_escape(info.alias())
-        << ",\"name\":" << json_escape(info.name())
-        << ",\"url\":" << json_escape(url)
-        << ",\"enabled\":" << json_bool(info.enabled())
-        << ",\"autorefresh\":" << json_bool(info.autorefresh())
-        << ",\"type\":" << json_escape(type)
-        << ",\"repos_to_enable\":[";
-    bool first = true;
+    Writer out;
+    out.begin_object();
+    out.string_field("alias", info.alias());
+    out.string_field("name", info.name());
+    out.string_field("url", url);
+    out.boolean_field("enabled", info.enabled());
+    out.boolean_field("autorefresh", info.autorefresh());
+    out.string_field("type", type);
+    out.key("repos_to_enable");
+    out.begin_array();
     for (auto it = info.reposToEnableBegin(); it != info.reposToEnableEnd(); ++it) {
-        if (!first) {
-            out << ',';
-        }
-        first = false;
-        out << json_escape(*it);
+        out.string(std::string(*it));
     }
-    out << "],\"repos_to_disable\":[";
-    first = true;
+    out.end_array();
+    out.key("repos_to_disable");
+    out.begin_array();
     for (auto it = info.reposToDisableBegin(); it != info.reposToDisableEnd(); ++it) {
-        if (!first) {
-            out << ',';
-        }
-        first = false;
-        out << json_escape(*it);
+        out.string(std::string(*it));
     }
-    out << "]}";
-    return out.str();
+    out.end_array();
+    out.end_object();
+    return out.take();
 }
 
 using IdentId = zypp::IdString::IdType;
@@ -1080,45 +1071,38 @@ FastCatalog build_catalog(const zypp::ResKind& kind,
     return catalog;
 }
 
-void append_package_json(std::string& out, const std::string& name,
-                         const zypp::ResKind& kind,
-                         const zypp::sat::Solvable& selected,
-                         const zypp::sat::Solvable& installed) {
+void write_package_json(Writer& out, const std::string& name,
+                        const zypp::ResKind& kind,
+                        const zypp::sat::Solvable& selected,
+                        const zypp::sat::Solvable& installed) {
     std::string summary;
     try {
         summary = selected.lookupStrAttribute(zypp::sat::SolvAttr::summary);
     } catch (...) {
     }
 
-    out.push_back('{');
-    out.append("\"name\":");
-    append_json_string(out, name);
-    out.append(",\"version\":");
-    append_json_string(out, selected.edition().asString());
-    out.append(",\"installed_version\":");
+    out.begin_object();
+    out.string_field("name", name);
+    out.string_field("version", selected.edition().asString());
+    out.key("installed_version");
     if (installed) {
-        append_json_string(out, installed.edition().asString());
+        out.string(installed.edition().asString());
     } else {
-        out.append("null");
+        out.null();
     }
-    out.append(",\"arch\":");
-    append_json_string(out, selected.arch().asString());
-    out.append(",\"repo\":");
-    append_json_string(out, safe_repo_alias(selected));
-    out.append(",\"summary\":");
-    append_json_string(out, summary);
-    out.append(",\"kind\":");
-    append_json_string(out, kind.asString());
-    out.push_back('}');
+    out.string_field("arch", selected.arch().asString());
+    out.string_field("repo", safe_repo_alias(selected));
+    out.string_field("summary", summary);
+    out.string_field("kind", kind.asString());
+    out.end_object();
 }
 
 std::string package_entry_json(const std::string& name, const zypp::ResKind& kind,
                                const zypp::sat::Solvable& selected,
                                const zypp::sat::Solvable& installed) {
-    std::string out;
-    out.reserve(160);
-    append_package_json(out, name, kind, selected, installed);
-    return out;
+    Writer out(160);
+    write_package_json(out, name, kind, selected, installed);
+    return out.take();
 }
 
 struct PackageJsonRef {
@@ -1135,19 +1119,16 @@ std::string packages_json_refs(const zypp::ResKind& kind,
                       return *lhs.name < *rhs.name;
                   });
     }
-    std::string out;
-    out.reserve(refs.size() * 160 + 16);
-    out.append("{\"packages\":[");
-    bool first = true;
+    Writer out(refs.size() * 160 + 16);
+    out.begin_object();
+    out.key("packages");
+    out.begin_array();
     for (const auto& ref : refs) {
-        if (!first) {
-            out.push_back(',');
-        }
-        first = false;
-        append_package_json(out, *ref.name, kind, ref.selected, ref.installed);
+        write_package_json(out, *ref.name, kind, ref.selected, ref.installed);
     }
-    out.append("]}");
-    return out;
+    out.end_array();
+    out.end_object();
+    return out.take();
 }
 
 bool exact_ident(const zypp::ResKind& kind, const std::string& name,
@@ -1753,7 +1734,8 @@ void add_lock_conflict(zypp::Resolver& resolver, const zypp::PoolItem& item) {
     resolver.addConflict(cap);
 }
 
-std::string entries_json(const char* key, std::vector<PackageEntry> entries) {
+void write_entries_object(Writer& out, std::string_view key,
+                          std::vector<PackageEntry> entries) {
     if (entries.size() > 1) {
         std::sort(entries.begin(), entries.end(),
                   [](const PackageEntry& lhs, const PackageEntry& rhs) {
@@ -1761,18 +1743,20 @@ std::string entries_json(const char* key, std::vector<PackageEntry> entries) {
                   });
     }
 
-    std::ostringstream out;
-    out << "{\"" << key << "\":[";
-    bool first = true;
+    out.begin_object();
+    out.key(key);
+    out.begin_array();
     for (const auto& entry : entries) {
-        if (!first) {
-            out << ',';
-        }
-        first = false;
-        out << entry.second;
+        out.raw(entry.second);
     }
-    out << "]}";
-    return out.str();
+    out.end_array();
+    out.end_object();
+}
+
+std::string entries_json(const char* key, std::vector<PackageEntry> entries) {
+    Writer out;
+    write_entries_object(out, key, std::move(entries));
+    return out.take();
 }
 
 std::string packages_json(std::vector<PackageEntry> entries) {
@@ -2588,14 +2572,20 @@ zypp::Url nearest_url(zypp::Url url) {
 std::string download_settings_json(const saku_ctx& ctx) {
     const zypp::ZConfig& config = zypp::ZConfig::instance();
     const zypp::Pathname root(ctx.root);
-    std::ostringstream out;
-    out << "{\"max_connections\":" << std::max(1L, config.download_max_concurrent_connections())
-        << ",\"throttled\":" << json_bool(config.download_max_download_speed() > 0)
-        << ",\"opensuse_headers\":{\"X-ZYpp-AnonymousId\":"
-        << json_escape(zypp::Target::anonymousUniqueId(root))
-        << ",\"X-ZYpp-DistributionFlavor\":"
-        << json_escape(zypp::Target::distributionFlavor(root)) << "}}";
-    return out.str();
+    Writer out;
+    out.begin_object();
+    out.number_field("max_connections",
+                     std::max(1L, config.download_max_concurrent_connections()));
+    out.boolean_field("throttled", config.download_max_download_speed() > 0);
+    out.key("opensuse_headers");
+    out.begin_object();
+    out.string_field("X-ZYpp-AnonymousId",
+                     zypp::Target::anonymousUniqueId(root));
+    out.string_field("X-ZYpp-DistributionFlavor",
+                     zypp::Target::distributionFlavor(root));
+    out.end_object();
+    out.end_object();
+    return out.take();
 }
 
 /// Refresh from a local directory that mirrors the repository. Only the
@@ -2693,9 +2683,11 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
         }
     }
 
-    std::ostringstream out;
-    out << "{\"id\":" << json_escape(plan_id) << ",\"actions\":[";
-    bool first = true;
+    Writer out;
+    out.begin_object();
+    out.string_field("id", plan_id);
+    out.key("actions");
+    out.begin_array();
 
     for (const auto& step : transaction.action()) {
         const auto type = step.stepType();
@@ -2821,14 +2813,15 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
                                 } catch (...) {
                                 }
                             }
-                            std::ostringstream subject;
-                            subject << "{\"name\":" << json_escape(solv.name())
-                                    << ",\"kind\":" << json_escape(kind_name)
-                                    << ",\"product\":" << json_bool(product)
-                                    << ",\"requires_acceptance\":"
-                                    << json_bool(requires_acceptance)
-                                    << ",\"display_name\":"
-                                    << json_escape(display_name) << "}";
+                            Writer subject;
+                            subject.begin_object();
+                            subject.string_field("name", solv.name());
+                            subject.string_field("kind", kind_name);
+                            subject.boolean_field("product", product);
+                            subject.boolean_field("requires_acceptance",
+                                                  requires_acceptance);
+                            subject.string_field("display_name", display_name);
+                            subject.end_object();
                             auto entry = std::find_if(
                                 licenses.begin(), licenses.end(),
                                 [&](const std::pair<std::string,
@@ -2838,9 +2831,9 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
                             if (entry == licenses.end()) {
                                 licenses.emplace_back(
                                     license,
-                                    std::vector<std::string>{subject.str()});
+                                    std::vector<std::string>{subject.take()});
                             } else {
-                                entry->second.push_back(subject.str());
+                                entry->second.push_back(subject.take());
                             }
                         }
                     }
@@ -2849,61 +2842,56 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
             }
         }
 
-        if (!first) {
-            out << ',';
-        }
-        first = false;
-
-        out << "{\"kind\":" << json_escape(kind)
-            << ",\"name\":" << json_escape(name)
-            << ",\"arch\":" << json_escape(arch)
-            << ",\"repo\":" << json_escape(repo)
-            << ",\"version_before\":";
+        out.begin_object();
+        out.string_field("kind", kind);
+        out.string_field("name", name);
+        out.string_field("arch", arch);
+        out.string_field("repo", repo);
+        out.key("version_before");
         if (has_before) {
-            out << json_escape(before);
+            out.string(before);
         } else {
-            out << "null";
+            out.null();
         }
-        out << ",\"version_after\":";
+        out.key("version_after");
         if (has_after) {
-            out << json_escape(after);
+            out.string(after);
         } else {
-            out << "null";
+            out.null();
         }
-        out << ",\"requested\":"
-            << json_bool(is_requested(name, solv, requested_names))
-            << '}';
+        out.boolean_field("requested",
+                          is_requested(name, solv, requested_names));
+        out.end_object();
     }
 
-    out << "],\"download_bytes\":" << download_bytes
-        << ",\"install_bytes\":" << install_bytes
-        << ",\"warnings\":[";
-    for (size_t i = 0; i < warnings.size(); ++i) {
-        if (i > 0) {
-            out << ',';
-        }
-        out << json_escape(warnings[i]);
+    out.end_array();
+    out.number_field("download_bytes", download_bytes);
+    out.number_field("install_bytes", install_bytes);
+    out.key("warnings");
+    out.begin_array();
+    for (const auto& warning : warnings) {
+        out.string(warning);
     }
-    out << "],\"licenses\":[";
-    for (size_t i = 0; i < licenses.size(); ++i) {
-        if (i > 0) {
-            out << ',';
+    out.end_array();
+    out.key("licenses");
+    out.begin_array();
+    for (const auto& license : licenses) {
+        out.begin_object();
+        out.string_field("text", license.first);
+        out.key("packages");
+        out.begin_array();
+        for (const auto& subject : license.second) {
+            out.raw(subject);
         }
-        out << "{\"text\":" << json_escape(licenses[i].first)
-            << ",\"packages\":[";
-        for (size_t j = 0; j < licenses[i].second.size(); ++j) {
-            if (j > 0) {
-                out << ',';
-            }
-            out << licenses[i].second[j];
-        }
-        out << "]}";
+        out.end_array();
+        out.end_object();
     }
-    out << "]}";
+    out.end_array();
+    out.end_object();
 
     ctx.pending_download_bytes = download_bytes;
     ctx.pending_install_bytes = install_bytes;
-    return out.str();
+    return out.take();
 }
 
 std::string resolver_problem_text(zypp::Resolver& resolver) {
@@ -2938,21 +2926,21 @@ std::string resolver_problem_text(zypp::Resolver& resolver) {
 }
 
 std::string problem_json(const zypp::ResolverProblem& problem) {
-    std::ostringstream out;
-    out << "{\"description\":" << json_escape(problem.description())
-        << ",\"details\":" << json_escape(problem.details())
-        << ",\"solutions\":[";
-    bool first = true;
+    Writer out;
+    out.begin_object();
+    out.string_field("description", problem.description());
+    out.string_field("details", problem.details());
+    out.key("solutions");
+    out.begin_array();
     for (const auto& solution : problem.solutions()) {
-        if (!first) {
-            out << ',';
-        }
-        first = false;
-        out << "{\"description\":" << json_escape(solution->description())
-            << ",\"details\":" << json_escape(solution->details()) << "}";
+        out.begin_object();
+        out.string_field("description", solution->description());
+        out.string_field("details", solution->details());
+        out.end_object();
     }
-    out << "]}";
-    return out.str();
+    out.end_array();
+    out.end_object();
+    return out.take();
 }
 
 template <typename SolveFn>
@@ -3678,18 +3666,16 @@ char* saku_repos(saku_ctx* ctx, char** error_out) {
         }
         std::sort(entries.begin(), entries.end());
 
-        std::ostringstream out;
-        out << "{\"repos\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.key("repos");
+        out.begin_array();
         for (const auto& entry : entries) {
-            if (!first) {
-                out << ',';
-            }
-            first = false;
-            out << entry;
+            out.raw(entry);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -3751,7 +3737,7 @@ char* saku_add_repo(saku_ctx* ctx, const char* alias, const char* name, const ch
 
         manager.addRepository(info, false);
         const zypp::RepoInfo stored = manager.getRepo(repo_alias);
-        return std::string("{\"repo\":") + repo_json(stored) + "}";
+        return json_object_with_raw("repo", repo_json(stored));
     });
 }
 
@@ -3790,7 +3776,7 @@ char* saku_modify_repo(saku_ctx* ctx, const char* alias, const char* name, int e
         const zypp::RepoInfo stored = manager.getRepo(repo_alias);
         ctx->pool_loaded = false;
         ctx->plus_content_applied = false;
-        return std::string("{\"repo\":") + repo_json(stored) + "}";
+        return json_object_with_raw("repo", repo_json(stored));
     });
 }
 
@@ -3804,7 +3790,7 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
         manager.removeRepository(manager.getRepo(repo_alias));
         ctx->pool_loaded = false;
         ctx->plus_content_applied = false;
-        return std::string("{\"removed\":") + json_escape(repo_alias) + "}";
+        return json_object_with_string("removed", repo_alias);
     });
 }
 
@@ -3822,15 +3808,17 @@ char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t ali
             add_locale(locale);
         }
 
-        std::ostringstream out;
-        out << "{\"settings\":" << download_settings_json(*ctx) << ",\"locales\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.raw_field("settings", download_settings_json(*ctx));
+        out.key("locales");
+        out.begin_array();
         for (const auto& locale : locales) {
-            out << (first ? "" : ",") << json_escape(locale);
-            first = false;
+            out.string(locale);
         }
-        out << "],\"repos\":[";
-        first = true;
+        out.end_array();
+        out.key("repos");
+        out.begin_array();
         for (const auto& repo : refresh_targets(*ctx, aliases, alias_count)) {
             // Plain base URLs (possibly several) and a plain mirrorlist/metalink
             // URL can be handled by the Rust downloader. Repositories with a
@@ -3861,29 +3849,39 @@ char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t ali
             if (!plain) {
                 base_urls.clear();
             }
-            out << (first ? "" : ",") << "{\"alias\":" << json_escape(repo.alias())
-                << ",\"urls\":[";
+            out.begin_object();
+            out.string_field("alias", repo.alias());
+            out.key("urls");
+            out.begin_array();
             if (plain) {
-                for (size_t i = 0; i < base_urls.size(); ++i) {
-                    out << (i > 0 ? "," : "") << json_escape(base_urls[i].asString());
+                for (const auto& url : base_urls) {
+                    out.string(url.asString());
                 }
             }
-            out << "],\"mirrorlist\":"
-                << (plain && has_mirror ? json_escape(mirror.asString()) : "null")
-                << ",\"metadata_dir\":" << json_escape(repo.metadataPath().asString())
-                << ",\"gpg_keys\":[";
-            first = false;
-            bool first_key = true;
+            out.end_array();
+            out.key("mirrorlist");
+            if (plain && has_mirror) {
+                out.string(mirror.asString());
+            } else {
+                out.null();
+            }
+            out.string_field("metadata_dir", repo.metadataPath().asString());
+            out.key("gpg_keys");
+            out.begin_array();
             for (const auto& key : repo.gpgKeyUrls()) {
                 // Keep the position, see refresh_from_staging().
-                out << (first_key ? "" : ",")
-                    << (is_plain_http(key) ? json_escape(key.asString()) : "null");
-                first_key = false;
+                if (is_plain_http(key)) {
+                    out.string(key.asString());
+                } else {
+                    out.null();
+                }
             }
-            out << "]}";
+            out.end_array();
+            out.end_object();
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -3933,7 +3931,7 @@ char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
         const size_t packages =
             zypp::sat::Pool::instance().reposFind(repo.alias()).solvablesSize();
         timing(("load." + repo.alias()).c_str(), start);
-        return "{\"packages\":" + std::to_string(packages) + "}";
+        return json_object_with_number("packages", packages);
     });
 }
 
@@ -4050,7 +4048,7 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
             collect(zypp::sat::SolvAttr::description);
         }
         if (direct_catalog ? matched_solvables.empty() : matched.empty()) {
-            return std::string("{\"packages\":[]}");
+            return packages_json({});
         }
 
         // A name query returns every solvable sharing the matching ident, so
@@ -4121,7 +4119,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 }
             }
             if (wanted.empty()) {
-                return std::string("{\"packages\":[]}");
+                return packages_json({});
             }
             FastCatalog catalog =
                 build_catalog_from_matched(res_kind, matched_solvables, true);
@@ -4183,7 +4181,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
             idents_per_spec.push_back(std::move(idents));
         }
         if (names.empty()) {
-            return std::string("{\"packages\":[]}");
+            return packages_json({});
         }
 
         // Exact-name queries already yielded every solvable of each matched
@@ -4235,19 +4233,19 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 }
                 throw zypp::Exception("package not found: " + names[i]);
             }
-            std::string json;
-            append_package_json(json, entry.name, res_kind, selected, entry.installed);
-            entries.push_back(std::move(json));
+            entries.push_back(
+                package_entry_json(entry.name, res_kind, selected, entry.installed));
         }
-        std::string out = "{\"packages\":[";
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i > 0) {
-                out.push_back(',');
-            }
-            out += entries[i];
+        Writer out;
+        out.begin_object();
+        out.key("packages");
+        out.begin_array();
+        for (const auto& entry : entries) {
+            out.raw(entry);
         }
-        out.append("]}");
-        return out;
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -4325,7 +4323,7 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
         // PoolQuery over every package, and only inspect installed items.
         if (updates_only) {
             if (available_only && !installed_only) {
-                return std::string("{\"packages\":[]}");
+                return packages_json({});
             }
             FastCatalog catalog = build_catalog(res_kind, nullptr, true);
             std::vector<PackageJsonRef> refs;
@@ -4441,22 +4439,19 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
                     category = patch->category();
                     severity = patch->severity();
                     reboot_required = patch->rebootSuggested();
-                    std::ostringstream refs;
-                    refs << "[";
-                    bool first_ref = true;
+                    Writer refs;
+                    refs.begin_array();
                     for (auto it = patch->referencesBegin();
                          it != patch->referencesEnd(); ++it) {
-                        if (!first_ref) {
-                            refs << ',';
-                        }
-                        first_ref = false;
-                        refs << "{\"type\":" << json_escape(it.type())
-                             << ",\"id\":" << json_escape(it.id())
-                             << ",\"title\":" << json_escape(it.title())
-                             << ",\"href\":" << json_escape(it.href()) << "}";
+                        refs.begin_object();
+                        refs.string_field("type", it.type());
+                        refs.string_field("id", it.id());
+                        refs.string_field("title", it.title());
+                        refs.string_field("href", it.href());
+                        refs.end_object();
                     }
-                    refs << "]";
-                    references_json = refs.str();
+                    refs.end_array();
+                    references_json = refs.take();
                 }
             } catch (...) {
             }
@@ -4480,20 +4475,22 @@ char* saku_patches(saku_ctx* ctx, char** error_out) {
                 status = "undetermined";
             }
 
-            std::ostringstream out;
-            out << "{\"name\":" << json_escape(selectable.name)
-                << ",\"version\":" << json_escape(selected->edition().asString())
-                << ",\"arch\":" << json_escape(selected->arch().asString())
-                << ",\"repo\":" << json_escape(repo)
-                << ",\"category\":" << json_escape(category)
-                << ",\"severity\":" << json_escape(severity)
-                << ",\"status\":" << json_escape(status)
-                << ",\"needed\":" << json_bool(needed)
-                << ",\"installed\":" << json_bool(installed)
-                << ",\"reboot_required\":" << json_bool(reboot_required)
-                << ",\"references\":" << references_json
-                << ",\"summary\":" << json_escape(summary) << "}";
-            entries.emplace_back(selectable.name, out.str());
+            Writer out;
+            out.begin_object();
+            out.string_field("name", selectable.name);
+            out.string_field("version", selected->edition().asString());
+            out.string_field("arch", selected->arch().asString());
+            out.string_field("repo", repo);
+            out.string_field("category", category);
+            out.string_field("severity", severity);
+            out.string_field("status", status);
+            out.boolean_field("needed", needed);
+            out.boolean_field("installed", installed);
+            out.boolean_field("reboot_required", reboot_required);
+            out.raw_field("references", references_json);
+            out.string_field("summary", summary);
+            out.end_object();
+            entries.emplace_back(selectable.name, out.take());
         }
         return patches_json(std::move(entries));
     });
@@ -4597,44 +4594,53 @@ char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
 
             const zypp::Pathname relative =
                 zypp::repo::RepoMediaAccess::mapToCachePath(repo, location);
-            std::ostringstream entry;
-            entry << "{\"name\":" << json_escape(location.filename().basename())
-                  << ",\"urls\":[";
-            for (size_t i = 0; i < info->second.bases.size(); ++i) {
-                zypp::Url url = info->second.bases[i];
+            Writer entry;
+            entry.begin_object();
+            entry.string_field("name", location.filename().basename());
+            entry.key("urls");
+            entry.begin_array();
+            for (const auto& base : info->second.bases) {
+                zypp::Url url = base;
                 url.appendPathName(location.filename());
-                entry << (i > 0 ? "," : "") << json_escape(url.asString());
+                entry.string(url.asString());
             }
-            entry << "],\"repo\":" << json_escape(repo.alias())
-                  << ",\"location\":" << json_escape(location.filename().asString())
-                  << ",\"cached\":"
-                  << json_escape((repo.packagesPath() / relative).asString())
-                  << ",\"target\":"
-                  << json_escape((repo.predownloadPath() / relative).asString())
-                  << ",\"checksum_type\":" << json_escape(checksum_type(checksum))
-                  << ",\"checksum\":" << json_escape(checksum_value(checksum))
-                  << ",\"size\":" << static_cast<long long>(location.downloadSize()) << "}";
-            files.push_back(entry.str());
+            entry.end_array();
+            entry.string_field("repo", repo.alias());
+            entry.string_field("location", location.filename().asString());
+            entry.string_field("cached", (repo.packagesPath() / relative).asString());
+            entry.string_field("target", (repo.predownloadPath() / relative).asString());
+            entry.string_field("checksum_type", checksum_type(checksum));
+            entry.string_field("checksum", checksum_value(checksum));
+            entry.number_field("size", static_cast<long long>(location.downloadSize()));
+            entry.end_object();
+            files.push_back(entry.take());
         }
-        std::ostringstream out;
-        out << "{\"settings\":" << download_settings_json(*ctx) << ",\"repos\":{";
-        bool first_repo = true;
+        Writer out;
+        out.begin_object();
+        out.raw_field("settings", download_settings_json(*ctx));
+        out.key("repos");
+        out.begin_object();
         for (const auto& [alias, info] : repo_info) {
-            out << (first_repo ? "" : ",") << json_escape(alias) << ":{\"mirrorlist\":";
+            out.key(alias);
+            out.begin_object();
+            out.key("mirrorlist");
             if (info.mirrorlist.empty()) {
-                out << "null";
+                out.null();
             } else {
-                out << json_escape(info.mirrorlist);
+                out.string(info.mirrorlist);
             }
-            out << ",\"path\":" << json_escape(info.path) << "}";
-            first_repo = false;
+            out.string_field("path", info.path);
+            out.end_object();
         }
-        out << "},\"files\":[";
-        for (size_t i = 0; i < files.size(); ++i) {
-            out << (i > 0 ? "," : "") << files[i];
+        out.end_object();
+        out.key("files");
+        out.begin_array();
+        for (const auto& file : files) {
+            out.raw(file);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -4729,13 +4735,15 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         // packages cache; the temporary repository is no longer needed.
         cleanup_local_rpm_staging(*ctx);
 
-        std::ostringstream out;
-        out << "{\"plan_id\":" << json_escape(requested)
-            << ",\"actions\":" << actions
-            << ",\"download_bytes\":" << download_bytes
-            << ",\"install_bytes\":" << install_bytes
-            << ",\"reboot_required\":" << json_bool(reboot_required) << "}";
-        return out.str();
+        Writer out;
+        out.begin_object();
+        out.string_field("plan_id", requested);
+        out.number_field("actions", actions);
+        out.number_field("download_bytes", download_bytes);
+        out.number_field("install_bytes", install_bytes);
+        out.boolean_field("reboot_required", reboot_required);
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -4905,32 +4913,35 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         for (const auto& path : measured) {
             after += tree_size(path);
         }
-        return "{\"freed_bytes\":" + std::to_string(before > after ? before - after : 0) + "}";
+        return json_object_with_number(
+            "freed_bytes", before > after ? before - after : 0);
     });
 }
 
 char* saku_system_architecture(char** error_out) {
     return guarded(error_out, []() {
-        return std::string("{\"architecture\":")
-            + json_escape(zypp::Arch::detectSystemArchitecture().asString()) + "}";
+        return json_object_with_string(
+            "architecture", zypp::Arch::detectSystemArchitecture().asString());
     });
 }
 
 char* saku_target_os(const char* root, char** error_out) {
     return guarded(error_out, [&]() {
         const zypp::Pathname root_path((root != nullptr && *root != '\0') ? root : "/");
-        return std::string("{\"target_os\":")
-            + json_escape(zypp::Target::targetDistribution(root_path)) + "}";
+        return json_object_with_string(
+            "target_os", zypp::Target::targetDistribution(root_path));
     });
 }
 
 char* saku_locks(saku_ctx* ctx, char** error_out) {
     (void)ctx;
-    return guarded(error_out, [&]() {        zypp::Locks& locks = zypp::Locks::instance();
+    return guarded(error_out, [&]() {
+        zypp::Locks& locks = zypp::Locks::instance();
         locks.read(ctx->locks_file());
-        std::ostringstream out;
-        out << "{\"locks\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.key("locks");
+        out.begin_array();
         for (const auto& query : locks) {
             std::ostringstream desc;
             bool first_kind = true;
@@ -4974,14 +4985,11 @@ char* saku_locks(saku_ctx* ctx, char** error_out) {
                     desc << repo;
                 }
             }
-            if (!first) {
-                out << ',';
-            }
-            first = false;
-            out << json_escape(desc.str());
+            out.string(desc.str());
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -4998,7 +5006,7 @@ char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** er
         locks.read(ctx->locks_file());
         locks.addLock(query);
         locks.save(ctx->locks_file());
-        return std::string("{\"added\":") + json_escape(name) + "}";
+        return json_object_with_string("added", name);
     });
 }
 
@@ -5015,7 +5023,7 @@ char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char**
         locks.read(ctx->locks_file());
         locks.removeLock(query);
         locks.save(ctx->locks_file());
-        return std::string("{\"removed\":") + json_escape(name) + "}";
+        return json_object_with_string("removed", name);
     });
 }
 
@@ -5061,31 +5069,29 @@ char* saku_source_packages(saku_ctx* ctx, char** error_out) {
                                           + solv.arch().asString());
             }
         }
-        std::ostringstream out;
-        out << "{\"packages\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.key("packages");
+        out.begin_array();
         for (auto& [longname, entry] : sources) {
             (void)longname;
             std::sort(entry.installed.begin(), entry.installed.end());
-            if (!first) {
-                out << ',';
+            out.begin_object();
+            out.string_field("name", entry.name);
+            out.string_field("version", entry.version);
+            out.string_field("arch", entry.arch);
+            out.string_field("longname", entry.longname);
+            out.key("installed_packages");
+            out.begin_array();
+            for (const auto& installed : entry.installed) {
+                out.string(installed);
             }
-            first = false;
-            out << "{\"name\":" << json_escape(entry.name)
-                << ",\"version\":" << json_escape(entry.version)
-                << ",\"arch\":" << json_escape(entry.arch)
-                << ",\"longname\":" << json_escape(entry.longname)
-                << ",\"installed_packages\":[";
-            for (size_t i = 0; i < entry.installed.size(); ++i) {
-                if (i > 0) {
-                    out << ',';
-                }
-                out << json_escape(entry.installed[i]);
-            }
-            out << "]}";
+            out.end_array();
+            out.end_object();
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5138,8 +5144,7 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
         if (zypp::filesystem::hardlinkCopy(localfile, destination_path) != 0) {
             throw zypp::Exception("Error downloading source package '" + longname + "'.");
         }
-        return std::string("{\"path\":")
-            + json_escape(destination_path.asString()) + "}";
+        return json_object_with_string("path", destination_path.asString());
     });
 }
 
@@ -5174,30 +5179,32 @@ char* saku_licenses(saku_ctx* ctx, char** error_out) {
                     eula = solv.lookupStrAttribute(zypp::sat::SolvAttr::eula);
                 } catch (...) {
                 }
-                std::ostringstream out;
-                out << "{\"name\":" << json_escape(solv.name())
-                    << ",\"version\":" << json_escape(solv.edition().asString())
-                    << ",\"arch\":" << json_escape(solv.arch().asString())
-                    << ",\"license\":" << json_escape(license)
-                    << ",\"eula\":" << json_escape(eula) << "}";
+                Writer out;
+                out.begin_object();
+                out.string_field("name", solv.name());
+                out.string_field("version", solv.edition().asString());
+                out.string_field("arch", solv.arch().asString());
+                out.string_field("license", license);
+                out.string_field("eula", eula);
+                out.end_object();
                 const std::string key = solv.name() + "\n" + solv.edition().asString();
-                entries.push_back({key, out.str()});
+                entries.push_back({key, out.take()});
             }
         }
         std::sort(entries.begin(), entries.end(),
                   [](const Entry& lhs, const Entry& rhs) {
                       return lhs.sort_key < rhs.sort_key;
                   });
-        std::ostringstream out;
-        out << "{\"packages\":[";
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i > 0) {
-                out << ',';
-            }
-            out << entries[i].json;
+        Writer out;
+        out.begin_object();
+        out.key("packages");
+        out.begin_array();
+        for (const auto& entry : entries) {
+            out.raw(entry.json);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5219,18 +5226,16 @@ char* saku_available_locales(saku_ctx* ctx, char** error_out) {
             } catch (...) {
             }
         }
-        std::ostringstream out;
-        out << "{\"locales\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.key("locales");
+        out.begin_array();
         for (const auto& code : codes) {
-            if (!first) {
-                out << ',';
-            }
-            first = false;
-            out << json_escape(code);
+            out.string(code);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5251,10 +5256,14 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
                 names.push_back(name);
             }
         }
-        std::string out = "{\"locales\":{";
+        Writer out;
+        out.begin_object();
+        out.key("locales");
+        out.begin_object();
         if (names.empty()) {
-            out += "}}";
-            return out;
+            out.end_object();
+            out.end_object();
+            return out.take();
         }
 
         load_repository_pool(*ctx, true);
@@ -5310,11 +5319,7 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
         }
         const std::set<std::string>* repos = repo_filter_for(*ctx);
         for (size_t i = 0; i < names.size(); ++i) {
-            if (i > 0) {
-                out.push_back(',');
-            }
-            out += json_escape(names[i]);
-            out.push_back(':');
+            out.key(names[i]);
             std::vector<PackageEntry> entries;
             entries.reserve(locale_idents[i].size());
             for (const IdentId ident : locale_idents[i]) {
@@ -5337,10 +5342,11 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
                                                       selected, entry.installed);
                 entries.emplace_back(entry.name, std::move(json));
             }
-            out += entries_json("packages", std::move(entries));
+            write_entries_object(out, "packages", std::move(entries));
         }
-        out += "}}";
-        return out;
+        out.end_object();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5381,7 +5387,7 @@ char* saku_locale_removal_packages(saku_ctx* ctx, const char* const* removed,
             }
         }
         if (removed_ids.empty()) {
-            return std::string("{\"packages\":[]}");
+            return packages_json({});
         }
 
         std::set<std::string> names;
@@ -5411,18 +5417,16 @@ char* saku_locale_removal_packages(saku_ctx* ctx, const char* const* removed,
             }
         }
 
-        std::ostringstream out;
-        out << "{\"packages\":[";
-        bool first = true;
+        Writer out;
+        out.begin_object();
+        out.key("packages");
+        out.begin_array();
         for (const auto& name : names) {
-            if (!first) {
-                out << ',';
-            }
-            first = false;
-            out << json_escape(name);
+            out.string(name);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5451,7 +5455,8 @@ char* saku_cleanlocks(saku_ctx* ctx, int only_duplicates, int only_empty,
         locks.save(ctx->locks_file());
         locks.read(ctx->locks_file());
         const size_t after = locks.size();
-        return "{\"removed\":" + std::to_string(before > after ? before - after : 0) + "}";
+        return json_object_with_number(
+            "removed", before > after ? before - after : 0);
     });
 }
 
@@ -5463,16 +5468,16 @@ char* saku_services(saku_ctx* ctx, char** error_out) {
             entries.push_back(service_json(*it));
         }
         std::sort(entries.begin(), entries.end());
-        std::ostringstream out;
-        out << "{\"services\":[";
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i > 0) {
-                out << ',';
-            }
-            out << entries[i];
+        Writer out;
+        out.begin_object();
+        out.key("services");
+        out.begin_array();
+        for (const auto& entry : entries) {
+            out.raw(entry);
         }
-        out << "]}";
-        return out.str();
+        out.end_array();
+        out.end_object();
+        return out.take();
     });
 }
 
@@ -5504,8 +5509,8 @@ char* saku_add_service(saku_ctx* ctx, const char* alias, const char* name,
                                 : zypp::repo::ServiceType::RIS);
         }
         manager.modifyService(service_alias, info);
-        return std::string("{\"service\":")
-            + service_json(manager.getService(service_alias)) + "}";
+        return json_object_with_raw("service",
+                                    service_json(manager.getService(service_alias)));
     });
 }
 
@@ -5559,8 +5564,8 @@ char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
             }
         }
         manager.modifyService(service_alias, info);
-        return std::string("{\"service\":")
-            + service_json(manager.getService(service_alias)) + "}";
+        return json_object_with_raw("service",
+                                    service_json(manager.getService(service_alias)));
     });
 }
 
@@ -5572,7 +5577,7 @@ char* saku_remove_service(saku_ctx* ctx, const char* alias, char** error_out) {
             throw zypp::Exception("service not found: " + service_alias);
         }
         manager.removeService(service_alias);
-        return std::string("{\"removed\":") + json_escape(service_alias) + "}";
+        return json_object_with_string("removed", service_alias);
     });
 }
 
@@ -5589,7 +5594,11 @@ char* saku_refresh_services(saku_ctx* ctx, int force, int restore_status,
         }
         manager.refreshServices(options);
         ctx->pool_loaded = false;
-        return std::string("{\"refreshed\":true}");
+        Writer out;
+        out.begin_object();
+        out.boolean_field("refreshed", true);
+        out.end_object();
+        return out.take();
     });
 }
 

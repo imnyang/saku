@@ -59,27 +59,58 @@ fn expand_download_matches(
 /// Refresh repositories with autorefresh before a transaction, including
 /// disabled ones selected by `--plus-content`. Backends apply the enabled,
 /// autorefresh and content-keyword checks themselves. Failures are warnings;
-/// planning continues with the cached metadata.
-pub(super) fn auto_refresh(backend: &dyn Backend, out: &mut Printer) -> Result<()> {
+/// planning continues with the cached metadata. Returns whether any
+/// repository was skipped due to a refresh error (zypper's informational exit
+/// code 106).
+pub(super) fn auto_refresh(backend: &dyn Backend, out: &mut Printer) -> Result<bool> {
     let repos = backend.repos()?;
     let aliases: Vec<String> = repos.into_iter().map(|repo| repo.alias).collect();
     if aliases.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     match backend.auto_refresh(&aliases, out) {
-        Ok(report) => out.auto_refresh(&report),
-        Err(err) => out.note(format!(
-            "warning: automatic repository refresh failed: {err}; continuing"
-        )),
+        Ok(report) => {
+            let skipped = report.repos.iter().any(|repo| repo.error.is_some());
+            out.auto_refresh(&report);
+            Ok(skipped)
+        }
+        Err(err) => {
+            out.note(format!(
+                "warning: automatic repository refresh failed: {err}; continuing"
+            ));
+            Ok(true)
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ApplyOutcome {
+pub(super) enum ApplyStatus {
     Committed,
     Unchanged,
     Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ApplyOutcome {
+    pub(super) status: ApplyStatus,
+    pub(super) refresh_skipped: bool,
+}
+
+impl ApplyOutcome {
+    fn new(status: ApplyStatus, refresh_skipped: bool) -> Self {
+        Self {
+            status,
+            refresh_skipped,
+        }
+    }
+
+    pub(super) fn exit_code(self) -> ExitCode {
+        if self.status != ApplyStatus::Aborted && self.refresh_skipped {
+            ExitCode::from(106)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 pub(super) struct ApplyOptions {
@@ -112,6 +143,7 @@ pub(super) fn apply(
     let yes = yes || non_interactive;
     let mut request = request;
     request.plan_only = dry_run;
+    let mut refresh_skipped = false;
     if !no_refresh
         && matches!(
             request.action,
@@ -126,7 +158,7 @@ pub(super) fn apply(
                 | PlanActionGroup::PurgeKernels
         )
     {
-        auto_refresh(backend, out)?;
+        refresh_skipped = auto_refresh(backend, out)?;
     }
 
     let allow_prompt =
@@ -154,7 +186,7 @@ pub(super) fn apply(
                 "download_only": download_only,
                 "download_mode": download_mode,
             }));
-            return Ok(ApplyOutcome::Unchanged);
+            return Ok(ApplyOutcome::new(ApplyStatus::Unchanged, refresh_skipped));
         }
 
         out.confirm_licenses(
@@ -177,13 +209,13 @@ pub(super) fn apply(
             "download_only": download_only,
             "download_mode": download_mode,
         }));
-        return Ok(ApplyOutcome::Committed);
+        return Ok(ApplyOutcome::new(ApplyStatus::Committed, refresh_skipped));
     }
 
     if out.xml_mode() {
         out.plan(&plan, false);
         if plan.is_empty() || dry_run {
-            return Ok(ApplyOutcome::Unchanged);
+            return Ok(ApplyOutcome::new(ApplyStatus::Unchanged, refresh_skipped));
         }
         out.confirm_licenses(
             &plan.licenses,
@@ -205,7 +237,7 @@ pub(super) fn apply(
         }
         let report = backend.commit(&plan.id, download_only, download_mode, out)?;
         out.commit(&report);
-        return Ok(ApplyOutcome::Committed);
+        return Ok(ApplyOutcome::new(ApplyStatus::Committed, refresh_skipped));
     }
 
     let interactive_prompt = !dry_run
@@ -218,18 +250,18 @@ pub(super) fn apply(
         if !out.json_mode() {
             out.line("Dependencies of all installed packages are satisfied.");
         }
-        return Ok(ApplyOutcome::Unchanged);
+        return Ok(ApplyOutcome::new(ApplyStatus::Unchanged, refresh_skipped));
     }
 
     out.plan(&plan, interactive_prompt);
 
     if plan.is_empty() {
-        return Ok(ApplyOutcome::Unchanged);
+        return Ok(ApplyOutcome::new(ApplyStatus::Unchanged, refresh_skipped));
     }
 
     if dry_run {
         out.note("Dry run: no changes made.");
-        return Ok(ApplyOutcome::Unchanged);
+        return Ok(ApplyOutcome::new(ApplyStatus::Unchanged, refresh_skipped));
     }
 
     // Non-interactive runs check licenses before the plan prompt so they fail
@@ -243,12 +275,12 @@ pub(super) fn apply(
         )?
     {
         out.note("Aborted.");
-        return Ok(ApplyOutcome::Aborted);
+        return Ok(ApplyOutcome::new(ApplyStatus::Aborted, refresh_skipped));
     }
 
     if !download_only && !yes && !out.confirm_plan(&plan)? {
         out.note("Aborted.");
-        return Ok(ApplyOutcome::Aborted);
+        return Ok(ApplyOutcome::new(ApplyStatus::Aborted, refresh_skipped));
     }
 
     if interactive
@@ -259,7 +291,7 @@ pub(super) fn apply(
         )?
     {
         out.note("Aborted.");
-        return Ok(ApplyOutcome::Aborted);
+        return Ok(ApplyOutcome::new(ApplyStatus::Aborted, refresh_skipped));
     }
 
     if download_only {
@@ -275,7 +307,7 @@ pub(super) fn apply(
     if download_only {
         out.note("Download only: packages cached; system unchanged.");
     }
-    Ok(ApplyOutcome::Committed)
+    Ok(ApplyOutcome::new(ApplyStatus::Committed, refresh_skipped))
 }
 
 struct PromptResolver<'a> {
@@ -303,7 +335,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -329,7 +361,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Remove {
@@ -348,7 +381,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             } else {
                 None
             };
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -374,7 +407,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Reinstall {
@@ -388,7 +422,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -414,7 +448,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Update {
@@ -428,7 +463,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -454,7 +489,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Patch {
@@ -464,7 +500,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -490,7 +526,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Dup {
@@ -502,7 +539,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -528,7 +565,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Verify {
@@ -538,7 +576,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -564,7 +602,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::SourceInstall {
@@ -577,7 +616,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -603,7 +642,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::InstallNewRecommends {
@@ -613,7 +653,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -639,7 +679,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::RemovePtf {
@@ -651,7 +692,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -677,11 +718,12 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::PurgeKernels { dry_run, yes } => {
-            apply(
+            return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
@@ -707,7 +749,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     auto_agree_with_licenses: ctx.auto_agree_with_licenses,
                     auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                 },
-            )?;
+            )?
+            .exit_code());
         }
 
         Command::Download {

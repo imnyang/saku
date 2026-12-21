@@ -51,6 +51,24 @@ fn run_saku(args: &[&str], state: Option<&Path>) -> Value {
     })
 }
 
+fn run_json_with_code(args: &[&str], code: i32) -> Value {
+    let output = run_raw(args);
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "saku {args:?} exited with {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON from saku {args:?}: {err}\nstdout: {}",
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })
+}
+
 fn run_saku_stdin(args: &[&str], input: &str, state: Option<&Path>) -> std::process::Output {
     let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
     let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
@@ -133,7 +151,7 @@ fn repo_filter_hides_other_repositories() {
             .any(|p| p["name"] == "vim")
     );
 
-    let value = saku(&["--json", "search", "firefox", "--repo", "repo-oss"]);
+    let value = run_json_with_code(&["--json", "search", "firefox", "--repo", "repo-oss"], 104);
     assert!(value["packages"].as_array().unwrap().is_empty());
 
     let value = saku(&["--json", "--repo", "repo-update", "packages", "--available"]);
@@ -428,7 +446,7 @@ fn search_installed_only_filters_results() {
             .all(|package| package["installed_version"].is_string())
     );
 
-    let value = saku(&["--json", "search", "git", "--installed-only"]);
+    let value = run_json_with_code(&["--json", "search", "git", "--installed-only"], 104);
     assert!(value["packages"].as_array().unwrap().is_empty());
 }
 
@@ -1425,10 +1443,10 @@ fn search_flags_match_exact_case_and_file_list() {
         .collect();
     assert_eq!(names, ["vim"]);
 
-    let no_partial = saku(&["--json", "search", "-x", "vi"]);
+    let no_partial = run_json_with_code(&["--json", "search", "-x", "vi"], 104);
     assert!(no_partial["packages"].as_array().unwrap().is_empty());
 
-    let case_sensitive_miss = saku(&["--json", "search", "-C", "Vim"]);
+    let case_sensitive_miss = run_json_with_code(&["--json", "search", "-C", "Vim"], 104);
     assert!(
         case_sensitive_miss["packages"]
             .as_array()
@@ -1460,7 +1478,7 @@ fn search_flags_match_exact_case_and_file_list() {
         .map(|package| package["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["vim"]);
-    let no_file = saku(&["--json", "search", "-f", "/usr/bin/no-such-file"]);
+    let no_file = run_json_with_code(&["--json", "search", "-f", "/usr/bin/no-such-file"], 104);
     assert!(no_file["packages"].as_array().unwrap().is_empty());
 
     let wildcard = saku(&["--json", "search", "libzypp*"]);

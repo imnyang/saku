@@ -19,30 +19,52 @@ fn show_packages(backend: &dyn Backend, out: &Printer, filter: &PackageFilter) -
     Ok(())
 }
 
+fn json_packages_is_empty(raw: &str) -> bool {
+    // The libzypp bridge uses a compact writer, so empty results have this
+    // exact shape. Fall back to a full parse for any other formatting.
+    if let Some(rest) = raw.trim().strip_prefix("{\"packages\":[") {
+        return rest.starts_with(']');
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("packages")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::is_empty)
+        })
+        .unwrap_or(false)
+}
+
 fn show_info(
     backend: &dyn Backend,
     out: &Printer,
     specs: &[String],
     kind: PackageKind,
     match_substrings: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     if let Some(raw) = backend.info_json(specs, kind, match_substrings)? {
+        let empty = json_packages_is_empty(&raw);
         out.package_details_json(&raw)?;
-        if backend.ignore_unknown() {
-            let value: serde_json::Value = serde_json::from_str(&raw)?;
-            if value["packages"].as_array().is_some_and(Vec::is_empty) {
+        if empty {
+            if backend.ignore_unknown() {
                 out.line("No matching items found.");
+                return Ok(ExitCode::SUCCESS);
             }
+            return Ok(ExitCode::from(104));
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let packages = backend.info(specs, kind, match_substrings)?;
-    if packages.is_empty() && backend.ignore_unknown() {
-        out.line("No matching items found.");
-        return Ok(());
+    if packages.is_empty() {
+        if backend.ignore_unknown() {
+            out.line("No matching items found.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Ok(ExitCode::from(104));
     }
     out.package_details(&packages);
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn filter_patches(patches: &mut Vec<Patch>, category: Option<&str>, bugzilla: Option<&str>) {
@@ -89,17 +111,23 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 case_sensitive,
                 file_list,
             };
+            let empty;
             if !not_installed_only
                 && let Some(raw) = ctx.backend.search_json(&query, kind, &options)?
             {
+                empty = json_packages_is_empty(&raw);
                 ctx.out.packages_json(&raw)?;
-                return Ok(ExitCode::SUCCESS);
+            } else {
+                let mut packages = ctx.backend.search(&query, kind, &options)?;
+                if not_installed_only {
+                    packages.retain(|package| !package.is_installed());
+                }
+                empty = packages.is_empty();
+                ctx.out.packages(&packages);
             }
-            let mut packages = ctx.backend.search(&query, kind, &options)?;
-            if not_installed_only {
-                packages.retain(|package| !package.is_installed());
+            if empty && !ctx.backend.ignore_unknown() {
+                return Ok(ExitCode::from(104));
             }
-            ctx.out.packages(&packages);
         }
 
         Command::Info {
@@ -107,19 +135,19 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             match_substrings,
             kind,
         } => {
-            show_info(ctx.backend, ctx.out, &specs, kind, match_substrings)?;
+            return show_info(ctx.backend, ctx.out, &specs, kind, match_substrings);
         }
 
         Command::PatchInfo { specs } => {
-            show_info(ctx.backend, ctx.out, &specs, PackageKind::Patch, false)?;
+            return show_info(ctx.backend, ctx.out, &specs, PackageKind::Patch, false);
         }
 
         Command::PatternInfo { specs } => {
-            show_info(ctx.backend, ctx.out, &specs, PackageKind::Pattern, false)?;
+            return show_info(ctx.backend, ctx.out, &specs, PackageKind::Pattern, false);
         }
 
         Command::ProductInfo { specs } => {
-            show_info(ctx.backend, ctx.out, &specs, PackageKind::Product, false)?;
+            return show_info(ctx.backend, ctx.out, &specs, PackageKind::Product, false);
         }
 
         Command::WhatProvides { capabilities, kind } => {

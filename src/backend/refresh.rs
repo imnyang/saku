@@ -199,7 +199,14 @@ pub fn run(
 /// libzypp starts repository errors with `[alias|url] `.
 fn describe(err: &Error) -> String {
     let text = match err {
-        Error::Backend(message) => message.clone(),
+        Error::Backend(message)
+        | Error::NotFound(message)
+        | Error::InvalidArgs(message)
+        | Error::Zypp(message)
+        | Error::AlreadyExists(message)
+        | Error::CommitFailed(message)
+        | Error::Privileges(message)
+        | Error::NoRepos(message) => message.clone(),
         err => err.to_string(),
     };
     match text

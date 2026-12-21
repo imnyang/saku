@@ -76,6 +76,31 @@ fn parse_source_longname(longname: &str) -> (String, String, String) {
     }
 }
 
+fn has_access(path: &Path, mode: libc::c_int) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated C string for the call.
+    unsafe { libc::access(path.as_ptr(), mode) == 0 }
+}
+
+fn directory_error(directory: &Path, err: std::io::Error) -> Error {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        Error::Privileges(format!(
+            "Insufficient privileges to use download directory '{}': {err}",
+            directory.display()
+        ))
+    } else {
+        Error::Backend(format!(
+            "Can't create or access download directory '{}': {err}",
+            directory.display()
+        ))
+    }
+}
+
 fn run_source_download(
     backend: &dyn Backend,
     out: &mut Printer,
@@ -85,10 +110,7 @@ fn run_source_download(
 ) -> Result<()> {
     let directory = source_download_dir(backend, directory);
     if let Err(err) = std::fs::create_dir_all(&directory) {
-        return Err(Error::Backend(format!(
-            "Can't create or access download directory '{}': {err}",
-            directory.display()
-        )));
+        return Err(directory_error(&directory, err));
     }
     if !directory.is_dir() {
         return Err(Error::Backend(format!(
@@ -96,11 +118,23 @@ fn run_source_download(
             directory.display()
         )));
     }
+    let required_access = if status_only {
+        libc::R_OK
+    } else {
+        libc::R_OK | libc::W_OK
+    };
+    if !has_access(&directory, required_access) {
+        return Err(Error::Privileges(format!(
+            "Insufficient privileges to use download directory '{}'.",
+            directory.display()
+        )));
+    }
 
     let mut local_files: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
-    for entry in std::fs::read_dir(&directory)? {
-        let entry = entry?;
+    let entries = std::fs::read_dir(&directory).map_err(|err| directory_error(&directory, err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| directory_error(&directory, err))?;
         if !entry.file_type()?.is_file() {
             continue;
         }
@@ -315,8 +349,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_delete,
             status,
         } => {
+            let mut refresh_skipped = false;
             if !status && !ctx.no_refresh {
-                auto_refresh(ctx.backend, ctx.out)?;
+                refresh_skipped = auto_refresh(ctx.backend, ctx.out)?;
             }
             run_source_download(
                 ctx.backend,
@@ -325,6 +360,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 !no_delete || delete,
                 status,
             )?;
+            if refresh_skipped {
+                return Ok(ExitCode::from(106));
+            }
         }
 
         _ => unreachable!("source_download dispatch received unexpected command"),

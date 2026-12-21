@@ -381,11 +381,13 @@ impl MockBackend {
                 .iter()
                 .filter(|package| package.repo == repo.alias)
                 .count();
+            let fail = std::env::var("SAKU_MOCK_REFRESH_FAIL")
+                .is_ok_and(|value| value == "1" || value == "*" || value == repo.alias);
             reports.push(RepoRefresh {
                 alias: repo.alias.clone(),
                 packages,
                 updated: false,
-                error: None,
+                error: fail.then(|| format!("mock refresh failure: {}", repo.alias)),
             });
         }
         sink.emit(&Event::RefreshStarted {
@@ -445,7 +447,7 @@ impl Backend for MockBackend {
             .unwrap_or_else(|| alias_from_url(&request.url));
 
         if alias.is_empty() {
-            return Err(Error::Backend(
+            return Err(Error::InvalidArgs(
                 "cannot derive a repository alias from URL".into(),
             ));
         }
@@ -759,6 +761,13 @@ impl Backend for MockBackend {
             PlanActionGroup::Remove | PlanActionGroup::RemovePtf => {
                 for spec in &request.specs {
                     let Some(name) = resolve_installed(&state.installed, spec) else {
+                        let known = state.installed.contains_key(spec)
+                            || state.catalog.iter().any(|package| {
+                                package.name == *spec || provides_package(package, spec)
+                            });
+                        if !known && !self.ignore_unknown {
+                            return Err(Error::PackageNotFound(spec.clone()));
+                        }
                         warnings.push(format!("'{spec}' is not installed"));
                         continue;
                     };
@@ -878,7 +887,7 @@ impl Backend for MockBackend {
                     if self.ignore_unknown {
                         warnings.push(format!("source package not found: {spec}"));
                     } else {
-                        return Err(Error::Backend(format!("source package not found: {spec}")));
+                        return Err(Error::NotFound(format!("source package not found: {spec}")));
                     }
                 }
             }
@@ -948,7 +957,7 @@ impl Backend for MockBackend {
         sink: &mut dyn EventSink,
     ) -> Result<CommitReport> {
         if std::env::var_os("SAKU_MOCK_FAIL_COMMIT").is_some() {
-            return Err(Error::Backend("mock commit failure".into()));
+            return Err(Error::CommitFailed("mock commit failure".into()));
         }
         let mut state = self.state.lock().unwrap();
         let plan = state
@@ -1219,7 +1228,7 @@ impl Backend for MockBackend {
             .iter()
             .any(|service| service.alias == request.alias)
         {
-            return Err(Error::Backend(format!(
+            return Err(Error::AlreadyExists(format!(
                 "service already exists: {}",
                 request.alias
             )));
@@ -1248,7 +1257,7 @@ impl Backend for MockBackend {
             .services
             .iter_mut()
             .find(|service| service.alias == request.alias)
-            .ok_or_else(|| Error::Backend(format!("service not found: {}", request.alias)))?;
+            .ok_or_else(|| Error::InvalidArgs(format!("service not found: {}", request.alias)))?;
         if let Some(name) = &request.name {
             service.name = name.clone();
         }
@@ -1292,7 +1301,7 @@ impl Backend for MockBackend {
         let before = state.services.len();
         state.services.retain(|service| service.alias != alias);
         if state.services.len() == before {
-            return Err(Error::Backend(format!("service not found: {alias}")));
+            return Err(Error::InvalidArgs(format!("service not found: {alias}")));
         }
         self.persist(&state)?;
         Ok(())

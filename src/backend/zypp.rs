@@ -1572,9 +1572,64 @@ unsafe fn take_c_string(value: *mut c_char) -> Option<String> {
     Some(text)
 }
 
+const BRIDGE_ERROR_PREFIX: &str = "[saku:";
+
+/// Classifies structured errors returned by the C++ bridge. The bridge encodes
+/// the error category as a stable machine-readable prefix and keeps the human
+/// diagnostic after it. Plain messages from older bridges are classified by
+/// their stable internal prefixes as a fallback.
+fn classify_bridge_error(message: String) -> Error {
+    if let Some(rest) = message.strip_prefix(BRIDGE_ERROR_PREFIX)
+        && let Some((kind, body)) = rest.split_once("] ")
+    {
+        let body = body.to_string();
+        return match kind {
+            "not-found" => Error::NotFound(body),
+            "repo-not-found" => Error::InvalidArgs(body),
+            "already-exists" => Error::AlreadyExists(body),
+            "invalid-args" => Error::InvalidArgs(body),
+            "zypp" => Error::Zypp(body),
+            "commit" => Error::CommitFailed(body),
+            "privileges" => Error::Privileges(body),
+            "no-repos" => Error::NoRepos(body),
+            _ => Error::Backend(message),
+        };
+    }
+    if message.starts_with("package/capability not found")
+        || message.starts_with("package not found: ")
+        || message.starts_with("patch not found: ")
+        || message.starts_with("source package not found: ")
+        || message.starts_with("package/capability has no installable candidate")
+        || message.starts_with("patch has no installable candidate")
+        || message.starts_with("source package has no installable candidate")
+    {
+        return Error::NotFound(message);
+    }
+    if message.starts_with("repository not found: ")
+        || message.starts_with("repository excluded by --repo: ")
+        || message.starts_with("service not found: ")
+        || message.starts_with("service alias is required")
+        || message.starts_with("service URL is required")
+        || message.starts_with("invalid capability: ")
+        || message.starts_with("capability must not be empty")
+    {
+        return Error::InvalidArgs(message);
+    }
+    if message.starts_with("service already exists: ") {
+        return Error::AlreadyExists(message);
+    }
+    if message.starts_with("dependency resolution failed") {
+        return Error::Zypp(message);
+    }
+    if message.starts_with("transaction commit failed") {
+        return Error::CommitFailed(message);
+    }
+    Error::Backend(message)
+}
+
 unsafe fn take_error(error: *mut c_char) -> Error {
     match unsafe { take_c_string(error) } {
-        Some(message) => Error::Backend(message),
+        Some(message) => classify_bridge_error(message),
         None => Error::Backend("libzypp bridge failed without an error message".to_string()),
     }
 }

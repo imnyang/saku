@@ -28,7 +28,7 @@ fn resolve_repo_specs_impl(
             return Err(Error::RepoNotFound(spec.clone()));
         };
         if require_enabled && !repo.enabled {
-            return Err(Error::Backend(format!(
+            return Err(Error::InvalidArgs(format!(
                 "repository '{}' is disabled",
                 repo.alias
             )));
@@ -111,7 +111,7 @@ fn add_repo_requests(
     };
 
     if entries.len() > 1 && (alias.is_some() || name.is_some()) {
-        return Err(Error::Backend(
+        return Err(Error::InvalidArgs(
             "cannot override alias or name when a .repo file contains multiple repositories".into(),
         ));
     }
@@ -169,6 +169,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     }
                 }
                 None => ctx.out.repos(&repos),
+            }
+            if repos.is_empty() {
+                return Ok(ExitCode::from(6));
             }
         }
 
@@ -235,23 +238,23 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_keep_packages,
         } => {
             if enable && disable {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --enable and --disable together".into(),
                 ));
             }
             if check && no_check {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --check and --no-check together".into(),
                 ));
             }
             let disable_refresh = no_autorefresh || (ctx.no_refresh && !refresh);
             if refresh && disable_refresh {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot enable and disable automatic refresh together".into(),
                 ));
             }
             if keep_packages && no_keep_packages {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --keep-packages and --no-keep-packages together".into(),
                 ));
             }
@@ -293,7 +296,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 && autorefresh.is_none()
                 && keeppackages.is_none()
             {
-                return Err(Error::Backend("no repository changes requested".into()));
+                return Err(Error::InvalidArgs("no repository changes requested".into()));
             }
 
             let known = ctx.backend.repos()?;
@@ -386,7 +389,16 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
         }
 
         Command::Refresh { repos, force } => {
+            if repos.is_empty() {
+                let configured = ctx.backend.repos()?;
+                if configured.is_empty() {
+                    return Err(Error::NoRepos("no enabled repositories defined".into()));
+                }
+            }
             let report = ctx.backend.refresh(&repos, force, ctx.out)?;
+            if repos.is_empty() && report.repos.is_empty() {
+                return Err(Error::NoRepos("no enabled repositories defined".into()));
+            }
             ctx.out.refresh(&report);
             let failed = report
                 .repos
@@ -394,7 +406,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 .filter(|repo| repo.error.is_some())
                 .count();
             if failed > 0 {
-                return Err(Error::Backend(format!(
+                return Err(Error::Zypp(format!(
                     "{failed} of {} repositories could not be refreshed",
                     report.repos.len()
                 )));

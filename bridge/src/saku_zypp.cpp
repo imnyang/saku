@@ -61,6 +61,7 @@
 #include <zypp/ZYppCommitPolicy.h>
 #include <zypp/ZYppCommitResult.h>
 #include <zypp/ZYppFactory.h>
+#include <zypp/repo/RepoException.h>
 #include <zypp/repo/RepoProvideFile.h>
 #include <zypp/repo/RepoType.h>
 #include <zypp/repo/SrcPackageProvider.h>
@@ -94,6 +95,54 @@ std::string key_request_json(const zypp::PublicKey& key,
 namespace saku_detail {
 
 using saku_json::Writer;
+
+/// Machine-readable error categories crossing the C ABI. The prefix is parsed
+/// by the Rust frontend, which strips it before displaying the diagnostic.
+enum class SakuErrorKind {
+    Generic,
+    InvalidArgs,
+    NotFound,
+    RepoNotFound,
+    AlreadyExists,
+    Zypp,
+    Commit,
+    Privileges,
+    NoRepos,
+};
+
+const char* error_prefix(SakuErrorKind kind) {
+    switch (kind) {
+    case SakuErrorKind::InvalidArgs:
+        return "[saku:invalid-args] ";
+    case SakuErrorKind::NotFound:
+        return "[saku:not-found] ";
+    case SakuErrorKind::RepoNotFound:
+        return "[saku:repo-not-found] ";
+    case SakuErrorKind::AlreadyExists:
+        return "[saku:already-exists] ";
+    case SakuErrorKind::Zypp:
+        return "[saku:zypp] ";
+    case SakuErrorKind::Commit:
+        return "[saku:commit] ";
+    case SakuErrorKind::Privileges:
+        return "[saku:privileges] ";
+    case SakuErrorKind::NoRepos:
+        return "[saku:no-repos] ";
+    case SakuErrorKind::Generic:
+        return "";
+    }
+    return "";
+}
+
+class SakuException : public zypp::Exception {
+public:
+    SakuException(SakuErrorKind kind, const std::string& message)
+        : zypp::Exception(message), _kind(kind) {}
+    SakuErrorKind kind() const { return _kind; }
+
+private:
+    SakuErrorKind _kind;
+};
 
 // libzypp returns CheckSum by value but does not export its accessors, so they
 // cannot be linked. Naming the members in an explicit instantiation is the
@@ -408,7 +457,7 @@ bool looks_like_url(const std::string& value) {
 
 zypp::Url make_repo_url(const std::string& value) {
     if (value.empty()) {
-        throw zypp::Exception("repository URI is empty");
+        throw SakuException(SakuErrorKind::InvalidArgs, "repository URI is empty");
     }
     if (!looks_like_url(value)) {
         zypp::Pathname path;
@@ -417,19 +466,22 @@ zypp::Url make_repo_url(const std::string& value) {
         } else {
             char cwd[PATH_MAX];
             if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
-                throw zypp::Exception("cannot resolve local repository path: " + value);
+                throw SakuException(SakuErrorKind::Generic,
+                                    "cannot resolve local repository path: " + value);
             }
             path = std::string(cwd) + "/" + value;
         }
         if (!zypp::PathInfo(path).isExist()) {
-            throw zypp::Exception(
+            throw SakuException(
+                SakuErrorKind::InvalidArgs,
                 "specified local path does not exist or is not accessible: " + value);
         }
         return path.absolutename().asDirUrl();
     }
     const zypp::Url url(value);
     if (!url.isValid()) {
-        throw zypp::Exception("invalid repository URI: " + value);
+        throw SakuException(SakuErrorKind::InvalidArgs,
+                            "invalid repository URI: " + value);
     }
     return url;
 }
@@ -545,6 +597,9 @@ struct saku_ctx {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using saku_detail::SakuErrorKind;
+using saku_detail::SakuException;
+using saku_detail::error_prefix;
 using saku_json::Writer;
 
 std::string json_object_with_string(std::string_view key,
@@ -606,6 +661,10 @@ void set_error(char** error_out, const std::string& message) {
     *error_out = buffer;
 }
 
+void set_error(char** error_out, SakuErrorKind kind, const std::string& message) {
+    set_error(error_out, std::string(error_prefix(kind)) + message);
+}
+
 char* dup_string(const std::string& value) {
     char* buffer = static_cast<char*>(std::malloc(value.size() + 1));
     if (buffer == nullptr) {
@@ -625,8 +684,35 @@ char* guarded(char** error_out, Fn&& fn) {
             set_error(error_out, "out of memory");
         }
         return result;
+    } catch (const SakuException& e) {
+        set_error(error_out, e.kind(), e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::RepoAlreadyExistsException& e) {
+        set_error(error_out, SakuErrorKind::AlreadyExists, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::ServiceAlreadyExistsException& e) {
+        set_error(error_out, SakuErrorKind::AlreadyExists, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::RepoInvalidAliasException& e) {
+        set_error(error_out, SakuErrorKind::InvalidArgs, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::RepoNoAliasException& e) {
+        set_error(error_out, SakuErrorKind::InvalidArgs, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::ServiceInvalidAliasException& e) {
+        set_error(error_out, SakuErrorKind::InvalidArgs, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::ServiceNoUrlException& e) {
+        set_error(error_out, SakuErrorKind::InvalidArgs, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::RepoNoPermissionException& e) {
+        set_error(error_out, SakuErrorKind::Privileges, e.asUserString());
+        return nullptr;
+    } catch (const zypp::repo::RepoNotFoundException& e) {
+        set_error(error_out, SakuErrorKind::RepoNotFound, e.asUserString());
+        return nullptr;
     } catch (const zypp::Exception& e) {
-        set_error(error_out, e.asUserString());
+        set_error(error_out, SakuErrorKind::Zypp, e.asUserString());
         return nullptr;
     } catch (const std::exception& e) {
         set_error(error_out, e.what());
@@ -2586,7 +2672,7 @@ void cleanup_local_rpm_staging(saku_ctx& ctx) {
 zypp::Pathname stage_local_rpm(saku_ctx& ctx, const std::string& spec) {
     const zypp::Pathname source(spec);
     if (!zypp::PathInfo(source).isFile()) {
-        throw zypp::Exception("rpm file not found: " + spec);
+        throw SakuException(SakuErrorKind::Generic, "rpm file not found: " + spec);
     }
     if (ctx.local_rpm.dir.empty()) {
         std::string tmpl = "/var/tmp/saku-rpm-XXXXXX";
@@ -2594,7 +2680,8 @@ zypp::Pathname stage_local_rpm(saku_ctx& ctx, const std::string& spec) {
         buffer.push_back('\0');
         char* created = ::mkdtemp(buffer.data());
         if (created == nullptr) {
-            throw zypp::Exception(
+            throw SakuException(
+                SakuErrorKind::Generic,
                 "cannot create staging directory for local rpm install");
         }
         ctx.local_rpm.dir = zypp::Pathname(created);
@@ -2602,7 +2689,8 @@ zypp::Pathname stage_local_rpm(saku_ctx& ctx, const std::string& spec) {
     }
     const zypp::Pathname staged = ctx.local_rpm.dir / source.basename();
     if (zypp::filesystem::hardlinkCopy(source, staged) != 0) {
-        throw zypp::Exception("cannot read local rpm file: " + spec);
+        throw SakuException(SakuErrorKind::Generic,
+                            "cannot read local rpm file: " + spec);
     }
     return staged;
 }
@@ -2625,7 +2713,8 @@ void load_local_rpm_repo(saku_ctx& ctx) {
         repo_manager(ctx).buildCache(repo, zypp::RepoManager::BuildIfNeeded);
         repo_manager(ctx).loadFromCache(repo);
     } catch (const zypp::Exception& e) {
-        throw zypp::Exception("local rpm staging: " + e.asUserString());
+        throw SakuException(SakuErrorKind::Generic,
+                            "local rpm staging: " + e.asUserString());
     }
 }
 
@@ -2636,7 +2725,8 @@ zypp::PoolItem find_local_rpm_item(saku_ctx& ctx, const std::string& spec) {
         zypp::target::rpm::RpmHeader::readPackage(
             zypp::Pathname(spec), zypp::target::rpm::RpmHeader::NOSIGNATURE);
     if (!header || header->tag_name().empty()) {
-        throw zypp::Exception("cannot read rpm header, is it an rpm file?: " + spec);
+        throw SakuException(SakuErrorKind::Generic,
+                            "cannot read rpm header, is it an rpm file?: " + spec);
     }
     const std::string name = header->tag_name();
     const zypp::Edition edition(header->tag_version(), header->tag_release(),
@@ -2656,7 +2746,8 @@ zypp::PoolItem find_local_rpm_item(saku_ctx& ctx, const std::string& spec) {
     } catch (const zypp::Exception&) {
     }
     if (!item) {
-        throw zypp::Exception("rpm package not found after staging: " + spec);
+        throw SakuException(SakuErrorKind::Generic,
+                            "rpm package not found after staging: " + spec);
     }
     return item;
 }
@@ -2740,10 +2831,12 @@ std::vector<RefreshTarget> refresh_targets(saku_ctx& ctx, const char* const* ali
         const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
         zypp::RepoInfo repo;
         if (!find_repository(ctx, manager, alias, &repo)) {
-            throw zypp::Exception("repository not found: " + alias);
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository not found: " + alias);
         }
         if (!repo_selected(ctx, alias)) {
-            throw zypp::Exception("repository excluded by --repo: " + alias);
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "repository excluded by --repo: " + alias);
         }
         if (repo_ignored_by_options(ctx, repo)) {
             continue;
@@ -3401,7 +3494,8 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                         warnings.push_back("rpm package not found after staging: " + spec);
                         continue;
                     }
-                    throw zypp::Exception("rpm package not found after staging: " + spec);
+                    throw SakuException(SakuErrorKind::Generic,
+                                        "rpm package not found after staging: " + spec);
                 }
                 selectable.set_candidate(local_item, zypp::ResStatus::USER);
             } else if (!from_repos.empty()) {
@@ -3413,13 +3507,14 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                             + spec);
                         continue;
                     }
-                    throw zypp::Exception(
+                    throw SakuException(
+                        SakuErrorKind::NotFound,
                         "package/capability not found in specified repository: " + spec);
                 }
                 selectable = Selection::find(from_item.satSolvable().kind(),
                                              from_item.satSolvable().name());
                 if (!selectable.exists) {
-                    throw zypp::Exception("package/capability not found: " + spec);
+                    throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + spec);
                 }
             } else {
                 selectable = find_selection(spec, false, kind);
@@ -3429,7 +3524,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     warnings.push_back("package/capability not found: " + spec);
                     continue;
                 }
-                throw zypp::Exception("package/capability not found: " + spec);
+                throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + spec);
             }
             mark_requested(requested_names, selectable);
 
@@ -3527,8 +3622,9 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
 
             zypp::PoolItem candidate = from_item ? from_item : selectable.candidate_obj();
             if (!candidate) {
-                throw zypp::Exception("package/capability has no installable candidate: "
-                                      + spec);
+                throw SakuException(
+                    SakuErrorKind::NotFound,
+                    "package/capability has no installable candidate: " + spec);
             }
             selectable.set_on_system(candidate, zypp::ResStatus::USER);
         }
@@ -3590,7 +3686,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                         warnings.push_back("patch not found: " + spec);
                         continue;
                     }
-                    throw zypp::Exception("patch not found: " + spec);
+                    throw SakuException(SakuErrorKind::NotFound, "patch not found: " + spec);
                 }
                 mark_requested(requested_names, selectable);
                 if (selectable.is_satisfied()) {
@@ -3599,7 +3695,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                 }
                 zypp::PoolItem candidate = selectable.candidate_obj();
                 if (!candidate) {
-                    throw zypp::Exception("patch has no installable candidate: " + spec);
+                    throw SakuException(SakuErrorKind::NotFound, "patch has no installable candidate: " + spec);
                 }
                 if (selectable.has_locks()) {
                     add_lock_require(*resolver, candidate);
@@ -3643,7 +3739,13 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     warnings.push_back("package/capability not installed: " + spec);
                     continue;
                 }
-                throw zypp::Exception("package/capability not installed: " + spec);
+                Selection known = find_selection(spec, false, kind);
+                if (known.exists) {
+                    warnings.push_back("package/capability not installed: " + spec);
+                    continue;
+                }
+                throw SakuException(SakuErrorKind::NotFound,
+                                    "package/capability not installed: " + spec);
             }
             mark_requested(requested_names, selectable);
             if (selectable.has_locks()) {
@@ -3658,7 +3760,8 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
         }
     } else if (action == "source-install") {
         if (specs.empty()) {
-            throw zypp::Exception("source-install requires a source package name");
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "source-install requires a source package name");
         }
         resolver->setSolveSrcPackages(!no_build_deps);
         for (const auto& spec : specs) {
@@ -3668,7 +3771,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     warnings.push_back("source package not found: " + spec);
                     continue;
                 }
-                throw zypp::Exception("source package not found: " + spec);
+                throw SakuException(SakuErrorKind::NotFound, "source package not found: " + spec);
             }
             zypp::PoolItem candidate = selectable.candidate_obj();
             if (!candidate) {
@@ -3677,7 +3780,8 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                         "source package has no installable candidate: " + spec);
                     continue;
                 }
-                throw zypp::Exception(
+                throw SakuException(
+                    SakuErrorKind::NotFound,
                     "source package has no installable candidate: " + spec);
             }
             mark_requested(requested_names, selectable);
@@ -3724,7 +3828,13 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     warnings.push_back("package/capability not installed: " + spec);
                     continue;
                 }
-                throw zypp::Exception("package/capability not installed: " + spec);
+                Selection known = find_selection(spec, false, kind);
+                if (known.exists) {
+                    warnings.push_back("package/capability not installed: " + spec);
+                    continue;
+                }
+                throw SakuException(SakuErrorKind::NotFound,
+                                    "package/capability not installed: " + spec);
             }
             mark_requested(requested_names, selectable);
             if (selectable.has_locks()) {
@@ -3796,7 +3906,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                         warnings.push_back("package/capability not found: " + spec);
                         continue;
                     }
-                    throw zypp::Exception("package/capability not found: " + spec);
+                    throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + spec);
                 }
                 mark_requested(requested_names, selectable);
                 if (selectable.has_locks()) {
@@ -3829,7 +3939,8 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             for (const auto& alias : from_repos) {
                 zypp::Repository repo = zypp::sat::Pool::instance().reposFind(alias);
                 if (!repo) {
-                    throw zypp::Exception("repository not loaded: " + alias);
+                    throw SakuException(SakuErrorKind::RepoNotFound,
+                                        "repository not loaded: " + alias);
                 }
                 resolver->addUpgradeRepo(repo);
             }
@@ -3844,7 +3955,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             throw_resolution_failure(*resolver);
         }
     } else {
-        throw zypp::Exception("unknown plan action: " + action);
+        throw SakuException(SakuErrorKind::Generic, "unknown plan action: " + action);
     }
 
     ctx.pending_transaction = resolver->getTransaction();
@@ -3899,7 +4010,8 @@ saku_ctx* saku_open(const char* root, const saku_options* options,
             options != nullptr ? options->releasever : nullptr;
         if (releasever != nullptr
             && ::setenv("ZYPP_REPO_RELEASEVER", releasever, 1) != 0) {
-            throw zypp::Exception("cannot set ZYPP_REPO_RELEASEVER");
+            throw saku_detail::SakuException(
+                saku_detail::SakuErrorKind::Generic, "cannot set ZYPP_REPO_RELEASEVER");
         }
         const int gpg_auto_import_keys =
             options != nullptr ? options->gpg_auto_import_keys : 0;
@@ -3990,8 +4102,11 @@ saku_ctx* saku_open(const char* root, const saku_options* options,
         ctx->remove_receiver.connect();
         timing("open", start);
         return ctx.release();
+    } catch (const saku_detail::SakuException& e) {
+        set_error(error_out, saku_detail::error_prefix(e.kind()) + e.asUserString());
     } catch (const zypp::Exception& e) {
-        set_error(error_out, e.asUserString());
+        set_error(error_out, saku_detail::error_prefix(saku_detail::SakuErrorKind::Zypp)
+                                 + e.asUserString());
     } catch (const std::exception& e) {
         set_error(error_out, e.what());
     } catch (...) {
@@ -4039,7 +4154,8 @@ char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t ali
         for (size_t i = 0; i < alias_count; ++i) {
             const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
             if (!find_repository(*ctx, manager, alias)) {
-                throw zypp::Exception("repository not found: " + alias);
+                throw SakuException(SakuErrorKind::RepoNotFound,
+                                    "repository not found: " + alias);
             }
             active.insert(alias);
         }
@@ -4070,7 +4186,8 @@ char* saku_add_repo(saku_ctx* ctx, const char* alias, const char* name, const ch
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (repo_alias.empty()) {
-            throw zypp::Exception("repository alias is required");
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "repository alias is required");
         }
 
         zypp::RepoInfo info;
@@ -4102,7 +4219,8 @@ char* saku_modify_repo(saku_ctx* ctx, const char* alias, const char* name, int e
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (!manager.hasRepo(repo_alias)) {
-            throw zypp::Exception("repository not found: " + repo_alias);
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository not found: " + repo_alias);
         }
 
         zypp::RepoInfo info = manager.getRepo(repo_alias);
@@ -4139,7 +4257,8 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (!manager.hasRepo(repo_alias)) {
-            throw zypp::Exception("repository not found: " + repo_alias);
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository not found: " + repo_alias);
         }
         manager.removeRepository(manager.getRepo(repo_alias));
         ctx->pool_loaded = false;
@@ -4177,8 +4296,9 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
         zypp::RepoManager& manager = repo_manager(*ctx);
         const auto targets = refresh_targets(*ctx, &alias, 1, false);
         if (targets.empty()) {
-            throw zypp::Exception("repository ignored or unavailable: "
-                                  + std::string(alias != nullptr ? alias : ""));
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository ignored or unavailable: "
+                                    + std::string(alias != nullptr ? alias : ""));
         }
         const zypp::RepoInfo repo = targets.front().repo;
         if (staged == nullptr || !refresh_from_staging(*ctx, manager, repo, staged)) {
@@ -4200,8 +4320,9 @@ char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
         zypp::RepoManager& manager = repo_manager(*ctx);
         const auto targets = refresh_targets(*ctx, &alias, 1, false);
         if (targets.empty()) {
-            throw zypp::Exception("repository ignored or unavailable: "
-                                  + std::string(alias != nullptr ? alias : ""));
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository ignored or unavailable: "
+                                    + std::string(alias != nullptr ? alias : ""));
         }
         const zypp::RepoInfo repo = targets.front().repo;
         // Re-evaluate `--plus-content` from the metadata just imported: a
@@ -4403,7 +4524,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                     if (ctx->ignore_unknown) {
                         continue;
                     }
-                    throw zypp::Exception("package/capability not found: " + name);
+                    throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + name);
                 }
                 for (const IdentId ident : idents) {
                     wanted.insert(ident);
@@ -4433,7 +4554,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 entries.emplace_back(std::move(entry.name), std::move(json));
             }
             if (entries.empty() && !ctx->ignore_unknown) {
-                throw zypp::Exception("package/capability not found");
+                throw SakuException(SakuErrorKind::NotFound, "package/capability not found");
             }
             return packages_json(std::move(entries));
         }
@@ -4463,7 +4584,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 if (ctx->ignore_unknown) {
                     continue;
                 }
-                throw zypp::Exception("package/capability not found: " + name);
+                throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + name);
             }
             for (const IdentId ident : idents) {
                 wanted.insert(ident);
@@ -4505,7 +4626,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 if (ctx->ignore_unknown) {
                     continue;
                 }
-                throw zypp::Exception("package/capability not found: " + names[i]);
+                throw SakuException(SakuErrorKind::NotFound, "package/capability not found: " + names[i]);
             }
 
             FastPackageEntry& entry = catalog.at(chosen);
@@ -4515,14 +4636,14 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 if (ctx->ignore_unknown) {
                     continue;
                 }
-                throw zypp::Exception("package not found: " + names[i]);
+                throw SakuException(SakuErrorKind::NotFound, "package not found: " + names[i]);
             }
             if (repos != nullptr
                 && repos->find(safe_repo_alias(selected)) == repos->end()) {
                 if (ctx->ignore_unknown) {
                     continue;
                 }
-                throw zypp::Exception("package not found: " + names[i]);
+                throw SakuException(SakuErrorKind::NotFound, "package not found: " + names[i]);
             }
             entries.push_back(
                 package_entry_json(entry.name, res_kind, selected, entry.installed));
@@ -4550,11 +4671,13 @@ char* saku_what_provides(saku_ctx* ctx, const char* const* specs, size_t spec_co
         for (size_t i = 0; i < spec_count; ++i) {
             const std::string capability_text = specs[i] != nullptr ? specs[i] : "";
             if (capability_text.empty()) {
-                throw zypp::Exception("capability must not be empty");
+                throw SakuException(SakuErrorKind::InvalidArgs,
+                                    "capability must not be empty");
             }
             zypp::Capability capability(capability_text);
             if (!capability) {
-                throw zypp::Exception("invalid capability: " + capability_text);
+                throw SakuException(SakuErrorKind::InvalidArgs,
+                                    "invalid capability: " + capability_text);
             }
             for (const IdentId ident : provided_idents(res_kind, capability_text)) {
                 idents.insert(ident);
@@ -4817,7 +4940,8 @@ char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
     return guarded(error_out, [&]() {
         const std::string requested = plan_id != nullptr ? plan_id : "";
         if (requested.empty() || requested != ctx->pending_plan_id) {
-            throw zypp::Exception("transaction plan not found: " + requested);
+            throw SakuException(SakuErrorKind::Generic,
+                                "transaction plan not found: " + requested);
         }
 
         struct RepoDownloadInfo {
@@ -4944,7 +5068,8 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
     return guarded(error_out, [&]() {
         const std::string requested = plan_id != nullptr ? plan_id : "";
         if (requested.empty() || requested != ctx->pending_plan_id) {
-            throw zypp::Exception("transaction plan not found: " + requested);
+            throw SakuException(SakuErrorKind::Generic,
+                                "transaction plan not found: " + requested);
         }
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
 
@@ -5016,10 +5141,18 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         ensure_zypp(*ctx);
         ensure_target(*ctx);
         const auto commit_start = Clock::now();
-        zypp::ZYppCommitResult result = ctx->zypp->commit(policy);
+        zypp::ZYppCommitResult result = [&]() {
+            try {
+                return ctx->zypp->commit(policy);
+            } catch (const zypp::Exception& e) {
+                throw SakuException(SakuErrorKind::Commit, e.asUserString());
+            } catch (const std::exception& e) {
+                throw SakuException(SakuErrorKind::Commit, e.what());
+            }
+        }();
         timing("commit", commit_start);
         if (!result.allDone() && !(dry && result.noError())) {
-            throw zypp::Exception("transaction commit failed");
+            throw SakuException(SakuErrorKind::Commit, "transaction commit failed");
         }
         if (dry_run == 0 && !ctx->pending_source_packages.empty()) {
             // Mirrors zypper's install_src_pkgs(): --download-only retrieves
@@ -5113,10 +5246,12 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
             for (size_t i = 0; i < alias_count; ++i) {
                 const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
                 if (!manager.hasRepo(alias)) {
-                    throw zypp::Exception("repository not found: " + alias);
+                    throw SakuException(SakuErrorKind::RepoNotFound,
+                                        "repository not found: " + alias);
                 }
                 if (!repo_selected(*ctx, alias)) {
-                    throw zypp::Exception("repository excluded by --repo: " + alias);
+                    throw SakuException(SakuErrorKind::InvalidArgs,
+                                        "repository excluded by --repo: " + alias);
                 }
                 repos.push_back(manager.getRepo(alias));
             }
@@ -5216,9 +5351,11 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
         // cache that is still there, e.g. for lack of permission.
         for (const auto& path : targets) {
             if (path_exists(path)) {
-                throw zypp::Exception("cannot remove " + path.asString()
-                                      + (geteuid() != 0 ? " (permission denied? try as root)"
-                                                        : ""));
+                throw SakuException(SakuErrorKind::Zypp,
+                                    "cannot remove " + path.asString()
+                                        + (geteuid() != 0
+                                               ? " (permission denied? try as root)"
+                                               : ""));
             }
         }
 
@@ -5418,7 +5555,9 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
         const std::string type = source_type != nullptr ? source_type : "";
         const std::string dest = destination != nullptr ? destination : "";
         if (name.empty() || version.empty() || dest.empty()) {
-            throw zypp::Exception("source package name, version and destination are required");
+            throw SakuException(
+                SakuErrorKind::InvalidArgs,
+                "source package name, version and destination are required");
         }
         const std::string longname = name + "-" + version + "." + type;
         load_repository_pool(*ctx, true);
@@ -5446,8 +5585,9 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
             found = fallback;
         }
         if (!found) {
-            throw zypp::Exception("Source package '" + longname
-                                  + "' is not provided by any repository.");
+            throw SakuException(SakuErrorKind::Generic,
+                                "Source package '" + longname
+                                    + "' is not provided by any repository.");
         }
         zypp::repo::RepoMediaAccess access;
         zypp::repo::SrcPackageProvider provider(access);
@@ -5455,7 +5595,8 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
         const zypp::Pathname destination_path(dest);
         zypp::filesystem::assert_dir(destination_path.dirname());
         if (zypp::filesystem::hardlinkCopy(localfile, destination_path) != 0) {
-            throw zypp::Exception("Error downloading source package '" + longname + "'.");
+            throw SakuException(SakuErrorKind::Generic,
+                                "Error downloading source package '" + longname + "'.");
         }
         return json_object_with_string("path", destination_path.asString());
     });
@@ -5563,7 +5704,8 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
                     ? locale_texts[i]
                     : "";
             if (name.empty()) {
-                throw zypp::Exception("locale must not be empty");
+                throw SakuException(SakuErrorKind::InvalidArgs,
+                                    "locale must not be empty");
             }
             if (std::find(names.begin(), names.end(), name) == names.end()) {
                 names.push_back(name);
@@ -5801,13 +5943,16 @@ char* saku_add_service(saku_ctx* ctx, const char* alias, const char* name,
         const std::string service_alias = alias != nullptr ? alias : "";
         const std::string service_url = url != nullptr ? url : "";
         if (service_alias.empty()) {
-            throw zypp::Exception("service alias is required");
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "service alias is required");
         }
         if (service_url.empty()) {
-            throw zypp::Exception("service URL is required");
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "service URL is required");
         }
         if (manager.hasService(service_alias)) {
-            throw zypp::Exception("service already exists: " + service_alias);
+            throw SakuException(SakuErrorKind::AlreadyExists,
+                                "service already exists: " + service_alias);
         }
         manager.addService(service_alias, zypp::Url(service_url));
         zypp::ServiceInfo info = manager.getService(service_alias);
@@ -5838,7 +5983,8 @@ char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
         if (!manager.hasService(service_alias)) {
-            throw zypp::Exception("service not found: " + service_alias);
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "service not found: " + service_alias);
         }
         zypp::ServiceInfo info = manager.getService(service_alias);
         if (name != nullptr) {
@@ -5887,7 +6033,8 @@ char* saku_remove_service(saku_ctx* ctx, const char* alias, char** error_out) {
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
         if (!manager.hasService(service_alias)) {
-            throw zypp::Exception("service not found: " + service_alias);
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "service not found: " + service_alias);
         }
         manager.removeService(service_alias);
         return json_object_with_string("removed", service_alias);

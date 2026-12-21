@@ -71,7 +71,7 @@ pub fn load_source(source: &str) -> Result<Option<Vec<Repo>>> {
 
     let repos = parse(&content);
     if repos.is_empty() {
-        return Err(Error::Backend(format!(
+        return Err(Error::InvalidArgs(format!(
             "no repositories found in .repo file: {source}"
         )));
     }
@@ -174,13 +174,13 @@ fn expand_variables(input: &str, vars: &HashMap<String, String>) -> String {
 pub fn normalize_repo_uri(uri: &str) -> Result<String> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
-        return Err(Error::Backend("empty repository URI".into()));
+        return Err(Error::InvalidArgs("empty repository URI".into()));
     }
     if trimmed
         .chars()
         .any(|ch| ch.is_control() || ch.is_whitespace())
     {
-        return Err(Error::Backend(format!("invalid repository URI: {uri}")));
+        return Err(Error::InvalidArgs(format!("invalid repository URI: {uri}")));
     }
     let scheme = trimmed.find(':').and_then(|end| {
         let scheme = &trimmed[..end];
@@ -198,7 +198,7 @@ pub fn normalize_repo_uri(uri: &str) -> Result<String> {
         if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
             && reqwest::Url::parse(trimmed).is_err()
         {
-            return Err(Error::Backend(format!("invalid repository URI: {uri}")));
+            return Err(Error::InvalidArgs(format!("invalid repository URI: {uri}")));
         }
         return Ok(trimmed.to_string());
     }
@@ -210,7 +210,7 @@ pub fn normalize_repo_uri(uri: &str) -> Result<String> {
         std::env::current_dir()?.join(path)
     };
     if !path.exists() {
-        return Err(Error::Backend(format!(
+        return Err(Error::InvalidArgs(format!(
             "specified local path does not exist or is not accessible: {trimmed}"
         )));
     }
@@ -223,7 +223,7 @@ const MAX_REPO_FILE: usize = 16 * 1024 * 1024;
 
 fn fetch(url: &str) -> Result<String> {
     let parsed = reqwest::Url::parse(url)
-        .map_err(|err| Error::Backend(format!("invalid .repo URL {url}: {err}")))?;
+        .map_err(|err| Error::InvalidArgs(format!("invalid .repo URL {url}: {err}")))?;
     let runtime = runtime()?;
     let data = runtime.block_on(async {
         let fetcher = Fetcher::new(Settings {
@@ -234,7 +234,7 @@ fn fetch(url: &str) -> Result<String> {
         fetcher
             .bytes(&parsed, MAX_REPO_FILE)
             .await
-            .map_err(|err| Error::Backend(format!("failed to download .repo file {url}: {err}")))
+            .map_err(|err| Error::Zypp(format!("failed to download .repo file {url}: {err}")))
     })?;
     Ok(String::from_utf8_lossy(&data).into_owned())
 }

@@ -71,6 +71,24 @@ fn run_json(args: &[&str], state: Option<&Path>) -> Value {
     })
 }
 
+fn run_json_with_code(args: &[&str], state: Option<&Path>, code: i32) -> Value {
+    let output = run_saku(args, state);
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "saku {args:?} exited with {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON from saku {args:?}: {err}\nstdout: {}",
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })
+}
+
 fn run_shell_stdin(args: &[&str], input: &str, state: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
     command
@@ -332,7 +350,7 @@ fn help_alias_works_before_and_after_a_subcommand() {
 #[test]
 fn shell_errors_set_exit_status_and_do_not_abort_the_session() {
     let failure = run_shell_stdin(&["shell"], "clean no-such-repo\nquit\n", None);
-    assert_eq!(failure.status.code(), Some(1));
+    assert_eq!(failure.status.code(), Some(3));
     assert!(failure.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&failure.stderr).contains("no-such-repo"),
@@ -691,6 +709,7 @@ fn addlocale_persists_locales_only_after_package_transaction_succeeds() {
         ],
     );
     assert!(!commit_failed.status.success());
+    assert_eq!(commit_failed.status.code(), Some(8));
     assert!(String::from_utf8_lossy(&commit_failed.stderr).contains("mock commit failure"));
     assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "fr\n");
 
@@ -890,6 +909,7 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
         Some(&state),
     );
     assert!(!duplicate.status.success());
+    assert_eq!(duplicate.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("service already exists: mycap"));
 
     let enable_disable = run_saku(
@@ -903,6 +923,7 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
         Some(&state),
     );
     assert!(!enable_disable.status.success());
+    assert_eq!(enable_disable.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&enable_disable.stderr).contains("--enable and --disable"));
 
     let refresh_conflict = run_saku(
@@ -916,6 +937,7 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
         Some(&state),
     );
     assert!(!refresh_conflict.status.success());
+    assert_eq!(refresh_conflict.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&refresh_conflict.stderr);
     assert!(
         stderr.contains("--refresh") && stderr.contains("--no-refresh"),
@@ -956,10 +978,12 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
 
     let no_changes = run_saku(&["modifyservice", "mycap"], Some(&state));
     assert!(!no_changes.status.success());
+    assert_eq!(no_changes.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&no_changes.stderr).contains("no service changes requested"));
 
     let missing = run_saku(&["modifyservice", "nope", "--enable"], Some(&state));
     assert!(!missing.status.success());
+    assert_eq!(missing.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("service not found: nope"));
 
     let all_enabled = run_json(
@@ -989,6 +1013,7 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
         Some(&state),
     );
     assert!(!unmatched.status.success());
+    assert_eq!(unmatched.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&unmatched.stderr).contains("no matching services found"));
 
     let refreshed = run_json(
@@ -1007,6 +1032,7 @@ fn services_handle_errors_spec_resolution_and_verbose_listing() {
 
     let missing = run_saku(&["removeservice", "nope"], Some(&state));
     assert!(!missing.status.success());
+    assert_eq!(missing.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("service not found: nope"));
 
     let _ = std::fs::remove_file(&state);
@@ -1230,7 +1256,7 @@ fn plus_repo_is_temporary_and_works_with_repo_selection() {
     );
     assert_eq!(filtered_by_uri["repos"][0]["alias"], "~plus-repo-1");
 
-    let searched = run_json(
+    let searched = run_json_with_code(
         &[
             "--json",
             "--plus-repo",
@@ -1241,6 +1267,7 @@ fn plus_repo_is_temporary_and_works_with_repo_selection() {
             "vim",
         ],
         None,
+        104,
     );
     assert!(searched["packages"].as_array().unwrap().is_empty());
 
@@ -1920,7 +1947,7 @@ fn global_short_t_and_i_keep_command_local_meanings() {
     assert_eq!(names, ["vim"]);
 
     // Commands owning -i keep it for their local meaning.
-    let search_installed = run_json(&["--json", "search", "-i", "htm"], None);
+    let search_installed = run_json_with_code(&["--json", "search", "-i", "htm"], None, 104);
     assert!(search_installed["packages"].as_array().unwrap().is_empty());
     let packages_installed = run_json(&["--json", "packages", "-i"], None);
     assert!(
@@ -2124,7 +2151,7 @@ fn plus_content_scans_unrefreshed_disabled_repository_on_refresh_and_auto_refres
         None,
         &env,
     );
-    assert!(searched.status.success());
+    assert_eq!(searched.status.code(), Some(104));
     let value: Value = serde_json::from_slice(&searched.stdout).unwrap();
     assert!(value["packages"].as_array().unwrap().is_empty());
 
@@ -2242,9 +2269,7 @@ fn plus_content_known_nonmatching_disabled_repository_stays_ignored() {
         None,
         &env,
     );
-    assert!(refreshed.status.success());
-    let value: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
-    assert!(value["refresh"]["repos"].as_array().unwrap().is_empty());
+    assert_eq!(refreshed.status.code(), Some(6));
 
     let install = run_saku_env(
         &[
@@ -2285,7 +2310,7 @@ fn plus_content_enables_disabled_repositories_by_keyword_or_spec() {
         None,
         &[("SAKU_REPOS_DIR", repos_str)],
     );
-    assert!(without.status.success());
+    assert_eq!(without.status.code(), Some(104));
     let value: Value = serde_json::from_slice(&without.stdout).unwrap();
     assert!(value["packages"].as_array().unwrap().is_empty());
 
@@ -2438,7 +2463,7 @@ fn no_cd_and_no_remote_ignore_repositories_by_url_scheme() {
     assert_eq!(value["repos"].as_array().unwrap().len(), 4);
 
     // Ignored repositories do not contribute packages to queries.
-    let searched = run_json(&["--json", "--no-remote", "search", "htop"], None);
+    let searched = run_json_with_code(&["--json", "--no-remote", "search", "htop"], None, 104);
     assert!(searched["packages"].as_array().unwrap().is_empty());
     let installed_only = run_json(&["--json", "--no-remote", "search", "-i", "vim"], None);
     assert!(
@@ -2469,9 +2494,10 @@ fn disable_repositories_and_system_resolvables_match_zypper() {
     assert!(packages.iter().all(|package| package["repo"] == "@System"));
     assert!(packages.iter().any(|package| package["name"] == "vim"));
 
-    let available = run_json(
+    let available = run_json_with_code(
         &["--json", "--disable-repositories", "search", "htop"],
         None,
+        104,
     );
     assert!(available["packages"].as_array().unwrap().is_empty());
 
@@ -2511,7 +2537,7 @@ fn disable_repositories_and_system_resolvables_match_zypper() {
         None,
     );
     assert!(none["packages"].as_array().unwrap().is_empty());
-    let search_installed = run_json(
+    let search_installed = run_json_with_code(
         &[
             "--json",
             "--disable-system-resolvables",
@@ -2520,6 +2546,7 @@ fn disable_repositories_and_system_resolvables_match_zypper() {
             "vim",
         ],
         None,
+        104,
     );
     assert!(search_installed["packages"].as_array().unwrap().is_empty());
     let listing = run_json(
@@ -2880,4 +2907,241 @@ fn subcommand_lists_and_executes_saku_helpers() {
 
     let _ = std::fs::remove_dir_all(&bin);
     let _ = std::fs::remove_dir_all(&execdir);
+}
+
+#[test]
+fn zypper_exit_codes_for_unknown_capabilities_repos_and_refresh() {
+    // Missing capabilities/packages report zypper's informational 104.
+    for args in [
+        &["--json", "info", "no-such-package"][..],
+        &[
+            "--json",
+            "install",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "reinstall",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "remove",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "update",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "download",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "download",
+            "--all-matches",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "source-install",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &[
+            "--json",
+            "install",
+            "-t",
+            "patch",
+            "no-such-patch",
+            "--dry-run",
+            "--no-refresh",
+        ],
+    ] {
+        let output = run_saku(args, None);
+        assert_eq!(
+            output.status.code(),
+            Some(104),
+            "saku {args:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("no-such"),
+            "saku {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Search with no matches exits 104 unless --ignore-unknown is given.
+    let search = run_saku(&["--json", "search", "no-such-package"], None);
+    assert_eq!(search.status.code(), Some(104));
+    let value: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert!(value["packages"].as_array().unwrap().is_empty());
+    let ignored = run_saku(
+        &["--ignore-unknown", "--json", "search", "no-such-package"],
+        None,
+    );
+    assert!(ignored.status.success());
+    let value: Value = serde_json::from_slice(&ignored.stdout).unwrap();
+    assert!(value["packages"].as_array().unwrap().is_empty());
+
+    // Unknown repository specs and invalid arguments exit 3.
+    for args in [
+        &["--json", "--repo", "no-such-repo", "repos"][..],
+        &["--json", "modifyrepo", "no-such-repo", "--priority", "1"],
+        &["--json", "rmrepo", "no-such-repo"],
+        &["--json", "renamerepo", "no-such-repo", "new-name"],
+        &["--json", "refresh", "no-such-repo"],
+        &["--json", "clean", "no-such-repo"],
+        &[
+            "--json",
+            "update",
+            "--from",
+            "no-such-repo",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        &["modifyrepo", "repo-oss", "--enable", "--disable"],
+        &["modifyrepo", "repo-oss"],
+    ] {
+        let output = run_saku(args, None);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "saku {args:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    // Existing repositories/services are libzypp-style errors (4).
+    let duplicate_repo = run_saku(
+        &[
+            "--json",
+            "addrepo",
+            "https://example.test/repo/",
+            "repo-oss",
+        ],
+        None,
+    );
+    assert_eq!(duplicate_repo.status.code(), Some(4));
+    let duplicate_rename = run_saku(&["--json", "renamerepo", "repo-oss", "repo-update"], None);
+    assert_eq!(duplicate_rename.status.code(), Some(4));
+
+    // No configured/enabled repositories exit 6 for repos and refresh.
+    let empty_repos = temp_dir("empty-repos");
+    std::fs::create_dir_all(&empty_repos).unwrap();
+    let empty_repos_str = empty_repos.to_str().unwrap();
+    let listed = run_saku_env(
+        &["--json", "repos"],
+        None,
+        &[("SAKU_REPOS_DIR", empty_repos_str)],
+    );
+    assert_eq!(listed.status.code(), Some(6));
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(value["repos"].as_array().unwrap().is_empty());
+    let refreshed = run_saku_env(
+        &["--json", "refresh"],
+        None,
+        &[("SAKU_REPOS_DIR", empty_repos_str)],
+    );
+    assert_eq!(refreshed.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&refreshed.stderr).contains("no enabled repositories"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&empty_repos);
+
+    let disabled_repos = temp_dir("disabled-repos");
+    std::fs::create_dir_all(&disabled_repos).unwrap();
+    std::fs::write(
+        disabled_repos.join("disabled.repo"),
+        "[disabled]\nname=Disabled\nbaseurl=https://example.test/repo/\nenabled=0\nautorefresh=0\n",
+    )
+    .unwrap();
+    let disabled_repos_str = disabled_repos.to_str().unwrap();
+    let refreshed = run_saku_env(
+        &["--json", "refresh"],
+        None,
+        &[("SAKU_REPOS_DIR", disabled_repos_str)],
+    );
+    assert_eq!(refreshed.status.code(), Some(6));
+    let _ = std::fs::remove_dir_all(&disabled_repos);
+
+    // Explicit refresh failures are libzypp errors (4).
+    let failed = run_saku_env(
+        &["--json", "refresh"],
+        None,
+        &[("SAKU_MOCK_REFRESH_FAIL", "1")],
+    );
+    assert_eq!(failed.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("could not be refreshed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let value: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert!(
+        value["refresh"]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|repo| repo["error"].is_string())
+    );
+
+    // Automatic refresh failures continue but report informational 106.
+    let skipped = run_saku_env(
+        &["--json", "install", "htop", "--dry-run"],
+        None,
+        &[("SAKU_MOCK_REFRESH_FAIL", "1")],
+    );
+    assert_eq!(
+        skipped.status.code(),
+        Some(106),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&skipped.stdout),
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let value: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert!(
+        value["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["name"] == "htop")
+    );
+    let no_refresh = run_saku_env(
+        &["--json", "install", "htop", "--dry-run", "--no-refresh"],
+        None,
+        &[("SAKU_MOCK_REFRESH_FAIL", "1")],
+    );
+    assert!(no_refresh.status.success());
+
+    // Shell mode propagates command exit codes.
+    let shell_104 = run_shell_stdin(&["shell"], "search no-such-package\nexit\n", None);
+    assert_eq!(shell_104.status.code(), Some(104));
+    let shell_3 = run_shell_stdin(
+        &["shell"],
+        "modifyrepo repo-oss --enable --disable\nexit\n",
+        None,
+    );
+    assert_eq!(shell_3.status.code(), Some(3));
 }

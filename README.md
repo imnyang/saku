@@ -259,13 +259,19 @@ Real differences from zypper:
   `refresh`) still work.
   `--disable-system-resolvables` hides installed packages from queries and the solver (the mock
   backend treats the installed set as empty for the invocation).
+- Process exit codes follow zypper: `104` for unknown capabilities/packages (including errors
+  reported by the libzypp bridge for `info`, transactions, `download` and `source-install`, and
+  empty `search`/`info` results unless `--ignore-unknown` is given), `100`/`101` for `patch-check`,
+  `102` when a reboot is suggested, `11`/`12` for `versioncmp`, `3` for invalid arguments and
+  unknown repository specs, `4` for libzypp/repository errors (including explicit `refresh`
+  failures and duplicate repositories/services), `5` for insufficient privileges, `6` when `repos`
+  or `refresh` finds no configured/enabled repositories, `8` for commit failures, and `106` when
+  an automatic refresh skipped repositories before a transaction (the transaction still runs).
+  Syntax errors from the CLI parser exit `2`. Shell mode returns the last command's exit code.
 - `--ignore-unknown` skips unknown package/capability arguments in `info`, transactions
   (`install`/`reinstall`/`update`/`patch`/`remove` etc.), `download --all-matches` and
   `source-install`, recording warnings in transaction plans and printing `No matching items found.`
-  for `info` when nothing matches. Unknown capabilities without the flag fail; saku uses zypper's
-  exit code `104` for its `package not found` error (errors reported directly by the libzypp bridge
-  still exit `1`). `search` without `--ignore-unknown` still exits `0` with an empty result rather
-  than zypper's informational `104`.
+  for `info` when nothing matches; an empty `search` also exits `0` instead of `104`.
 - External `saku-*` subcommands are supported from the subcommand directory and `$PATH` (see
   **Subcommands**); `$SAKU_SUBCOMMAND_SEARCH_PATH` replaces zypper.conf's
   `subcommand.seachSubcommandInPath`, and `saku help <name>` relies on `man` from `$PATH` rather

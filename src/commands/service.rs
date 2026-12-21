@@ -34,7 +34,7 @@ fn resolve_service_specs(services: &[Service], specs: &[String]) -> Result<Vec<S
             .find(|(index, service)| service_matches(service, index + 1, spec))
             .map(|(_, service)| service)
         else {
-            return Err(Error::Backend(format!("service not found: {spec}")));
+            return Err(Error::InvalidArgs(format!("service not found: {spec}")));
         };
         if !aliases.contains(&service.alias) {
             aliases.push(service.alias.clone());
@@ -123,12 +123,12 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             service_type: _,
         } => {
             if enable && disable {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --enable and --disable together".into(),
                 ));
             }
             if refresh && no_service_refresh {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --refresh and --no-refresh together".into(),
                 ));
             }
@@ -168,13 +168,13 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             cl_to_disable,
         } => {
             if enable && disable {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --enable and --disable together".into(),
                 ));
             }
             let disable_refresh = no_refresh_service || (ctx.no_refresh && !refresh);
             if refresh && disable_refresh {
-                return Err(Error::Backend(
+                return Err(Error::InvalidArgs(
                     "cannot use --refresh and --no-refresh together".into(),
                 ));
             }
@@ -199,7 +199,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 || cl_to_enable
                 || cl_to_disable;
             if name.is_none() && enabled.is_none() && autorefresh.is_none() && !has_ris_changes {
-                return Err(Error::Backend("no service changes requested".into()));
+                return Err(Error::InvalidArgs("no service changes requested".into()));
             }
             let all_services = ctx.backend.services()?;
             let filter = |service: &Service| -> bool {
@@ -227,12 +227,12 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     .collect()
             } else {
                 if specs.is_empty() {
-                    return Err(Error::Backend("no service specified".into()));
+                    return Err(Error::InvalidArgs("no service specified".into()));
                 }
                 resolve_service_specs(&all_services, &specs)?
             };
             if aliases.is_empty() {
-                return Err(Error::Backend("no matching services found".into()));
+                return Err(Error::InvalidArgs("no matching services found".into()));
             }
             let mut modified = Vec::new();
             for alias in aliases {

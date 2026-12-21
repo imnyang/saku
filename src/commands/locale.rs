@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use serde_json::json;
 
 use super::Ctx;
-use super::transaction::{ApplyOptions, ApplyOutcome, apply};
+use super::transaction::{ApplyOptions, ApplyStatus, apply};
 use crate::backend::{DownloadMode, PackageKind, PlanActionGroup, PlanRequest};
 use crate::cli::Command;
 use crate::error::{Error, Result};
@@ -117,7 +117,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             for locale in &locales {
                 let locale = locale.trim();
                 if locale.is_empty() {
-                    return Err(Error::Backend("locale must not be empty".into()));
+                    return Err(Error::InvalidArgs("locale must not be empty".into()));
                 }
                 if !requested.iter().any(|existing| existing == locale) {
                     requested.push(locale.to_string());
@@ -129,6 +129,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 .cloned()
                 .collect();
             let mut transaction_ran = false;
+            let mut refresh_skipped = false;
             if !no_packages && !added.is_empty() {
                 let locale_packages = ctx.backend.locale_packages(&added)?;
                 let mut specs = Vec::new();
@@ -168,9 +169,10 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                             auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                         },
                     )?;
-                    if outcome == ApplyOutcome::Aborted {
+                    if outcome.status == ApplyStatus::Aborted {
                         return Ok(ExitCode::SUCCESS);
                     }
+                    refresh_skipped = outcome.refresh_skipped;
                 }
             }
             ctx.backend.set_requested_locales(&requested)?;
@@ -189,6 +191,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             } else if !added.is_empty() {
                 ctx.out
                     .line(format!("Added locale(s): {}", added.join(", ")));
+            }
+            if refresh_skipped {
+                return Ok(ExitCode::from(106));
             }
         }
 
@@ -258,13 +263,16 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                         auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
                     },
                 )?;
-                if dry_run || outcome == ApplyOutcome::Aborted {
+                if dry_run || outcome.status == ApplyStatus::Aborted {
                     return Ok(ExitCode::SUCCESS);
                 }
                 ctx.backend.set_requested_locales(&remaining)?;
                 if !ctx.out.json_mode() && !removed.is_empty() {
                     ctx.out
                         .line(format!("Removed locale(s): {}", removed.join(", ")));
+                }
+                if outcome.refresh_skipped {
+                    return Ok(ExitCode::from(106));
                 }
                 return Ok(ExitCode::SUCCESS);
             }

@@ -1304,3 +1304,102 @@ fn saku_fixture_installed() -> bool {
         })
         .unwrap_or(false)
 }
+
+#[test]
+fn real_empty_chroot_reports_no_repositories() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = std::env::temp_dir().join(format!("saku-real-norepos-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("etc/zypp/repos.d")).unwrap();
+    let root_arg = root.to_str().unwrap();
+
+    let listed = run_saku_raw(&["--json", "--root", root_arg, "repos"]);
+    assert_eq!(
+        listed.status.code(),
+        Some(6),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&listed.stdout),
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(value["repos"].as_array().unwrap().is_empty());
+
+    let refreshed = run_saku_raw(&["--json", "--root", root_arg, "refresh"]);
+    assert_eq!(
+        refreshed.status.code(),
+        Some(6),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refreshed.stdout),
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_duplicate_repository_reports_libzypp_error() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("duplicate-repo");
+    let output = run_saku_raw(&[
+        "--json",
+        "--root",
+        root.to_str().unwrap(),
+        "addrepo",
+        "https://example.test/repo/",
+        "repo-oss",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn real_unknown_capability_and_empty_search_exit_104() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let package = "saku-no-such-package-xyz";
+    let info = run_saku_raw(&["--json", "info", package]);
+    assert_eq!(
+        info.status.code(),
+        Some(104),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&info.stdout),
+        String::from_utf8_lossy(&info.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&info.stderr).contains(package),
+        "stderr: {}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+
+    let search = run_saku_raw(&["--json", "search", package]);
+    assert_eq!(
+        search.status.code(),
+        Some(104),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&search.stdout),
+        String::from_utf8_lossy(&search.stderr)
+    );
+    let value: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert!(value["packages"].as_array().unwrap().is_empty());
+
+    let ignored = run_saku_raw(&["--ignore-unknown", "--json", "search", package]);
+    assert!(
+        ignored.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ignored.stdout),
+        String::from_utf8_lossy(&ignored.stderr)
+    );
+}

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use crate::backend::Backend;
 use crate::cli::Command;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::output::Printer;
 
 pub use repo::resolve_repo_specs;
@@ -28,6 +28,77 @@ pub(super) struct Ctx<'a> {
 
 /// Exit code used by zypper when `needs-rebooting` suggests a reboot.
 pub const EXIT_REBOOT_NEEDED: u8 = 102;
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn command_requires_root(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Addrepo { .. }
+            | Command::Modifyrepo { .. }
+            | Command::Rmrepo { .. }
+            | Command::RenameRepo { .. }
+            | Command::Refresh { .. }
+            | Command::Clean { .. }
+            | Command::Install { .. }
+            | Command::Remove { .. }
+            | Command::Reinstall { .. }
+            | Command::Update { .. }
+            | Command::Patch { .. }
+            | Command::Dup { .. }
+            | Command::Verify { .. }
+            | Command::SourceInstall { .. }
+            | Command::InstallNewRecommends { .. }
+            | Command::RemovePtf { .. }
+            | Command::PurgeKernels { .. }
+            | Command::AddLocale { .. }
+            | Command::RemoveLocale { .. }
+            | Command::Addlock { .. }
+            | Command::Removelock { .. }
+            | Command::CleanLocks { .. }
+            | Command::AddService { .. }
+            | Command::ModifyService { .. }
+            | Command::RemoveService { .. }
+            | Command::RefreshServices { .. }
+    )
+}
+
+fn command_is_dry_run(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Install { dry_run: true, .. }
+            | Command::Remove { dry_run: true, .. }
+            | Command::Reinstall { dry_run: true, .. }
+            | Command::Update { dry_run: true, .. }
+            | Command::Patch { dry_run: true, .. }
+            | Command::Dup { dry_run: true, .. }
+            | Command::Verify { dry_run: true, .. }
+            | Command::SourceInstall { dry_run: true, .. }
+            | Command::InstallNewRecommends { dry_run: true, .. }
+            | Command::RemovePtf { dry_run: true, .. }
+            | Command::PurgeKernels { dry_run: true, .. }
+            | Command::RemoveLocale { dry_run: true, .. }
+    )
+}
+
+fn require_root(backend: &dyn Backend, command: &Command) -> Result<()> {
+    // The mock backend never changes the system. With --root zypper also
+    // exempts chroot operations, and read-only dry-runs stay usable non-root.
+    if backend.name() != "zypp"
+        || backend.root() != std::path::Path::new("/")
+        || command_is_dry_run(command)
+        || !command_requires_root(command)
+        || is_root()
+    {
+        return Ok(());
+    }
+    Err(Error::Privileges(
+        "Root privileges are required to run this command.".into(),
+    ))
+}
 
 pub fn dispatch(
     backend: &dyn Backend,
@@ -62,6 +133,7 @@ pub fn dispatch(
         );
     }
 
+    require_root(backend, &command)?;
     let mut ctx = Ctx {
         backend,
         out,

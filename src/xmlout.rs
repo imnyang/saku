@@ -360,6 +360,24 @@ pub fn patch_updates(patches: &[Patch]) -> String {
 
 pub fn refresh_report(report: &RefreshReport) -> String {
     let mut x = Xml::new();
+    // zypper reports downloaded raw metadata through a `raw-refresh`
+    // progress element; tools such as Ansible's zypper module use it to tell
+    // whether `update_cache` changed anything.
+    for repo in &report.repos {
+        if repo.updated && repo.error.is_none() {
+            let label = format!("Retrieving repository '{}' metadata", repo.alias);
+            x.open("progress");
+            x.attr("id", "raw-refresh");
+            x.attr("name", &label);
+            x.attr_number("value", 0);
+            x.empty();
+            x.open("progress");
+            x.attr("id", "raw-refresh");
+            x.attr("name", &label);
+            x.attr("done", "1");
+            x.empty();
+        }
+    }
     x.open("refresh-report");
     x.open_end();
     for repo in &report.repos {
@@ -732,12 +750,47 @@ pub fn key_value(tag: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::RepoRefresh;
 
     #[test]
     fn escaping_preserves_unicode_and_filters_xml_invalid_characters() {
         let escaped = escape("a&b<c>d\"e'f é 中文 \u{1}");
         assert_eq!(escaped, "a&amp;b&lt;c&gt;d&quot;e&apos;f é 中文 ?");
         assert_eq!(escape("plain"), "plain");
+    }
+
+    #[test]
+    fn refresh_report_emits_raw_refresh_progress_only_for_updated_repos() {
+        let report = RefreshReport {
+            repos: vec![
+                RepoRefresh {
+                    alias: "repo-oss".into(),
+                    packages: 8,
+                    updated: true,
+                    error: None,
+                },
+                RepoRefresh {
+                    alias: "repo-update".into(),
+                    packages: 0,
+                    updated: false,
+                    error: None,
+                },
+            ],
+        };
+        let xml = refresh_report(&report);
+        assert!(
+            xml.starts_with(
+                "<progress id=\"raw-refresh\" name=\"Retrieving repository &apos;repo-oss&apos; metadata\" value=\"0\"/>\n"
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains(
+            "<progress id=\"raw-refresh\" name=\"Retrieving repository &apos;repo-oss&apos; metadata\" done=\"1\"/>"
+        ));
+        assert_eq!(xml.matches("id=\"raw-refresh\"").count(), 2);
+        assert!(!xml.contains("Retrieving repository &apos;repo-update&apos;"));
+        assert!(xml.contains("<refresh-report>"));
+        assert!(xml.contains("<repo alias=\"repo-update\" packages=\"0\" updated=\"0\"/>"));
     }
 
     #[test]

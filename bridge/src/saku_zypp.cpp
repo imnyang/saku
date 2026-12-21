@@ -1848,9 +1848,33 @@ bool repo_ignored_by_options(const saku_ctx& ctx, const zypp::RepoInfo& repo) {
     return false;
 }
 
-bool plus_content_has_keywords(const saku_ctx& ctx) {
+struct PlusContentSelection {
+    std::set<std::string> exact_aliases;
+    std::set<std::string> keywords;
+};
+
+bool repo_matches_plus_content_spec(const zypp::RepoInfo& repo,
+                                    const std::string& spec, size_t number) {
+    const std::string number_text = std::to_string(number);
+    if (spec == repo.alias() || spec == repo.name()
+        || spec == "#" + number_text || spec == number_text) {
+        return true;
+    }
+    try {
+        for (const auto& url : repo.baseUrls()) {
+            if (spec == url.asString() || spec + "/" == url.asString()) {
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+PlusContentSelection plus_content_selection(const saku_ctx& ctx) {
+    PlusContentSelection selection;
     if (ctx.plus_content.empty()) {
-        return false;
+        return selection;
     }
     zypp::RepoManager& manager = repo_manager(const_cast<saku_ctx&>(ctx));
     const auto repos = all_repositories(ctx, manager);
@@ -1859,36 +1883,169 @@ bool plus_content_has_keywords(const saku_ctx& ctx) {
         size_t number = 0;
         for (const auto& repo : repos) {
             ++number;
-            const std::string number_text = std::to_string(number);
-            if (spec == repo.alias() || spec == repo.name()
-                || spec == "#" + number_text || spec == number_text) {
+            if (repo_matches_plus_content_spec(repo, spec, number)) {
+                selection.exact_aliases.insert(repo.alias());
                 exact = true;
-                break;
-            }
-            try {
-                for (const auto& url : repo.baseUrls()) {
-                    if (spec == url.asString()) {
-                        exact = true;
-                        break;
-                    }
-                }
-            } catch (...) {
-            }
-            if (exact) {
-                break;
             }
         }
         if (!exact) {
+            selection.keywords.insert(spec);
+        }
+    }
+    return selection;
+}
+
+bool read_saku_content_keywords(const zypp::RepoInfo& repo,
+                                std::set<std::string>& keywords) {
+    if (repo.metadataPath().asString().empty()) {
+        return false;
+    }
+    const zypp::Pathname path = repo.metadataPath() / ".saku-content-keywords";
+    if (!zypp::PathInfo(path).isFile()) {
+        return false;
+    }
+    std::ifstream file(path.asString());
+    if (!file) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(file, line)) {
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            continue;
+        }
+        const size_t last = line.find_last_not_of(" \t\r\n");
+        keywords.insert(line.substr(first, last - first + 1));
+    }
+    return true;
+}
+
+/// Whether `repo` has cached content information, either libzypp's repomd
+/// metadata or the keyword sidecar written by a content-only probe.
+bool repo_cached_content_keywords(const zypp::RepoInfo& repo,
+                                  std::set<std::string>& keywords) {
+    keywords.clear();
+    try {
+        if (repo.hasContent()) {
+            for (const auto& keyword : repo.contentKeywords()) {
+                keywords.insert(keyword);
+            }
+            return true;
+        }
+    } catch (...) {
+    }
+    keywords.clear();
+    return read_saku_content_keywords(repo, keywords);
+}
+
+bool content_keywords_match(const std::set<std::string>& content,
+                            const std::set<std::string>& wanted) {
+    for (const auto& keyword : wanted) {
+        if (content.count(keyword) != 0) {
             return true;
         }
     }
     return false;
 }
 
+void write_saku_content_keywords(const zypp::RepoInfo& repo,
+                                 const std::set<std::string>& keywords) {
+    if (repo.metadataPath().asString().empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::string directory = repo.metadataPath().asString();
+    std::filesystem::create_directories(directory, ec);
+    std::ofstream out((zypp::Pathname(directory) / ".saku-content-keywords").asString(),
+                      std::ios::trunc);
+    for (const auto& keyword : keywords) {
+        out << keyword << '\n';
+    }
+}
+
+bool parse_local_repomd_keywords(const zypp::Pathname& path,
+                                 std::set<std::string>& keywords) {
+    std::ifstream input(path.asString());
+    if (!input) {
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(input)),
+                           std::istreambuf_iterator<char>());
+    static const std::string open = "<content>";
+    static const std::string close = "</content>";
+    size_t position = 0;
+    while ((position = text.find(open, position)) != std::string::npos) {
+        const size_t start = position + open.size();
+        const size_t end = text.find(close, start);
+        if (end == std::string::npos) {
+            break;
+        }
+        const std::string value = text.substr(start, end - start);
+        const size_t first = value.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            const size_t last = value.find_last_not_of(" \t\r\n");
+            keywords.insert(value.substr(first, last - first + 1));
+        }
+        position = end + close.size();
+    }
+    return true;
+}
+
+bool local_repo_content_keywords(const zypp::RepoInfo& repo,
+                                 std::set<std::string>& keywords) {
+    keywords.clear();
+    try {
+        for (const auto& url : repo.baseUrls()) {
+            const std::string text = url.asString();
+            std::string directory;
+            if (text.rfind("file:", 0) == 0) {
+                directory = text.substr(5);
+                if (directory.rfind("//", 0) == 0) {
+                    directory = directory.substr(2);
+                }
+            } else if (text.rfind("dir:", 0) == 0) {
+                directory = text.substr(4);
+            } else if (!text.empty() && text[0] == '/') {
+                directory = text;
+            } else {
+                continue;
+            }
+            const zypp::Pathname base(directory);
+            const zypp::Pathname repomd = base / "repodata/repomd.xml";
+            if (zypp::PathInfo(repomd).isFile()) {
+                return parse_local_repomd_keywords(repomd, keywords);
+            }
+            const zypp::Pathname content = base / "content";
+            if (zypp::PathInfo(content).isFile()) {
+                std::ifstream input(content.asString());
+                if (input) {
+                    std::string line;
+                    while (std::getline(input, line)) {
+                        std::istringstream words(line);
+                        std::string magic;
+                        if (!(words >> magic) || magic != "REPOKEYWORDS") {
+                            continue;
+                        }
+                        std::string word;
+                        while (words >> word) {
+                            keywords.insert(word);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    } catch (...) {
+    }
+    keywords.clear();
+    return false;
+}
+
 /// Temporarily enable disabled repositories selected by `--plus-content`:
 /// either by repository spec (alias, name, number or URL) or by content
-/// keyword present in already cached metadata. Repositories with no content
-/// information yet are left for a refresh scan to decide.
+/// keyword present in cached metadata (repomd content tags or a probe
+/// sidecar). Repositories with no content information yet are left for a
+/// refresh scan to decide.
 void apply_plus_content(saku_ctx& ctx) {
     if (ctx.plus_content_applied) {
         return;
@@ -1900,96 +2057,21 @@ void apply_plus_content(saku_ctx& ctx) {
     }
     zypp::RepoManager& manager = repo_manager(ctx);
     const auto repos = all_repositories(ctx, manager);
-    std::set<std::string> keywords;
-    for (const auto& spec : ctx.plus_content) {
-        bool exact = false;
-        size_t number = 0;
-        for (const auto& repo : repos) {
-            ++number;
-            const std::string number_text = std::to_string(number);
-            bool matches = spec == repo.alias() || spec == repo.name()
-                || spec == "#" + number_text || spec == number_text;
-            if (!matches) {
-                try {
-                    for (const auto& url : repo.baseUrls()) {
-                        if (spec == url.asString()
-                            || spec + "/" == url.asString()) {
-                            matches = true;
-                            break;
-                        }
-                    }
-                } catch (...) {
-                }
-            }
-            if (matches) {
-                ctx.plus_content_enabled.insert(repo.alias());
-                exact = true;
-            }
-        }
-        if (!exact) {
-            keywords.insert(spec);
-        }
-    }
-    if (keywords.empty()) {
+    const PlusContentSelection selection = plus_content_selection(ctx);
+    ctx.plus_content_enabled.insert(selection.exact_aliases.begin(),
+                                    selection.exact_aliases.end());
+    if (selection.keywords.empty()) {
         return;
     }
     for (const auto& repo : repos) {
         if (repo.enabled() || repo_ignored_by_options(ctx, repo)) {
             continue;
         }
-        try {
-            if (repo.hasContentAny(keywords)) {
-                ctx.plus_content_enabled.insert(repo.alias());
-            }
-        } catch (...) {
+        std::set<std::string> content;
+        if (repo_cached_content_keywords(repo, content)
+            && content_keywords_match(content, selection.keywords)) {
+            ctx.plus_content_enabled.insert(repo.alias());
         }
-    }
-}
-
-bool repo_has_content_keyword(const saku_ctx& ctx, const zypp::RepoInfo& repo) {
-    if (ctx.plus_content.empty()) {
-        return false;
-    }
-    zypp::RepoManager& manager = repo_manager(const_cast<saku_ctx&>(ctx));
-    const auto repos = all_repositories(ctx, manager);
-    std::set<std::string> keywords;
-    for (const auto& spec : ctx.plus_content) {
-        bool exact = false;
-        size_t number = 0;
-        for (const auto& candidate : repos) {
-            ++number;
-            const std::string number_text = std::to_string(number);
-            bool matches = spec == candidate.alias()
-                || spec == candidate.name() || spec == "#" + number_text
-                || spec == number_text;
-            if (!matches) {
-                try {
-                    for (const auto& url : candidate.baseUrls()) {
-                        if (spec == url.asString()
-                            || spec + "/" == url.asString()) {
-                            matches = true;
-                            break;
-                        }
-                    }
-                } catch (...) {
-                }
-            }
-            if (matches) {
-                exact = true;
-                break;
-            }
-        }
-        if (!exact) {
-            keywords.insert(spec);
-        }
-    }
-    if (keywords.empty()) {
-        return false;
-    }
-    try {
-        return repo.hasContentAny(keywords);
-    } catch (...) {
-        return false;
     }
 }
 
@@ -2488,42 +2570,77 @@ zypp::PoolItem find_local_rpm_item(saku_ctx& ctx, const std::string& spec) {
     return item;
 }
 
+struct RefreshTarget {
+    zypp::RepoInfo repo;
+    /// Non-empty for a disabled repository scanned by `--plus-content`: its
+    /// repomd content keywords must match one of these before importing.
+    std::vector<std::string> plus_content_keywords;
+};
+
+/// Whether a disabled repository should be probed for `--plus-content`
+/// keywords. Cached content decides immediately (matching or not); without
+/// content information the caller receives the keywords to probe.
+bool disabled_repo_needs_content_scan(const zypp::RepoInfo& repo,
+                                      const PlusContentSelection& selection,
+                                      std::vector<std::string>& required) {
+    if (selection.keywords.empty()) {
+        return false;
+    }
+    try {
+        if (repo.url().schemeIsVolatile()) {
+            return false;
+        }
+    } catch (...) {
+    }
+    std::set<std::string> content;
+    if (repo_cached_content_keywords(repo, content)) {
+        return content_keywords_match(content, selection.keywords);
+    }
+    if (local_repo_content_keywords(repo, content)) {
+        if (content_keywords_match(content, selection.keywords)) {
+            return true;
+        }
+        write_saku_content_keywords(repo, content);
+        return false;
+    }
+    required.assign(selection.keywords.begin(), selection.keywords.end());
+    return true;
+}
+
 /// Refresh targets: the named repositories, or all enabled ones. Disabled
 /// repositories selected by `--plus-content` are included; when a keyword was
-/// given and a disabled repository has no cached content information yet it is
-/// scanned once by the refresh to find out whether it provides the keyword.
-std::vector<zypp::RepoInfo> refresh_targets(saku_ctx& ctx, const char* const* aliases,
-                                            size_t alias_count) {
+/// given and a disabled repository has no cached content information yet, it
+/// is included as a probe candidate so the refresh can discover its keywords.
+std::vector<RefreshTarget> refresh_targets(saku_ctx& ctx, const char* const* aliases,
+                                           size_t alias_count, bool automatic) {
     zypp::RepoManager& manager = repo_manager(ctx);
     apply_plus_content(ctx);
-    const bool scan_keywords = plus_content_has_keywords(ctx);
-    std::vector<zypp::RepoInfo> targets;
-    if (alias_count == 0) {
+    const PlusContentSelection selection = plus_content_selection(ctx);
+    std::vector<RefreshTarget> targets;
+    if (automatic || alias_count == 0) {
+        std::set<std::string> requested;
+        for (size_t i = 0; i < alias_count; ++i) {
+            requested.insert(aliases[i] != nullptr ? aliases[i] : "");
+        }
         for (const auto& repo : all_repositories(ctx, manager)) {
             if (!repo_selected(ctx, repo.alias())
                 || repo_ignored_by_options(ctx, repo)) {
                 continue;
             }
-            if (repo.enabled()
-                || ctx.plus_content_enabled.count(repo.alias()) != 0) {
-                targets.push_back(repo);
+            if (alias_count > 0 && requested.count(repo.alias()) == 0) {
                 continue;
             }
-            bool volatile_url = false;
-            try {
-                volatile_url = repo.url().schemeIsVolatile();
-            } catch (...) {
+            if (automatic && !repo.autorefresh()) {
+                continue;
             }
-            if (scan_keywords && !volatile_url) {
-                bool has_content = true;
-                try {
-                    has_content = repo.hasContent();
-                } catch (...) {
-                }
-                if (!has_content
-                    || repo_has_content_keyword(ctx, repo)) {
-                    targets.push_back(repo);
-                }
+            if (repo.enabled()
+                || ctx.plus_content_enabled.count(repo.alias()) != 0) {
+                targets.push_back(RefreshTarget{repo, {}});
+                continue;
+            }
+            std::vector<std::string> required;
+            if (disabled_repo_needs_content_scan(repo, selection, required)) {
+                targets.push_back(RefreshTarget{repo, std::move(required)});
             }
         }
         return targets;
@@ -2540,7 +2657,7 @@ std::vector<zypp::RepoInfo> refresh_targets(saku_ctx& ctx, const char* const* al
         if (repo_ignored_by_options(ctx, repo)) {
             continue;
         }
-        targets.push_back(std::move(repo));
+        targets.push_back(RefreshTarget{std::move(repo), {}});
     }
     return targets;
 }
@@ -2584,6 +2701,103 @@ std::string download_settings_json(const saku_ctx& ctx) {
     out.string_field("X-ZYpp-DistributionFlavor",
                      zypp::Target::distributionFlavor(root));
     out.end_object();
+    out.end_object();
+    return out.take();
+}
+
+/// Describe refresh targets (with their origins) to the Rust download layer.
+std::string refresh_sources_json(saku_ctx& ctx,
+                                 const std::vector<RefreshTarget>& targets) {
+    std::set<std::string> locales;
+    const auto add_locale = [&](zypp::Locale locale) {
+        for (; locale; locale = locale.fallback()) {
+            locales.insert(locale.code());
+        }
+    };
+    add_locale(zypp::ZConfig::instance().textLocale());
+    for (const auto& locale : zypp::ZConfig::instance().repoRefreshLocales()) {
+        add_locale(locale);
+    }
+
+    Writer out;
+    out.begin_object();
+    out.raw_field("settings", download_settings_json(ctx));
+    out.key("locales");
+    out.begin_array();
+    for (const auto& locale : locales) {
+        out.string(locale);
+    }
+    out.end_array();
+    out.key("repos");
+    out.begin_array();
+    for (const auto& target : targets) {
+        const zypp::RepoInfo& repo = target.repo;
+        // Plain base URLs (possibly several) and a plain mirrorlist/metalink
+        // URL can be handled by the Rust downloader. Repositories with a
+        // sub-path, signature plugins or libzypp-only URL features stay on
+        // libzypp's own refresh path.
+        std::vector<zypp::Url> base_urls;
+        bool plain = repo.path().emptyOrRoot()
+            && !repo.hasExtraValue("repo_sigcheck_plugin");
+        bool has_base_url = false;
+        if (plain) {
+            for (const auto& url : repo.baseUrls()) {
+                has_base_url = true;
+                if (!is_plain_http(url)) {
+                    plain = false;
+                    break;
+                }
+                base_urls.push_back(nearest_url(url));
+            }
+        }
+        const zypp::Url mirror = repo.mirrorListUrl();
+        const bool has_mirror = mirror.isValid() && !mirror.asString().empty();
+        if (has_mirror && !is_plain_http(mirror)) {
+            plain = false;
+        }
+        if (!has_base_url && !has_mirror) {
+            plain = false;
+        }
+        if (!plain) {
+            base_urls.clear();
+        }
+        out.begin_object();
+        out.string_field("alias", repo.alias());
+        out.key("urls");
+        out.begin_array();
+        if (plain) {
+            for (const auto& url : base_urls) {
+                out.string(url.asString());
+            }
+        }
+        out.end_array();
+        out.key("mirrorlist");
+        if (plain && has_mirror) {
+            out.string(mirror.asString());
+        } else {
+            out.null();
+        }
+        out.string_field("metadata_dir", repo.metadataPath().asString());
+        out.key("gpg_keys");
+        out.begin_array();
+        for (const auto& key : repo.gpgKeyUrls()) {
+            // Keep the position, see refresh_from_staging().
+            if (is_plain_http(key)) {
+                out.string(key.asString());
+            } else {
+                out.null();
+            }
+        }
+        out.end_array();
+        out.key("plus_content_keywords");
+        out.begin_array();
+        for (const auto& keyword : target.plus_content_keywords) {
+            out.string(keyword);
+        }
+        out.end_array();
+        out.end_object();
+    }
+    out.end_array();
     out.end_object();
     return out.take();
 }
@@ -3736,6 +3950,8 @@ char* saku_add_repo(saku_ctx* ctx, const char* alias, const char* name, const ch
         info.setKeepPackages(keeppackages != 0);
 
         manager.addRepository(info, false);
+        ctx->pool_loaded = false;
+        ctx->plus_content_applied = false;
         const zypp::RepoInfo stored = manager.getRepo(repo_alias);
         return json_object_with_raw("repo", repo_json(stored));
     });
@@ -3797,91 +4013,16 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
 char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
                            char** error_out) {
     return guarded(error_out, [&]() {
-        std::set<std::string> locales;
-        const auto add_locale = [&](zypp::Locale locale) {
-            for (; locale; locale = locale.fallback()) {
-                locales.insert(locale.code());
-            }
-        };
-        add_locale(zypp::ZConfig::instance().textLocale());
-        for (const auto& locale : zypp::ZConfig::instance().repoRefreshLocales()) {
-            add_locale(locale);
-        }
+        const auto targets = refresh_targets(*ctx, aliases, alias_count, false);
+        return refresh_sources_json(*ctx, targets);
+    });
+}
 
-        Writer out;
-        out.begin_object();
-        out.raw_field("settings", download_settings_json(*ctx));
-        out.key("locales");
-        out.begin_array();
-        for (const auto& locale : locales) {
-            out.string(locale);
-        }
-        out.end_array();
-        out.key("repos");
-        out.begin_array();
-        for (const auto& repo : refresh_targets(*ctx, aliases, alias_count)) {
-            // Plain base URLs (possibly several) and a plain mirrorlist/metalink
-            // URL can be handled by the Rust downloader. Repositories with a
-            // sub-path, signature plugins or libzypp-only URL features stay on
-            // libzypp's own refresh path.
-            std::vector<zypp::Url> base_urls;
-            bool plain = repo.path().emptyOrRoot()
-                && !repo.hasExtraValue("repo_sigcheck_plugin");
-            bool has_base_url = false;
-            if (plain) {
-                for (const auto& url : repo.baseUrls()) {
-                    has_base_url = true;
-                    if (!is_plain_http(url)) {
-                        plain = false;
-                        break;
-                    }
-                    base_urls.push_back(nearest_url(url));
-                }
-            }
-            const zypp::Url mirror = repo.mirrorListUrl();
-            const bool has_mirror = mirror.isValid() && !mirror.asString().empty();
-            if (has_mirror && !is_plain_http(mirror)) {
-                plain = false;
-            }
-            if (!has_base_url && !has_mirror) {
-                plain = false;
-            }
-            if (!plain) {
-                base_urls.clear();
-            }
-            out.begin_object();
-            out.string_field("alias", repo.alias());
-            out.key("urls");
-            out.begin_array();
-            if (plain) {
-                for (const auto& url : base_urls) {
-                    out.string(url.asString());
-                }
-            }
-            out.end_array();
-            out.key("mirrorlist");
-            if (plain && has_mirror) {
-                out.string(mirror.asString());
-            } else {
-                out.null();
-            }
-            out.string_field("metadata_dir", repo.metadataPath().asString());
-            out.key("gpg_keys");
-            out.begin_array();
-            for (const auto& key : repo.gpgKeyUrls()) {
-                // Keep the position, see refresh_from_staging().
-                if (is_plain_http(key)) {
-                    out.string(key.asString());
-                } else {
-                    out.null();
-                }
-            }
-            out.end_array();
-            out.end_object();
-        }
-        out.end_array();
-        out.end_object();
-        return out.take();
+char* saku_auto_refresh_sources(saku_ctx* ctx, const char* const* aliases,
+                                size_t alias_count, char** error_out) {
+    return guarded(error_out, [&]() {
+        const auto targets = refresh_targets(*ctx, aliases, alias_count, true);
+        return refresh_sources_json(*ctx, targets);
     });
 }
 
@@ -3896,12 +4037,12 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
         ensure_target(*ctx);
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = repo_manager(*ctx);
-        const auto targets = refresh_targets(*ctx, &alias, 1);
+        const auto targets = refresh_targets(*ctx, &alias, 1, false);
         if (targets.empty()) {
             throw zypp::Exception("repository ignored or unavailable: "
                                   + std::string(alias != nullptr ? alias : ""));
         }
-        const zypp::RepoInfo repo = targets.front();
+        const zypp::RepoInfo repo = targets.front().repo;
         if (staged == nullptr || !refresh_from_staging(*ctx, manager, repo, staged)) {
             manager.refreshMetadata(repo, force != 0
                                               ? zypp::RepoManager::RefreshForced
@@ -3919,12 +4060,24 @@ char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
         const auto start = Clock::now();
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = repo_manager(*ctx);
-        const auto targets = refresh_targets(*ctx, &alias, 1);
+        const auto targets = refresh_targets(*ctx, &alias, 1, false);
         if (targets.empty()) {
             throw zypp::Exception("repository ignored or unavailable: "
                                   + std::string(alias != nullptr ? alias : ""));
         }
-        const zypp::RepoInfo repo = targets.front();
+        const zypp::RepoInfo repo = targets.front().repo;
+        // Re-evaluate `--plus-content` from the metadata just imported: a
+        // scanned disabled repository whose content keywords did not match
+        // stays out of the pool.
+        apply_plus_content(*ctx);
+        const bool active = ctx->disable_repositories
+            ? true
+            : repo.enabled()
+                || ctx->plus_content_enabled.count(repo.alias()) != 0;
+        if (!active) {
+            ctx->plus_content_applied = false;
+            return json_object_with_number("packages", static_cast<size_t>(0));
+        }
         manager.buildCache(repo, zypp::RepoManager::BuildIfNeeded);
         manager.loadFromCache(repo);
         ctx->plus_content_applied = false;
@@ -4898,6 +5051,9 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
             }
         }
         ctx->pool_loaded = false;
+        if (raw_metadata != 0) {
+            ctx->plus_content_applied = false;
+        }
 
         // libzypp ignores errors while removing; do not report success for a
         // cache that is still there, e.g. for lack of permission.
@@ -5594,6 +5750,7 @@ char* saku_refresh_services(saku_ctx* ctx, int force, int restore_status,
         }
         manager.refreshServices(options);
         ctx->pool_loaded = false;
+        ctx->plus_content_applied = false;
         Writer out;
         out.begin_object();
         out.boolean_field("refreshed", true);

@@ -47,7 +47,17 @@ pub struct RepoSource {
     /// Configured signing keys; `None` if only libzypp can access one.
     #[serde(default)]
     pub gpg_keys: Vec<Option<String>>,
+    /// `--plus-content` keywords a disabled repository has to announce in
+    /// its repomd `<tags><content>` metadata. Empty for regular refreshes.
+    /// If none matches, the repository is skipped before downloading the rest
+    /// of its metadata.
+    #[serde(default)]
+    pub plus_content_keywords: Vec<String>,
 }
+
+/// Written by content-only probes so the bridge recognises the repository's
+/// cached content keywords without importing its metadata.
+pub const CONTENT_KEYWORDS_FILE: &str = ".saku-content-keywords";
 
 #[derive(Debug)]
 pub enum Staged {
@@ -58,6 +68,9 @@ pub enum Staged {
     Unchanged,
     /// New metadata, ready to be verified and imported by libzypp.
     Ready(TempDir),
+    /// A disabled repository whose repomd content keywords do not match
+    /// `--plus-content`; it stays disabled and its other files are not fetched.
+    Filtered,
 }
 
 /// What staging tasks report back.
@@ -233,6 +246,30 @@ async fn stage_repo(
         std::str::from_utf8(&index).map_err(|_| FetchError::Unsupported("repomd.xml encoding"))?;
     let repomd = Repomd::parse(text, &stager.locales)?;
 
+    if !repo.plus_content_keywords.is_empty()
+        && !repo.plus_content_keywords.iter().any(|wanted| {
+            repomd
+                .content_keywords
+                .iter()
+                .any(|keyword| keyword.trim() == wanted.trim())
+        })
+    {
+        // Remember what this disabled repository announces so it is not
+        // probed again on every automatic refresh. Only the keywords are
+        // cached; libzypp still imports and verifies everything if the
+        // repository is enabled later.
+        let _ = std::fs::create_dir_all(&repo.metadata_dir);
+        let mut keywords = repomd.content_keywords.join("\n");
+        if !keywords.is_empty() {
+            keywords.push('\n');
+        }
+        let _ = std::fs::write(
+            repo.metadata_dir.join(CONTENT_KEYWORDS_FILE),
+            keywords.as_bytes(),
+        );
+        return Ok(Staged::Filtered);
+    }
+
     let staging = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempdir_in(&stager.staging_root)?;
@@ -344,6 +381,7 @@ mod tests {
             mirrorlist: None,
             metadata_dir: cache.join("raw"),
             gpg_keys: Vec::new(),
+            plus_content_keywords: Vec::new(),
         }
     }
 
@@ -364,6 +402,73 @@ mod tests {
             repos: vec![source("repo", url, cache)],
         };
         stage(set, force, &cache.join("staging")).remove(0)
+    }
+
+    fn index_with_content(content: &[u8], keyword: &str) -> Vec<u8> {
+        format!(
+            r#"<repomd><tags><content>{keyword}</content></tags>
+               <data type="primary"><checksum type="sha256">{}</checksum>
+               <location href="repodata/p.gz"/><size>{}</size></data></repomd>"#,
+            sha256(content).hex,
+            content.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn plus_content_probe_skips_nonmatching_metadata() {
+        let (url, requests) = serve(vec![
+            (
+                "/repodata/repomd.xml",
+                200,
+                index_with_content(b"primary", "other"),
+            ),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let mut repo = source("repo", &url, cache.path());
+        repo.plus_content_keywords = vec!["debug".into()];
+        let set = RepoSet {
+            settings: settings(),
+            locales: Vec::new(),
+            repos: vec![repo],
+        };
+
+        let staged = stage(set, false, &cache.path().join("staging"));
+        assert!(matches!(staged[0], Staged::Filtered));
+        assert_eq!(*requests.lock().unwrap(), ["/repodata/repomd.xml"]);
+        let cached =
+            std::fs::read_to_string(cache.path().join("raw").join(CONTENT_KEYWORDS_FILE)).unwrap();
+        assert_eq!(cached, "other\n");
+    }
+
+    #[test]
+    fn plus_content_probe_stages_matching_metadata() {
+        let (url, requests) = serve(vec![
+            (
+                "/repodata/repomd.xml",
+                200,
+                index_with_content(b"primary", "debug"),
+            ),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let mut repo = source("repo", &url, cache.path());
+        repo.plus_content_keywords = vec!["debug".into(), "debuginfo".into()];
+        let set = RepoSet {
+            settings: settings(),
+            locales: Vec::new(),
+            repos: vec![repo],
+        };
+
+        let staged = stage(set, false, &cache.path().join("staging"));
+        assert!(matches!(staged[0], Staged::Ready(_)));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .contains(&"/repodata/p.gz".to_string())
+        );
     }
 
     #[test]
@@ -542,6 +647,7 @@ mod tests {
             mirrorlist,
             metadata_dir: cache.join("raw"),
             gpg_keys: Vec::new(),
+            plus_content_keywords: Vec::new(),
         }
     }
 

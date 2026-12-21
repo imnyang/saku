@@ -1831,6 +1831,217 @@ fn ignore_unknown_skips_unknown_packages_in_transactions_and_downloads() {
     );
 }
 
+fn write_plus_content_repo(dir: &Path, keyword: &str) {
+    use sha2::{Digest, Sha256};
+
+    let repodata = dir.join("repodata");
+    std::fs::create_dir_all(&repodata).unwrap();
+    let primary = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/plus-content-repo/repodata/primary.xml.gz"
+    ))
+    .unwrap();
+    let digest = Sha256::digest(&primary);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    std::fs::write(repodata.join("primary.xml.gz"), &primary).unwrap();
+    let repomd = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <tags><content>{keyword}</content></tags>
+  <data type="primary">
+    <location href="repodata/primary.xml.gz"/>
+    <checksum type="sha256">{hex}</checksum>
+    <size>{}</size>
+  </data>
+</repomd>"#,
+        primary.len()
+    );
+    std::fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+}
+
+#[test]
+fn plus_content_scans_unrefreshed_disabled_repository_on_refresh_and_auto_refresh() {
+    let base = temp_dir("plus-content-unrefreshed");
+    let debug_repo = base.join("debug-repo");
+    let other_repo = base.join("other-repo");
+    write_plus_content_repo(&debug_repo, "debug");
+    write_plus_content_repo(&other_repo, "other");
+    let repos = base.join("repos.d");
+    std::fs::create_dir_all(&repos).unwrap();
+    std::fs::write(
+        repos.join("disabled.repo"),
+        format!(
+            "[repo-oss]\n\
+             name=Main Repository (OSS)\n\
+             baseurl=file://{}/\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n\
+             [repo-update]\n\
+             name=Main Update Repository\n\
+             baseurl=file://{}/\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n",
+            debug_repo.display(),
+            other_repo.display()
+        ),
+    )
+    .unwrap();
+    let repos_str = repos.to_str().unwrap();
+    let env = [("SAKU_REPOS_DIR", repos_str)];
+
+    // Before a refresh the disabled repository has no cached content info, so
+    // it is not enabled yet.
+    let listed = run_saku_env(&["--json", "--plus-content", "debug", "repos"], None, &env);
+    assert!(listed.status.success());
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let entries = value["repos"].as_array().unwrap();
+    assert!(entries.iter().all(|repo| repo["enabled"] == false));
+    let searched = run_saku_env(
+        &["--json", "--plus-content", "debug", "search", "htop"],
+        None,
+        &env,
+    );
+    assert!(searched.status.success());
+    let value: Value = serde_json::from_slice(&searched.stdout).unwrap();
+    assert!(value["packages"].as_array().unwrap().is_empty());
+
+    // Explicit refresh probes both unrefreshed disabled repositories, but only
+    // the one whose content keywords match is refreshed/enabled.
+    let refreshed = run_saku_env(
+        &["--json", "--plus-content", "debug", "refresh"],
+        None,
+        &env,
+    );
+    assert!(
+        refreshed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+    let value: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    let aliases: Vec<&str> = value["refresh"]["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["alias"].as_str().unwrap())
+        .collect();
+    assert_eq!(aliases, ["repo-oss"]);
+
+    // Automatic refresh before a transaction scans the unrefreshed repository
+    // and makes its packages available for resolution.
+    let install = run_saku_env(
+        &[
+            "--json",
+            "--plus-content",
+            "debug",
+            "install",
+            "htop",
+            "--dry-run",
+        ],
+        None,
+        &env,
+    );
+    assert!(
+        install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let value: Value = serde_json::from_slice(&install.stdout).unwrap();
+    let actions = value["plan"]["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "htop" && action["repo"] == "repo-oss"),
+        "actions: {actions:?}"
+    );
+
+    // Without automatic refresh the disabled repository is still ignored.
+    let no_refresh = run_saku_env(
+        &[
+            "--json",
+            "--plus-content",
+            "debug",
+            "--no-refresh",
+            "install",
+            "htop",
+            "--dry-run",
+        ],
+        None,
+        &env,
+    );
+    assert!(!no_refresh.status.success());
+
+    // The non-matching disabled repository stays ignored before and after
+    // automatic refresh.
+    let nonmatching = run_saku_env(
+        &[
+            "--json",
+            "--plus-content",
+            "debug",
+            "install",
+            "firefox",
+            "--dry-run",
+        ],
+        None,
+        &env,
+    );
+    assert!(!nonmatching.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn plus_content_known_nonmatching_disabled_repository_stays_ignored() {
+    let base = temp_dir("plus-content-nonmatching");
+    let repos = base.join("repos.d");
+    std::fs::create_dir_all(&repos).unwrap();
+    // The repository name contains the keyword as a word, but only exact
+    // repository specs or content keywords match.
+    std::fs::write(
+        repos.join("disabled.repo"),
+        "[repo-oss]\n\
+         name=debug tools\n\
+         baseurl=http://example.test/other/\n\
+         enabled=0\n\
+         gpgcheck=0\n\
+         autorefresh=1\n\
+         content=other\n",
+    )
+    .unwrap();
+    let repos_str = repos.to_str().unwrap();
+    let env = [("SAKU_REPOS_DIR", repos_str)];
+
+    let listed = run_saku_env(&["--json", "--plus-content", "debug", "repos"], None, &env);
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(value["repos"][0]["enabled"], false);
+
+    let refreshed = run_saku_env(
+        &["--json", "--plus-content", "debug", "refresh"],
+        None,
+        &env,
+    );
+    assert!(refreshed.status.success());
+    let value: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert!(value["refresh"]["repos"].as_array().unwrap().is_empty());
+
+    let install = run_saku_env(
+        &[
+            "--json",
+            "--plus-content",
+            "debug",
+            "install",
+            "htop",
+            "--dry-run",
+        ],
+        None,
+        &env,
+    );
+    assert!(!install.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn plus_content_enables_disabled_repositories_by_keyword_or_spec() {
     let repos = temp_dir("plus-content");

@@ -56,15 +56,13 @@ fn expand_download_matches(
     Ok(expanded)
 }
 
-/// Refresh enabled repositories with autorefresh before a transaction.
-/// Failures are warnings; planning continues with the cached metadata.
+/// Refresh repositories with autorefresh before a transaction, including
+/// disabled ones selected by `--plus-content`. Backends apply the enabled,
+/// autorefresh and content-keyword checks themselves. Failures are warnings;
+/// planning continues with the cached metadata.
 pub(super) fn auto_refresh(backend: &dyn Backend, out: &mut Printer) -> Result<()> {
     let repos = backend.repos()?;
-    let aliases: Vec<String> = repos
-        .into_iter()
-        .filter(|repo| repo.enabled && repo.autorefresh)
-        .map(|repo| repo.alias)
-        .collect();
+    let aliases: Vec<String> = repos.into_iter().map(|repo| repo.alias).collect();
     if aliases.is_empty() {
         return Ok(());
     }

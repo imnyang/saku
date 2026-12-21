@@ -142,6 +142,17 @@ char* saku_refresh_sources(saku_ctx* ctx,
                            char** error_out);
 
 /*
+ * Like saku_refresh_sources(), for automatic refreshes before transactions:
+ * includes enabled autorefresh repositories from `aliases` and disabled
+ * repositories that may be selected by `--plus-content` (probed via their
+ * repomd content keywords when no metadata is cached).
+ */
+char* saku_auto_refresh_sources(saku_ctx* ctx,
+                                const char* const* aliases,
+                                size_t alias_count,
+                                char** error_out);
+
+/*
  * Refreshes the metadata of one repository. `staged` is NULL to use the network,
  * or a local directory holding new metadata. libzypp verifies staged metadata
  * as usual and falls back to the network if it is not acceptable.

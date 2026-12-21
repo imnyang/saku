@@ -251,7 +251,8 @@ pub trait Backend {
         sink: &mut dyn EventSink,
     ) -> Result<RefreshReport>;
 
-    /// Refresh the given autorefresh repositories unless they were checked
+    /// Refresh the given repositories if they are enabled with autorefresh or
+    /// disabled and selected by `--plus-content`, unless they were checked
     /// within the automatic refresh delay.
     fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport>;
 

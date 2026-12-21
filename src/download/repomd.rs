@@ -49,6 +49,9 @@ pub struct Repomd {
     pub files: Vec<MetadataFile>,
     /// Additional signing keys announced by the repository (file names).
     pub key_files: Vec<String>,
+    /// Every `<tags><content>` value, as libzypp's `RepoInfo::contentKeywords`
+    /// reads them from the cached `repomd.xml`.
+    pub content_keywords: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -101,6 +104,11 @@ impl Repomd {
             })
             .collect::<Result<_, _>>()?;
 
+        let content_keywords = document
+            .tags
+            .as_ref()
+            .map(|tags| tags.content.clone())
+            .unwrap_or_default();
         let key_files = document
             .tags
             .map(|tags| tags.content)
@@ -112,7 +120,11 @@ impl Repomd {
             .map(str::to_string)
             .collect();
 
-        Ok(Self { files, key_files })
+        Ok(Self {
+            files,
+            key_files,
+            content_keywords,
+        })
     }
 }
 
@@ -182,6 +194,10 @@ mod tests {
         );
         assert_eq!(repomd.files[0].size, Some(7));
         assert_eq!(repomd.key_files, ["gpg-pubkey-29b700a4-1.asc"]);
+        assert_eq!(
+            repomd.content_keywords,
+            ["pool", "gpg-pubkey-29b700a4-1.asc?fpr=AD48"]
+        );
     }
 
     #[test]

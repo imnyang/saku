@@ -32,7 +32,7 @@ pub struct MockBackend {
     repo_filter: Mutex<Option<HashSet<String>>>,
     root: PathBuf,
     cache_dir: PathBuf,
-    plus_content_repos: HashSet<String>,
+    plus_content: Vec<String>,
     disable_repositories: bool,
     no_cd: bool,
     no_remote: bool,
@@ -48,6 +48,9 @@ struct MockState {
     locks: Vec<String>,
     services: Vec<Service>,
     next_plan: u64,
+    /// Repositories whose local metadata was read by a refresh, even if it
+    /// announced no content keywords.
+    probed_content: HashSet<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,8 +115,6 @@ impl MockBackend {
             installed = BTreeMap::new();
         }
 
-        let plus_content_repos = resolve_plus_content(&repos, &config.plus_content);
-
         let cache_dir = if config.cache_dir_explicit || config.root != Path::new("/") {
             config.cache_dir.clone()
         } else {
@@ -133,12 +134,13 @@ impl MockBackend {
                 locks,
                 services,
                 next_plan: 1,
+                probed_content: HashSet::new(),
             }),
             state_file,
             repo_filter: Mutex::new(None),
             root: config.root.clone(),
             cache_dir,
-            plus_content_repos,
+            plus_content: config.plus_content.clone(),
             disable_repositories: config.disable_repositories,
             no_cd: config.no_cd,
             no_remote: config.no_remote,
@@ -154,14 +156,36 @@ impl MockBackend {
             .is_none_or(|allowed| allowed.contains(alias))
     }
 
-    fn repo_usable(&self, repo: &Repo) -> bool {
-        if self.no_cd && repo_url_is_cd(&repo.url) {
+    fn repo_ignored_by_options(&self, repo: &Repo) -> bool {
+        (self.no_cd && repo_url_is_cd(&repo.url))
+            || (self.no_remote && repo_url_is_remote(&repo.url))
+    }
+
+    fn repo_usable(&self, repo: &Repo, plus_enabled: &HashSet<String>) -> bool {
+        if self.repo_ignored_by_options(repo) {
             return false;
         }
-        if self.no_remote && repo_url_is_remote(&repo.url) {
-            return false;
+        repo.enabled || plus_enabled.contains(&repo.alias)
+    }
+
+    fn plus_content_enabled(&self, repos: &[Repo]) -> HashSet<String> {
+        let (mut enabled, keywords) = plus_content_selection(repos, &self.plus_content);
+        if keywords.is_empty() {
+            return enabled;
         }
-        repo.enabled || self.plus_content_repos.contains(&repo.alias)
+        for repo in repos {
+            if repo.enabled || self.repo_ignored_by_options(repo) {
+                continue;
+            }
+            if repo
+                .content_keywords
+                .iter()
+                .any(|keyword| keywords.contains(keyword.trim()))
+            {
+                enabled.insert(repo.alias.clone());
+            }
+        }
+        enabled
     }
 
     fn active_repo_aliases(&self, state: &MockState) -> HashSet<String> {
@@ -169,12 +193,13 @@ impl MockBackend {
             return HashSet::new();
         }
         let allowed = self.repo_filter.lock().unwrap();
+        let plus_enabled = self.plus_content_enabled(&state.repos);
         state
             .repos
             .iter()
             .filter(|repo| {
                 allowed.as_ref().is_none_or(|set| set.contains(&repo.alias))
-                    && self.repo_usable(repo)
+                    && self.repo_usable(repo, &plus_enabled)
             })
             .map(|repo| repo.alias.clone())
             .collect()
@@ -242,6 +267,133 @@ impl MockBackend {
         fs::write(path, data)?;
         Ok(())
     }
+
+    fn refresh_repos(
+        &self,
+        aliases: &[String],
+        automatic: bool,
+        sink: &mut dyn EventSink,
+    ) -> Result<RefreshReport> {
+        if automatic && aliases.is_empty() {
+            return Ok(RefreshReport { repos: Vec::new() });
+        }
+        let mut state = self.state.lock().unwrap();
+        struct Selected {
+            alias: String,
+            force_include: bool,
+        }
+        let named = !automatic && !aliases.is_empty();
+        let mut selected: Vec<Selected> = Vec::new();
+        if named {
+            for alias in aliases {
+                let repo = state
+                    .repos
+                    .iter()
+                    .find(|repo| &repo.alias == alias)
+                    .filter(|_repo| self.repo_allowed(alias))
+                    .ok_or_else(|| Error::RepoNotFound(alias.clone()))?;
+                if self.repo_ignored_by_options(repo) {
+                    continue;
+                }
+                selected.push(Selected {
+                    alias: alias.clone(),
+                    force_include: true,
+                });
+            }
+        } else {
+            let (_, keywords) = plus_content_selection(&state.repos, &self.plus_content);
+            let plus_enabled = self.plus_content_enabled(&state.repos);
+            let alias_filter: Option<HashSet<&str>> = if automatic && !aliases.is_empty() {
+                Some(aliases.iter().map(String::as_str).collect())
+            } else {
+                None
+            };
+            for repo in &state.repos {
+                if !self.repo_allowed(&repo.alias) || self.repo_ignored_by_options(repo) {
+                    continue;
+                }
+                if let Some(filter) = &alias_filter
+                    && !filter.contains(repo.alias.as_str())
+                {
+                    continue;
+                }
+                if automatic && !repo.autorefresh {
+                    continue;
+                }
+                if repo.enabled || plus_enabled.contains(&repo.alias) {
+                    selected.push(Selected {
+                        alias: repo.alias.clone(),
+                        force_include: false,
+                    });
+                    continue;
+                }
+                if keywords.is_empty() || repo_url_is_cd(&repo.url) {
+                    continue;
+                }
+                let known =
+                    !repo.content_keywords.is_empty() || state.probed_content.contains(&repo.alias);
+                if known {
+                    if repo
+                        .content_keywords
+                        .iter()
+                        .any(|keyword| keywords.contains(keyword))
+                    {
+                        selected.push(Selected {
+                            alias: repo.alias.clone(),
+                            force_include: false,
+                        });
+                    }
+                    continue;
+                }
+                selected.push(Selected {
+                    alias: repo.alias.clone(),
+                    force_include: false,
+                });
+            }
+        }
+
+        let mut probed = Vec::new();
+        for item in &selected {
+            if let Some(repo) = state.repos.iter_mut().find(|repo| repo.alias == item.alias)
+                && let Some(keywords) = read_local_repo_keywords(&repo.url)
+            {
+                repo.content_keywords = keywords;
+                probed.push(item.alias.clone());
+            }
+        }
+        for alias in probed {
+            state.probed_content.insert(alias);
+        }
+
+        let plus_enabled = self.plus_content_enabled(&state.repos);
+        let mut reports = Vec::new();
+        for item in selected {
+            let Some(repo) = state.repos.iter().find(|repo| repo.alias == item.alias) else {
+                continue;
+            };
+            if !item.force_include && !(repo.enabled || plus_enabled.contains(&repo.alias)) {
+                continue;
+            }
+            let packages = state
+                .catalog
+                .iter()
+                .filter(|package| package.repo == repo.alias)
+                .count();
+            reports.push(RepoRefresh {
+                alias: repo.alias.clone(),
+                packages,
+                updated: false,
+                error: None,
+            });
+        }
+        sink.emit(&Event::RefreshStarted {
+            aliases: reports.iter().map(|repo| repo.alias.clone()).collect(),
+        });
+        for report in &reports {
+            sink.emit(&Event::Refreshed(report.clone()));
+        }
+        Ok(RefreshReport { repos: reports })
+    }
 }
 
 impl Backend for MockBackend {
@@ -259,13 +411,14 @@ impl Backend for MockBackend {
 
     fn repos(&self) -> Result<Vec<Repo>> {
         let state = self.state.lock().unwrap();
+        let plus_enabled = self.plus_content_enabled(&state.repos);
         Ok(state
             .repos
             .iter()
             .filter(|repo| self.repo_allowed(&repo.alias))
             .map(|repo| {
                 let mut repo = repo.clone();
-                if self.plus_content_repos.contains(&repo.alias) {
+                if plus_enabled.contains(&repo.alias) {
                     repo.enabled = true;
                 }
                 repo
@@ -362,73 +515,14 @@ impl Backend for MockBackend {
         _force: bool,
         sink: &mut dyn EventSink,
     ) -> Result<RefreshReport> {
-        let state = self.state.lock().unwrap();
-        let selected: Vec<&Repo> = if aliases.is_empty() {
-            state
-                .repos
-                .iter()
-                .filter(|repo| self.repo_allowed(&repo.alias) && self.repo_usable(repo))
-                .collect()
-        } else {
-            let mut selected = Vec::new();
-            for alias in aliases {
-                let repo = state
-                    .repos
-                    .iter()
-                    .find(|repo| &repo.alias == alias)
-                    .filter(|_repo| self.repo_allowed(alias))
-                    .ok_or_else(|| Error::RepoNotFound(alias.clone()))?;
-                if (self.no_cd && repo_url_is_cd(&repo.url))
-                    || (self.no_remote && repo_url_is_remote(&repo.url))
-                {
-                    continue;
-                }
-                selected.push(repo);
-            }
-            selected
-        };
-
-        sink.emit(&Event::RefreshStarted {
-            aliases: selected.iter().map(|repo| repo.alias.clone()).collect(),
-        });
-        let mut reports = Vec::with_capacity(selected.len());
-        for repo in selected {
-            let packages = state
-                .catalog
-                .iter()
-                .filter(|package| package.repo == repo.alias)
-                .count();
-            let report = RepoRefresh {
-                alias: repo.alias.clone(),
-                packages,
-                updated: false,
-                error: None,
-            };
-            sink.emit(&Event::Refreshed(report.clone()));
-            reports.push(report);
-        }
-        Ok(RefreshReport { repos: reports })
+        self.refresh_repos(aliases, false, sink)
     }
 
     fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport> {
         if self.disable_repositories {
             return Ok(RefreshReport { repos: Vec::new() });
         }
-        let state = self.state.lock().unwrap();
-        let selected: Vec<String> = aliases
-            .iter()
-            .filter(|alias| {
-                state.repos.iter().any(|repo| {
-                    &repo.alias == *alias && self.repo_allowed(alias) && self.repo_usable(repo)
-                })
-            })
-            .cloned()
-            .collect();
-        drop(state);
-        if selected.is_empty() {
-            return Ok(RefreshReport { repos: Vec::new() });
-        }
-        self.refresh(&selected, false, sink)
+        self.refresh_repos(aliases, true, sink)
     }
 
     fn search(
@@ -1334,20 +1428,6 @@ fn repo_url_is_remote(url: &str) -> bool {
     }
 }
 
-fn repo_keywords(repo: &Repo) -> HashSet<String> {
-    let mut keywords: HashSet<String> = repo.content_keywords.iter().cloned().collect();
-    for word in repo
-        .alias
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .chain(repo.name.split(|ch: char| !ch.is_ascii_alphanumeric()))
-    {
-        if !word.is_empty() {
-            keywords.insert(word.to_string());
-        }
-    }
-    keywords
-}
-
 fn repo_matches_spec(repo: &Repo, number: usize, spec: &str) -> bool {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -1366,26 +1446,85 @@ fn repo_matches_spec(repo: &Repo, number: usize, spec: &str) -> bool {
     !repo.url.is_empty() && spec.trim_end_matches('/') == repo.url.trim_end_matches('/')
 }
 
-fn resolve_plus_content(repos: &[Repo], specs: &[String]) -> HashSet<String> {
-    let mut enabled = HashSet::new();
+/// Split `--plus-content` values into exact repository specs and content
+/// keywords, like zypper's `match_repo` check.
+fn plus_content_selection(repos: &[Repo], specs: &[String]) -> (HashSet<String>, HashSet<String>) {
+    let mut exact_aliases = HashSet::new();
+    let mut keywords = HashSet::new();
     for spec in specs {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            continue;
+        }
         let mut exact = false;
         for (index, repo) in repos.iter().enumerate() {
             if repo_matches_spec(repo, index + 1, spec) {
-                enabled.insert(repo.alias.clone());
+                exact_aliases.insert(repo.alias.clone());
                 exact = true;
             }
         }
-        if exact {
+        if !exact {
+            keywords.insert(spec.to_string());
+        }
+    }
+    (exact_aliases, keywords)
+}
+
+fn local_repo_root(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(path) = trimmed.strip_prefix("dir:") {
+        return Some(PathBuf::from(path));
+    }
+    repo_scheme(trimmed)
+        .is_none()
+        .then(|| PathBuf::from(trimmed))
+}
+
+#[derive(Deserialize)]
+struct MockRepomdTags {
+    #[serde(default)]
+    content: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MockRepomd {
+    #[serde(default)]
+    tags: Option<MockRepomdTags>,
+}
+
+fn parse_repomd_keywords(content: &str) -> Option<Vec<String>> {
+    let document: MockRepomd = quick_xml::de::from_str(content).ok()?;
+    Some(document.tags.map(|tags| tags.content).unwrap_or_default())
+}
+
+/// Content keywords of a local `file://`/`dir:` repository, read from its
+/// `repodata/repomd.xml` (the same `<tags><content>` libzypp reads) or a
+/// legacy `content` file. `None` means the repository has no local metadata
+/// the mock can probe.
+fn read_local_repo_keywords(url: &str) -> Option<Vec<String>> {
+    let root = local_repo_root(url)?;
+    let repomd = root.join("repodata/repomd.xml");
+    if let Ok(content) = fs::read_to_string(&repomd) {
+        return parse_repomd_keywords(&content);
+    }
+    let legacy = root.join("content");
+    let content = fs::read_to_string(legacy).ok()?;
+    let mut keywords = Vec::new();
+    for line in content.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("REPOKEYWORDS") {
             continue;
         }
-        for repo in repos {
-            if repo_keywords(repo).contains(spec.trim()) {
-                enabled.insert(repo.alias.clone());
+        for word in words {
+            if !keywords.iter().any(|existing| existing == word) {
+                keywords.push(word.to_string());
             }
         }
     }
-    enabled
+    Some(keywords)
 }
 
 fn parse_service_bool(value: &str, default: bool) -> bool {

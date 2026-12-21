@@ -118,6 +118,12 @@ unsafe extern "C" {
         alias_count: usize,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn saku_auto_refresh_sources(
+        ctx: *mut SakuCtx,
+        aliases: *const *const c_char,
+        alias_count: usize,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_refresh_metadata(
         ctx: *mut SakuCtx,
         alias: *const c_char,
@@ -717,7 +723,7 @@ impl Backend for ZyppBackend {
         let (owned, pointers) = cstring_vec(aliases)?;
         let mut error = ptr::null_mut();
         let output = unsafe {
-            saku_refresh_sources(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
+            saku_auto_refresh_sources(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
         };
         drop(owned);
         let mut sources: RepoSet = parse_output(output, error)?;

@@ -89,6 +89,184 @@ fn cleanup(root: &PathBuf) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn write_plus_content_repo(dir: &Path, keyword: &str) {
+    use sha2::{Digest, Sha256};
+
+    let repodata = dir.join("repodata");
+    std::fs::create_dir_all(&repodata).unwrap();
+    let primary = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/plus-content-repo/repodata/primary.xml.gz"
+    ))
+    .unwrap();
+    let digest = Sha256::digest(&primary);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    std::fs::write(repodata.join("primary.xml.gz"), &primary).unwrap();
+    let repomd = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <tags><content>{keyword}</content></tags>
+  <data type="primary">
+    <location href="repodata/primary.xml.gz"/>
+    <checksum type="sha256">{hex}</checksum>
+    <size>{}</size>
+  </data>
+</repomd>"#,
+        primary.len()
+    );
+    std::fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+}
+
+/// Serializes tests that start saku refreshes: libzypp's process lock is not
+/// rooted, so two concurrent saku invocations on different roots would still
+/// collide.
+static REFRESH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct TestRepoServer {
+    base: String,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    addr: std::net::SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestRepoServer {
+    fn start(keywords: &[(&str, &str)]) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let primary = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/plus-content-repo/repodata/primary.xml.gz"
+        ))
+        .unwrap();
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&primary);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (prefix, keyword) in keywords {
+            let repomd = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <tags><content>{keyword}</content></tags>
+  <data type="primary">
+    <location href="repodata/primary.xml.gz"/>
+    <checksum type="sha256">{hex}</checksum>
+    <size>{}</size>
+  </data>
+</repomd>"#,
+                primary.len()
+            );
+            files.push((
+                format!("/{prefix}/repodata/repomd.xml"),
+                repomd.into_bytes(),
+            ));
+            files.push((
+                format!("/{prefix}/repodata/primary.xml.gz"),
+                primary.clone(),
+            ));
+        }
+        let files = Arc::new(files);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut request = [0u8; 4096];
+                let Ok(count) = stream.read(&mut request) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&request[..count]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let response = match files.iter().find(|(name, _)| name == path) {
+                    Some((_, body)) => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(body);
+                        out
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        Self {
+            base: format!("http://{addr}"),
+            shutdown,
+            addr,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}/", self.base)
+    }
+}
+
+impl Drop for TestRepoServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn plus_content_chroot(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("saku-real-{name}-{}", std::process::id()));
+    cleanup(&root);
+    let repos_dir = root.join("etc/zypp/repos.d");
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    let debug_repo = root.join("repos/debug-repo");
+    let other_repo = root.join("repos/other-repo");
+    write_plus_content_repo(&debug_repo, "debug");
+    write_plus_content_repo(&other_repo, "other");
+    std::fs::write(
+        repos_dir.join("disabled.repo"),
+        format!(
+            "[repo-oss]\n\
+             name=Main Repository (OSS)\n\
+             baseurl=file://{}/\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n\
+             [repo-update]\n\
+             name=Main Update Repository\n\
+             baseurl=file://{}/\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n",
+            debug_repo.display(),
+            other_repo.display()
+        ),
+    )
+    .unwrap();
+    (root, debug_repo, other_repo)
+}
+
 #[test]
 fn real_repos_chroot_lists_fixtures() {
     if !real_enabled() {
@@ -160,6 +338,224 @@ fn real_needs_rebooting_chroot_reads_root_flag() {
     assert_eq!(value["reboot_required"], true);
 
     cleanup(&root);
+}
+
+#[test]
+fn real_plus_content_scans_unrefreshed_disabled_repositories() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let _guard = REFRESH_LOCK.lock().unwrap();
+
+    let (root, _debug_repo, _other_repo) = plus_content_chroot("plus-content");
+    let root_arg = root.to_str().unwrap();
+
+    let listed = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "repos",
+    ]);
+    let listed_repos = listed["repos"].as_array().unwrap();
+    let oss = listed_repos
+        .iter()
+        .find(|repo| repo["alias"] == "repo-oss")
+        .unwrap();
+    let update = listed_repos
+        .iter()
+        .find(|repo| repo["alias"] == "repo-update")
+        .unwrap();
+    assert_eq!(oss["enabled"], false);
+    assert_eq!(update["enabled"], false);
+
+    let refreshed = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "refresh",
+    ]);
+    let reports = refreshed["refresh"]["repos"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "reports: {reports:?}");
+    assert_eq!(reports[0]["alias"], "repo-oss");
+    assert_eq!(reports[0]["packages"], 1);
+
+    let repos = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "repos",
+    ]);
+    let repos = repos["repos"].as_array().unwrap();
+    assert_eq!(
+        repos
+            .iter()
+            .find(|repo| repo["alias"] == "repo-oss")
+            .unwrap()["enabled"],
+        true
+    );
+    assert_eq!(
+        repos
+            .iter()
+            .find(|repo| repo["alias"] == "repo-update")
+            .unwrap()["enabled"],
+        false
+    );
+
+    let searched = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "packages",
+        "--available",
+    ]);
+    let packages = searched["packages"].as_array().unwrap();
+    assert!(
+        packages
+            .iter()
+            .any(|package| package["name"] == "htop" && package["repo"] == "repo-oss"),
+        "packages: {packages:?}"
+    );
+    assert!(packages.iter().all(|package| package["name"] != "firefox"));
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_plus_content_auto_refresh_before_install() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let _guard = REFRESH_LOCK.lock().unwrap();
+
+    let (root, _debug_repo, _other_repo) = plus_content_chroot("plus-content-auto");
+    let root_arg = root.to_str().unwrap();
+    let installed = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "install",
+        "htop",
+        "--dry-run",
+    ]);
+    let actions = installed["plan"]["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|action| action["name"] == "htop" && action["repo"] == "repo-oss"),
+        "actions: {actions:?}"
+    );
+
+    // A non-matching disabled repository remains ignored after automatic
+    // refresh.
+    let nonmatching = run_saku_raw(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "install",
+        "firefox",
+        "--dry-run",
+    ]);
+    assert!(!nonmatching.status.success());
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_plus_content_http_probe_and_auto_refresh() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let _guard = REFRESH_LOCK.lock().unwrap();
+
+    let server = TestRepoServer::start(&[("debug", "debug"), ("other", "other")]);
+    let root = chroot("plus-content-http");
+    let repos_dir = root.join("etc/zypp/repos.d");
+    std::fs::remove_dir_all(&repos_dir).unwrap();
+    std::fs::create_dir_all(&repos_dir).unwrap();
+    std::fs::write(
+        repos_dir.join("disabled.repo"),
+        format!(
+            "[repo-oss]\n\
+             name=Main Repository (OSS)\n\
+             baseurl={}\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n\
+             [repo-update]\n\
+             name=Main Update Repository\n\
+             baseurl={}\n\
+             enabled=0\n\
+             gpgcheck=0\n\
+             autorefresh=1\n",
+            server.url("debug"),
+            server.url("other")
+        ),
+    )
+    .unwrap();
+    let root_arg = root.to_str().unwrap();
+
+    let refreshed = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "refresh",
+    ]);
+    let reports = refreshed["refresh"]["repos"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "reports: {reports:?}");
+    assert_eq!(reports[0]["alias"], "repo-oss");
+
+    let installed = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-content",
+        "debug",
+        "install",
+        "htop",
+        "--dry-run",
+        "--no-refresh",
+    ]);
+    let actions = installed["plan"]["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| action["name"] == "htop"));
+
+    let auto_root = chroot("plus-content-http-auto");
+    let auto_repos = auto_root.join("etc/zypp/repos.d");
+    std::fs::remove_dir_all(&auto_repos).unwrap();
+    std::fs::create_dir_all(&auto_repos).unwrap();
+    std::fs::copy(
+        repos_dir.join("disabled.repo"),
+        auto_repos.join("disabled.repo"),
+    )
+    .unwrap();
+    let auto = run_saku(&[
+        "--json",
+        "--root",
+        auto_root.to_str().unwrap(),
+        "--plus-content",
+        "debug",
+        "install",
+        "htop",
+        "--dry-run",
+    ]);
+    let actions = auto["plan"]["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|action| action["name"] == "htop"));
+
+    cleanup(&root);
+    cleanup(&auto_root);
 }
 
 #[test]

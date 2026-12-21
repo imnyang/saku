@@ -83,6 +83,7 @@ pub fn run(
     let builders = Arc::new(Semaphore::new(cores));
     let mut meter = Meter::default();
     let mut results: Vec<Option<RepoRefresh>> = vec![None; repos.len()];
+    let mut finished = vec![false; repos.len()];
     let mut updated = vec![false; repos.len()];
     let mut downloading = repos.len();
     // Staged files may be copied to other repositories: keep them to the end.
@@ -90,7 +91,7 @@ pub fn run(
     // libzypp's own downloads block this thread, so they come last.
     let mut deferred = VecDeque::new();
 
-    while results.iter().any(Option::is_none) {
+    while finished.iter().any(|done| !done) {
         let step = if downloading == 0 && !deferred.is_empty() {
             steps.try_recv().ok()
         } else {
@@ -103,11 +104,17 @@ pub fn run(
             }
             Some(Step::Download(Message::Staged(index, staged))) => {
                 downloading -= 1;
-                if let Staged::Skipped(reason) = staged {
-                    deferred.push_back((index, reason));
-                    continue;
+                match staged {
+                    Staged::Skipped(reason) => {
+                        deferred.push_back((index, reason));
+                        continue;
+                    }
+                    Staged::Filtered => {
+                        finished[index] = true;
+                        continue;
+                    }
+                    staged => (index, staged),
                 }
-                (index, staged)
             }
             Some(Step::CacheBuilt(index)) => {
                 let loaded = importer.load(&repos[index].0, sink);
@@ -118,6 +125,7 @@ pub fn run(
                     loaded,
                     sink,
                 );
+                finished[index] = true;
                 continue;
             }
             None => match deferred.pop_front() {
@@ -129,6 +137,7 @@ pub fn run(
         let (alias, index_file) = &repos[index];
         let before = std::fs::read(index_file).ok();
         let imported = match &staged {
+            Staged::Filtered => unreachable!("filtered repositories are skipped before import"),
             Staged::Unchanged => {
                 // Like libzypp, remember when the metadata was last checked.
                 let _ = File::open(index_file)
@@ -147,6 +156,7 @@ pub fn run(
         };
         if let Err(err) = imported {
             finish(&mut results[index], alias, false, Err(err), sink);
+            finished[index] = true;
             continue;
         }
         updated[index] =
@@ -306,6 +316,45 @@ mod tests {
     }
 
     #[test]
+    fn filtered_plus_content_probe_is_not_imported_or_loaded() {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(b"primary");
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let index = format!(
+            r#"<repomd><tags><content>other</content></tags>
+               <data type="primary"><checksum type="sha256">{hex}</checksum>
+               <location href="repodata/p.gz"/><size>7</size></data></repomd>"#
+        )
+        .into_bytes();
+        let (url, _) = serve(vec![
+            ("/repodata/repomd.xml", 200, index),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let source = RepoSource {
+            alias: "probe".into(),
+            urls: vec![url.to_string()],
+            mirrorlist: None,
+            metadata_dir: cache.path().join("raw-probe"),
+            gpg_keys: Vec::new(),
+            plus_content_keywords: vec!["debug".into()],
+        };
+        let sources = RepoSet {
+            settings: settings(),
+            locales: Vec::new(),
+            repos: vec![source],
+        };
+        let importer = FakeImporter::default();
+        let mut sink = Finished(Vec::new());
+        let report = run(&importer, sources, false, cache.path(), &mut sink).unwrap();
+
+        assert!(report.repos.is_empty());
+        assert!(sink.0.is_empty());
+        assert!(importer.0.borrow().is_empty());
+    }
+
+    #[test]
     fn reports_in_order_of_completion_and_survives_failures() {
         use sha2::{Digest, Sha256};
 
@@ -330,6 +379,7 @@ mod tests {
             mirrorlist: None,
             metadata_dir: metadata_dir.to_path_buf(),
             gpg_keys: Vec::new(),
+            plus_content_keywords: Vec::new(),
         };
         let sources = RepoSet {
             settings: settings(),

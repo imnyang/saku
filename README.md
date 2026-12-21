@@ -238,16 +238,21 @@ Real differences from zypper:
   package downloads and loads `.service` files from `--servicesd-dir`; it has no real metadata
   caches for `--raw-cache-dir`/`--solv-cache-dir`.
 - `--plus-content` enables a disabled repository immediately when given its alias, name, number or
-  URL. Content keywords are matched against cached repository metadata; a disabled repository
-  without cached content information is scanned during `refresh`, matching zypper. Automatic
-  refreshes before transactions only scan disabled repositories that already have content
-  information cached (keyword scanning of never-refreshed disabled repositories is not done by the
-  async auto-refresh path). `--no-cd` and `--no-remote` use libzypp's URL schemes (`cd`/`dvd` for
-  CD/DVD; `http`, `https`, `ftp`, `sftp`, `tftp`, `nfs`, `nfs4`, `smb`, `cifs` and `plugin` as
-  non-local) and apply to queries, resolving, refresh and automatic refreshes; like zypper's
-  repository listing, `saku repos` still shows all configured repositories. `--disable-repositories`
-  skips loading repository metadata for queries/resolution and disables automatic refresh while
-  repository management commands (including `repos` and explicit `refresh`) still work.
+  URL. Content keywords are matched against repository metadata (`repomd.xml` `<content>` tags);
+  a disabled repository without cached content information is probed during explicit `refresh`
+  and during automatic refreshes before transactions, including for `install`/`update`/`dup`/
+  `patch` and other transaction commands. The probe reads only the repository's `repomd.xml`
+  content keywords before downloading the rest of its metadata, then selection is re-evaluated
+  after metadata import; a disabled repository whose keywords do not match stays disabled.
+  Volatile (`cd`/`dvd`) disabled repositories are not keyword-probed (an exact repository spec
+  still enables them), and `--no-cd`/`--no-remote` filters apply to probing, refreshes and
+  queries. `--no-cd` and `--no-remote` use libzypp's URL schemes (`cd`/`dvd` for CD/DVD; `http`,
+  `https`, `ftp`, `sftp`, `tftp`, `nfs`, `nfs4`, `smb`, `cifs` and `plugin` as non-local) and apply
+  to queries, resolving, refresh and automatic refreshes; like zypper's repository listing,
+  `saku repos` still shows all configured repositories. `--disable-repositories` skips loading
+  repository metadata for queries/resolution and disables automatic refresh (and `--plus-content`
+  has no effect on loading) while repository management commands (including `repos` and explicit
+  `refresh`) still work.
   `--disable-system-resolvables` hides installed packages from queries and the solver (the mock
   backend treats the installed set as empty for the invocation).
 - `--ignore-unknown` skips unknown package/capability arguments in `info`, transactions

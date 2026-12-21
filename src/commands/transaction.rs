@@ -321,6 +321,28 @@ impl ConflictResolver for PromptResolver<'_> {
     }
 }
 
+/// Strip zypper's `+`/`~` install modifiers from package specs.
+fn normalize_install_specs(specs: Vec<String>) -> Result<Vec<String>> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            if let Some(rest) = spec
+                .strip_prefix('+')
+                .or_else(|| spec.strip_prefix('~'))
+            {
+                if rest.is_empty() {
+                    return Err(Error::InvalidArgs(format!(
+                        "'{spec}' install modifier must not be used without a package name or capability."
+                    )));
+                }
+                Ok(rest.to_string())
+            } else {
+                Ok(spec)
+            }
+        })
+        .collect()
+}
+
 pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> {
     match command {
         Command::Install {
@@ -332,8 +354,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             kind,
             no_recommends,
+            force_resolution,
             yes,
+            ..
         } => {
+            let specs = normalize_install_specs(specs)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
                 ctx.backend,
@@ -345,7 +370,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     kind,
                     no_recommends,
                     clean_deps: false,
-                    force_resolution: None,
+                    force_resolution: force_resolution.then_some(true),
                     from_repos,
                     plan_only: false,
                     build_deps_only: false,
@@ -419,7 +444,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             kind,
             no_recommends,
+            force_resolution,
             yes,
+            ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
@@ -432,7 +459,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     kind,
                     no_recommends,
                     clean_deps: false,
-                    force_resolution: None,
+                    force_resolution: force_resolution.then_some(true),
                     from_repos,
                     plan_only: false,
                     build_deps_only: false,
@@ -460,7 +487,10 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             kind,
             no_recommends,
+            force,
+            force_resolution,
             yes,
+            ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
@@ -469,11 +499,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 PlanRequest {
                     action: PlanActionGroup::Update,
                     specs,
-                    force: false,
+                    force,
                     kind,
                     no_recommends,
                     clean_deps: false,
-                    force_resolution: None,
+                    force_resolution: force_resolution.then_some(true),
                     from_repos,
                     plan_only: false,
                     build_deps_only: false,
@@ -498,7 +528,10 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_only,
             download_mode,
             no_recommends,
+            force,
+            force_resolution,
             yes,
+            ..
         } => {
             return Ok(apply(
                 ctx.backend,
@@ -506,11 +539,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 PlanRequest {
                     action: PlanActionGroup::Patch,
                     specs: Vec::new(),
-                    force: false,
+                    force,
                     kind: PackageKind::Patch,
                     no_recommends,
                     clean_deps: false,
-                    force_resolution: None,
+                    force_resolution: force_resolution.then_some(true),
                     from_repos: Vec::new(),
                     plan_only: false,
                     build_deps_only: false,
@@ -536,7 +569,10 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_only,
             download_mode,
             no_recommends,
+            force,
+            force_resolution,
             yes,
+            ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
@@ -545,11 +581,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 PlanRequest {
                     action: PlanActionGroup::Dup,
                     specs: Vec::new(),
-                    force: false,
+                    force,
                     kind: PackageKind::Package,
                     no_recommends,
                     clean_deps: false,
-                    force_resolution: None,
+                    force_resolution: force_resolution.then_some(true),
                     from_repos,
                     plan_only: false,
                     build_deps_only: false,

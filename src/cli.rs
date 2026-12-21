@@ -750,6 +750,26 @@ pub enum Command {
         #[arg(long = "no-recommends")]
         no_recommends: bool,
 
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
+
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
@@ -789,6 +809,26 @@ pub enum Command {
         /// Do not install recommended packages
         #[arg(long = "no-recommends")]
         no_recommends: bool,
+
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
 
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
@@ -862,6 +902,30 @@ pub enum Command {
         #[arg(long = "no-recommends")]
         no_recommends: bool,
 
+        /// Force the operation (accepted for zypper compatibility)
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
+
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
@@ -890,6 +954,30 @@ pub enum Command {
         /// Do not install recommended packages
         #[arg(long = "no-recommends")]
         no_recommends: bool,
+
+        /// Force the operation (accepted for zypper compatibility)
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
 
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
@@ -1076,6 +1164,30 @@ pub enum Command {
         /// Do not install recommended packages
         #[arg(long = "no-recommends")]
         no_recommends: bool,
+
+        /// Force the operation (accepted for zypper compatibility)
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
 
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]

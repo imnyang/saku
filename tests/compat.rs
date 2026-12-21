@@ -122,6 +122,78 @@ fn installed_names(value: &Value) -> Vec<String> {
 }
 
 #[test]
+fn install_accepts_zypper_install_modifiers() {
+    for spec in ["+htop", "~htop"] {
+        let value = run_json(
+            &["--json", "install", spec, "--dry-run", "--no-refresh"],
+            None,
+        );
+        let actions = value["plan"]["actions"].as_array().unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|action| action["name"] == "htop" && action["kind"] == "install"),
+            "{spec}: {value}"
+        );
+    }
+
+    let invalid = run_saku(
+        &["--json", "install", "+", "--dry-run", "--no-refresh"],
+        None,
+    );
+    assert_eq!(invalid.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("install modifier must not be used"),
+        "{}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    // Flags emitted by Ansible's community.general.zypper module for its
+    // transaction options must parse on install/update/dup/patch.
+    let install = run_json(
+        &[
+            "--json",
+            "install",
+            "+htop",
+            "--dry-run",
+            "--no-refresh",
+            "--oldpackage",
+            "--force-resolution",
+            "--replacefiles",
+            "--recommends",
+            "--allow-vendor-change",
+        ],
+        None,
+    );
+    assert!(
+        install["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["name"] == "htop"),
+        "{install}"
+    );
+    for command in ["update", "dup", "patch"] {
+        let value = run_json(
+            &[
+                "--json",
+                command,
+                "--dry-run",
+                "--no-refresh",
+                "--force",
+                "--oldpackage",
+                "--force-resolution",
+                "--replacefiles",
+                "--recommends",
+                "--allow-vendor-change",
+            ],
+            None,
+        );
+        assert!(value["plan"].is_object(), "{command}: {value}");
+    }
+}
+
+#[test]
 fn quiet_short_flag_suppresses_output_but_not_side_effects_or_errors() {
     let repos = run_saku(&["-q", "repos"], None);
     assert!(repos.status.success());

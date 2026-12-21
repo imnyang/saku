@@ -1319,12 +1319,12 @@ pub fn dispatch(
                     requested.push(locale.to_string());
                 }
             }
-            backend.set_requested_locales(&requested)?;
             let added: Vec<String> = requested
                 .iter()
                 .filter(|locale| !before.contains(locale))
                 .cloned()
                 .collect();
+            let mut transaction_ran = false;
             if !no_packages && !added.is_empty() {
                 let locale_packages = backend.locale_packages(&added)?;
                 let mut specs = Vec::new();
@@ -1336,7 +1336,8 @@ pub fn dispatch(
                     }
                 }
                 if !specs.is_empty() {
-                    apply(
+                    transaction_ran = true;
+                    let outcome = apply(
                         backend,
                         out,
                         PlanRequest {
@@ -1358,18 +1359,21 @@ pub fn dispatch(
                             download_mode: DownloadMode::Default,
                             yes,
                             non_interactive,
-                            no_refresh: true,
+                            no_refresh,
                             auto_agree_with_licenses,
                             auto_agree_with_product_licenses,
                         },
                     )?;
-                    if out.json_mode() {
+                    if outcome == ApplyOutcome::Aborted {
                         return Ok(ExitCode::SUCCESS);
                     }
                 }
             }
+            backend.set_requested_locales(&requested)?;
             if out.json_mode() {
-                out.emit_json(&json!({ "added": added, "locales": requested }));
+                if !transaction_ran {
+                    out.emit_json(&json!({ "added": added, "locales": requested }));
+                }
             } else if !added.is_empty() {
                 out.line(format!("Added locale(s): {}", added.join(", ")));
             }
@@ -1896,6 +1900,13 @@ fn auto_refresh(backend: &dyn Backend, out: &mut Printer) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyOutcome {
+    Committed,
+    Unchanged,
+    Aborted,
+}
+
 struct ApplyOptions {
     dry_run: bool,
     download_only: bool,
@@ -1912,7 +1923,7 @@ fn apply(
     out: &mut Printer,
     request: PlanRequest,
     options: ApplyOptions,
-) -> Result<()> {
+) -> Result<ApplyOutcome> {
     let ApplyOptions {
         dry_run,
         download_only,
@@ -1967,7 +1978,7 @@ fn apply(
                 "download_only": download_only,
                 "download_mode": download_mode,
             }));
-            return Ok(());
+            return Ok(ApplyOutcome::Unchanged);
         }
 
         out.confirm_licenses(
@@ -1990,7 +2001,7 @@ fn apply(
             "download_only": download_only,
             "download_mode": download_mode,
         }));
-        return Ok(());
+        return Ok(ApplyOutcome::Committed);
     }
 
     let interactive_prompt = !dry_run
@@ -2003,18 +2014,18 @@ fn apply(
         if !out.json_mode() {
             out.line("Dependencies of all installed packages are satisfied.");
         }
-        return Ok(());
+        return Ok(ApplyOutcome::Unchanged);
     }
 
     out.plan(&plan, interactive_prompt);
 
     if plan.is_empty() {
-        return Ok(());
+        return Ok(ApplyOutcome::Unchanged);
     }
 
     if dry_run {
         out.note("Dry run: no changes made.");
-        return Ok(());
+        return Ok(ApplyOutcome::Unchanged);
     }
 
     // Non-interactive runs check licenses before the plan prompt so they fail
@@ -2028,12 +2039,12 @@ fn apply(
         )?
     {
         out.note("Aborted.");
-        return Ok(());
+        return Ok(ApplyOutcome::Aborted);
     }
 
     if !download_only && !yes && !out.confirm_plan(&plan)? {
         out.note("Aborted.");
-        return Ok(());
+        return Ok(ApplyOutcome::Aborted);
     }
 
     if interactive
@@ -2044,7 +2055,7 @@ fn apply(
         )?
     {
         out.note("Aborted.");
-        return Ok(());
+        return Ok(ApplyOutcome::Aborted);
     }
 
     if download_only {
@@ -2060,7 +2071,7 @@ fn apply(
     if download_only {
         out.note("Download only: packages cached; system unchanged.");
     }
-    Ok(())
+    Ok(ApplyOutcome::Committed)
 }
 
 struct PromptResolver<'a> {

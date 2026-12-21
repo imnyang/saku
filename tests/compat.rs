@@ -519,6 +519,297 @@ fn locales_handle_human_output_duplicates_errors_and_existing_files() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+fn run_saku_pty(args: &[&str], input: &str, envs: &[(&str, &str)]) -> (bool, String) {
+    use std::os::fd::FromRawFd;
+
+    let mut master = -1;
+    let mut slave = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+    let stdin_fd = unsafe { libc::dup(slave) };
+    let stdout_fd = unsafe { libc::dup(slave) };
+    let stderr_fd = unsafe { libc::dup(slave) };
+    assert!(stdin_fd >= 0 && stdout_fd >= 0 && stderr_fd >= 0);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saku"));
+    command
+        .args(args)
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .stdin(unsafe { Stdio::from_raw_fd(stdin_fd) })
+        .stdout(unsafe { Stdio::from_raw_fd(stdout_fd) })
+        .stderr(unsafe { Stdio::from_raw_fd(stderr_fd) });
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("failed to spawn saku");
+    drop(command);
+    unsafe { libc::close(slave) };
+
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut answered = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            unsafe { libc::close(master) };
+            panic!(
+                "timed out waiting for pty command; output: {}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+        let mut pollfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll pty failed: {err}");
+        }
+        if ready == 0 || pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            continue;
+        }
+        let read = unsafe { libc::read(master, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read > 0 {
+            output.extend_from_slice(&buffer[..read as usize]);
+            if !answered && String::from_utf8_lossy(&output).contains("[y/N]") {
+                let mut remaining = input.as_bytes();
+                while !remaining.is_empty() {
+                    let written =
+                        unsafe { libc::write(master, remaining.as_ptr().cast(), remaining.len()) };
+                    if written > 0 {
+                        remaining = &remaining[written as usize..];
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        panic!("write pty failed: {err}");
+                    }
+                }
+                answered = true;
+            }
+        } else if read == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    let status = child.wait().expect("failed to wait for saku");
+    unsafe { libc::close(master) };
+    assert!(
+        answered,
+        "command never displayed a confirmation prompt; output: {}",
+        String::from_utf8_lossy(&output)
+    );
+    (
+        status.success(),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
+}
+
+#[test]
+fn addlocale_persists_locales_only_after_package_transaction_succeeds() {
+    let root = temp_dir("addlocale-transaction");
+    let root_arg = root.to_str().unwrap();
+    let locale_file = root.join("var/lib/zypp/RequestedLocales");
+    std::fs::create_dir_all(locale_file.parent().unwrap()).unwrap();
+    std::fs::write(&locale_file, "fr\n").unwrap();
+
+    let envs = [("SAKU_MOCK_LOCALE_PACKAGES", "htop")];
+
+    // Planning fails when the configured locale package is unavailable.
+    let planning = run_saku_env(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "es",
+            "--yes",
+            "--no-refresh",
+        ],
+        None,
+        &[("SAKU_MOCK_LOCALE_PACKAGES", "missing-locale-pkg")],
+    );
+    assert!(!planning.status.success());
+    assert!(String::from_utf8_lossy(&planning.stderr).contains("missing-locale-pkg"));
+    assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "fr\n");
+
+    // JSON mode refuses to commit without --yes.
+    let refused = run_saku_env(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "es",
+            "--no-refresh",
+        ],
+        None,
+        &envs,
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("without --yes"));
+    assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "fr\n");
+
+    // A failed package commit must not persist the requested locales.
+    let commit_failed = run_saku_env(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "es",
+            "--yes",
+            "--no-refresh",
+        ],
+        None,
+        &[
+            ("SAKU_MOCK_LOCALE_PACKAGES", "htop"),
+            ("SAKU_MOCK_FAIL_COMMIT", "1"),
+        ],
+    );
+    assert!(!commit_failed.status.success());
+    assert!(String::from_utf8_lossy(&commit_failed.stderr).contains("mock commit failure"));
+    assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "fr\n");
+
+    // Declining the transaction prompt aborts before persisting locales.
+    let (pty_success, pty_output) = run_saku_pty(
+        &["--root", root_arg, "addlocale", "es", "--no-refresh"],
+        "n\n",
+        &envs,
+    );
+    assert!(pty_success, "pty output: {pty_output}");
+    assert!(pty_output.contains("Aborted."), "pty output: {pty_output}");
+    assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "fr\n");
+
+    // A successful package transaction installs the package and persists locales.
+    let state = temp_state("addlocale-transaction");
+    let committed = run_saku_env(
+        &[
+            "--json",
+            "--root",
+            root_arg,
+            "addlocale",
+            "es",
+            "--yes",
+            "--no-refresh",
+        ],
+        Some(&state),
+        &envs,
+    );
+    assert!(
+        committed.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&committed.stdout),
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    let value: Value = serde_json::from_slice(&committed.stdout).unwrap();
+    assert_eq!(value["result"]["actions"], 1);
+    assert_eq!(value["plan"]["actions"][0]["name"], "htop");
+    assert_eq!(std::fs::read_to_string(&locale_file).unwrap(), "es\nfr\n");
+    let installed = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(installed.contains(&"htop".to_string()));
+
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn addlocale_honors_global_no_refresh() {
+    let envs = [("SAKU_MOCK_LOCALE_PACKAGES", "htop")];
+
+    let root = temp_dir("addlocale-refresh-default");
+    let root_arg = root.to_str().unwrap();
+    let state = temp_state("addlocale-refresh-default");
+    let refreshed = run_saku_env(
+        &["--root", root_arg, "addlocale", "es", "--yes"],
+        Some(&state),
+        &envs,
+    );
+    assert!(
+        refreshed.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refreshed.stdout),
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&refreshed.stdout);
+    assert!(
+        stdout.contains("up to date"),
+        "expected automatic refresh output:\n{stdout}"
+    );
+    assert!(stdout.contains("Added locale(s): es"), "stdout: {stdout}");
+    let installed = installed_names(&run_json(
+        &["--json", "packages", "--installed"],
+        Some(&state),
+    ));
+    assert!(installed.contains(&"htop".to_string()));
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_dir_all(&root);
+
+    for (name, args) in [
+        (
+            "addlocale-refresh-disabled-leading",
+            ["--no-refresh", "--root", "", "addlocale", "es", "--yes"],
+        ),
+        (
+            "addlocale-refresh-disabled-trailing",
+            ["--root", "", "addlocale", "es", "--yes", "--no-refresh"],
+        ),
+    ] {
+        let root = temp_dir(name);
+        let root_arg = root.to_str().unwrap().to_string();
+        let args: Vec<&str> = args
+            .into_iter()
+            .map(|arg| {
+                if arg.is_empty() {
+                    root_arg.as_str()
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        let disabled = run_saku_env(&args, None, &envs);
+        assert!(
+            disabled.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&disabled.stdout),
+            String::from_utf8_lossy(&disabled.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&disabled.stdout);
+        assert!(
+            !stdout.contains("up to date"),
+            "automatic refresh should be disabled:\n{stdout}"
+        );
+        assert!(stdout.contains("Added locale(s): es"), "stdout: {stdout}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 #[test]
 fn locale_patterns_match_prefixes_and_question_wildcards() {
     let root = temp_dir("locale-patterns");

@@ -706,6 +706,9 @@ impl Backend for MockBackend {
         _download_mode: DownloadMode,
         sink: &mut dyn EventSink,
     ) -> Result<CommitReport> {
+        if std::env::var_os("SAKU_MOCK_FAIL_COMMIT").is_some() {
+            return Err(Error::Backend("mock commit failure".into()));
+        }
         let mut state = self.state.lock().unwrap();
         let plan = state
             .plans
@@ -915,9 +918,40 @@ impl Backend for MockBackend {
     }
 
     fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>> {
+        let configured: Vec<String> = std::env::var("SAKU_MOCK_LOCALE_PACKAGES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let packages = if configured.is_empty() {
+            Vec::new()
+        } else {
+            let state = self.state.lock().unwrap();
+            configured
+                .iter()
+                .map(|name| {
+                    if let Some(package) =
+                        state.catalog.iter().find(|package| &package.name == name)
+                    {
+                        view(package, &state.installed)
+                    } else {
+                        pkg(
+                            name,
+                            "1.0-1.1",
+                            "x86_64",
+                            "repo-oss",
+                            "Mock locale package",
+                            PackageKind::Package,
+                        )
+                    }
+                })
+                .collect()
+        };
         Ok(locales
             .iter()
-            .map(|locale| (locale.clone(), Vec::new()))
+            .map(|locale| (locale.clone(), packages.clone()))
             .collect())
     }
 

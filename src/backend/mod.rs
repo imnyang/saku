@@ -5,7 +5,7 @@ pub mod refresh;
 #[cfg(feature = "zypp")]
 pub mod zypp;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -14,6 +14,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+
+/// Expand a locale code through libzypp's fallback chain (`de_DE` -> `de` ->
+/// `en`; `pt_BR` falls directly back to `en`).
+pub fn locale_fallback_codes(code: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    let mut current = code
+        .trim()
+        .split(['@', '.'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    while !current.is_empty() && !codes.contains(&current) {
+        codes.push(current.clone());
+        current = if current == "pt_BR" {
+            "en".to_string()
+        } else if let Some((language, _)) = current.split_once('_') {
+            language.to_string()
+        } else if current != "en" {
+            "en".to_string()
+        } else {
+            String::new()
+        };
+    }
+    codes
+}
+
+/// Language identifiers whose support is dropped when `removed` locales are
+/// removed while `remaining` stay requested.
+pub fn removed_locale_ids(removed: &[String], remaining: &[String]) -> Vec<String> {
+    let current: HashSet<String> = remaining
+        .iter()
+        .flat_map(|locale| locale_fallback_codes(locale))
+        .collect();
+    let mut removed_ids = Vec::new();
+    for locale in removed {
+        for code in locale_fallback_codes(locale) {
+            if !current.contains(&code) && !removed_ids.contains(&code) {
+                removed_ids.push(code);
+            }
+        }
+    }
+    removed_ids
+}
 
 /// Read the requested locales file used by zypper/libzypp under `root`.
 pub fn read_requested_locales(root: &Path) -> Result<Vec<String>> {
@@ -296,6 +339,43 @@ pub trait Backend {
     fn available_locales(&self) -> Result<Vec<String>>;
     /// Packages supporting each of the requested locales, keyed by locale.
     fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>>;
+    /// Installed packages supporting a removed locale that are not still
+    /// needed by any remaining requested locale.
+    fn locale_removal_packages(
+        &self,
+        removed: &[String],
+        remaining: &[String],
+    ) -> Result<Vec<String>> {
+        let removed_ids = removed_locale_ids(removed, remaining);
+        if removed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut current_ids: Vec<String> = remaining
+            .iter()
+            .flat_map(|locale| locale_fallback_codes(locale))
+            .collect();
+        current_ids.sort();
+        current_ids.dedup();
+        let current_packages: HashSet<String> = if current_ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.locale_packages(&current_ids)?
+                .into_values()
+                .flatten()
+                .map(|package| package.name)
+                .collect()
+        };
+        let mut names: Vec<String> = self
+            .locale_packages(&removed_ids)?
+            .into_values()
+            .flatten()
+            .filter(|package| package.is_installed() && !current_packages.contains(&package.name))
+            .map(|package| package.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
     /// Remove duplicate and/or empty locks; returns how many were removed.
     fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize>;
     /// Configured repository index services.
@@ -870,6 +950,19 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, ["RequestedLocales"]);
+    }
+
+    #[test]
+    fn locale_fallbacks_follow_libzypp_chains() {
+        assert_eq!(locale_fallback_codes("de_DE"), ["de_DE", "de", "en"]);
+        assert_eq!(locale_fallback_codes("pt_BR"), ["pt_BR", "en"]);
+        assert_eq!(locale_fallback_codes("en_US.UTF-8"), ["en_US", "en"]);
+        assert_eq!(removed_locale_ids(&["de".into()], &["fr".into()]), ["de"]);
+        assert_eq!(removed_locale_ids(&["de".into()], &[]), ["de", "en"]);
+        assert_eq!(
+            removed_locale_ids(&["de_DE".into()], &["de".into()]),
+            ["de_DE"]
+        );
     }
 
     #[test]

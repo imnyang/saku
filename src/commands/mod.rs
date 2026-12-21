@@ -1424,8 +1424,9 @@ pub fn dispatch(
 
         Command::RemoveLocale {
             locales,
+            dry_run,
             no_packages,
-            yes: _,
+            yes,
         } => {
             let requested = backend.requested_locales()?;
             let removed: Vec<String> = locales
@@ -1437,25 +1438,65 @@ pub fn dispatch(
                 .into_iter()
                 .filter(|locale| !removed.contains(locale))
                 .collect();
-            backend.set_requested_locales(&remaining)?;
-            if !no_packages && !removed.is_empty() {
-                let locale_packages = backend.locale_packages(&removed)?;
-                let mut affected = Vec::new();
-                for locale in &removed {
-                    for package in locale_packages.get(locale).into_iter().flatten() {
-                        if package.is_installed() {
-                            affected.push(package.name.clone());
-                        }
-                    }
+
+            if no_packages {
+                if dry_run {
+                    out.note("Dry run: no changes made.");
+                } else {
+                    backend.set_requested_locales(&remaining)?;
                 }
-                if !affected.is_empty() {
-                    affected.sort();
-                    affected.dedup();
-                    out.note(
-                        "warning: locale packages are not removed automatically; installed packages were left unchanged",
-                    );
+                if out.json_mode() {
+                    out.emit_json(&json!({ "removed": removed, "locales": remaining }));
+                } else if !removed.is_empty() && !dry_run {
+                    out.line(format!("Removed locale(s): {}", removed.join(", ")));
                 }
+                return Ok(ExitCode::SUCCESS);
             }
+
+            let specs = if removed.is_empty() {
+                Vec::new()
+            } else {
+                backend.locale_removal_packages(&removed, &remaining)?
+            };
+            if !specs.is_empty() || dry_run {
+                let outcome = apply(
+                    backend,
+                    out,
+                    PlanRequest {
+                        action: PlanActionGroup::Remove,
+                        specs,
+                        force: false,
+                        kind: PackageKind::Package,
+                        no_recommends: false,
+                        clean_deps: true,
+                        force_resolution: None,
+                        from_repos: Vec::new(),
+                        plan_only: false,
+                        build_deps_only: false,
+                        no_build_deps: false,
+                    },
+                    ApplyOptions {
+                        dry_run,
+                        download_only: false,
+                        download_mode: DownloadMode::Default,
+                        yes,
+                        non_interactive,
+                        no_refresh,
+                        auto_agree_with_licenses,
+                        auto_agree_with_product_licenses,
+                    },
+                )?;
+                if dry_run || outcome == ApplyOutcome::Aborted {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                backend.set_requested_locales(&remaining)?;
+                if !out.json_mode() && !removed.is_empty() {
+                    out.line(format!("Removed locale(s): {}", removed.join(", ")));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            backend.set_requested_locales(&remaining)?;
             if out.json_mode() {
                 out.emit_json(&json!({ "removed": removed, "locales": remaining }));
             } else if out.xml_mode() {

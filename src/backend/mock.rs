@@ -560,17 +560,23 @@ impl Backend for MockBackend {
                         warnings.push(format!("'{spec}' is not installed"));
                         continue;
                     };
+                    let version = state.installed.get(name).cloned();
                     let entry = state
                         .catalog
                         .iter()
                         .find(|package| package.name == name)
-                        .expect("every installed package is in the mock catalog");
-                    actions.push(action_for(
-                        PlanActionKind::Remove,
-                        entry,
-                        state.installed.get(name).cloned(),
-                        true,
-                    ));
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            pkg(
+                                name,
+                                version.as_deref().unwrap_or("1.0-1.1"),
+                                "x86_64",
+                                "repo-oss",
+                                "Mock installed package",
+                                PackageKind::Package,
+                            )
+                        });
+                    actions.push(action_for(PlanActionKind::Remove, &entry, version, true));
                 }
             }
 
@@ -940,40 +946,33 @@ impl Backend for MockBackend {
     }
 
     fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>> {
-        let configured: Vec<String> = std::env::var("SAKU_MOCK_LOCALE_PACKAGES")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect();
-        let packages = if configured.is_empty() {
-            Vec::new()
-        } else {
-            let state = self.state.lock().unwrap();
-            configured
-                .iter()
-                .map(|name| {
-                    if let Some(package) =
-                        state.catalog.iter().find(|package| &package.name == name)
-                    {
-                        view(package, &state.installed)
-                    } else {
-                        pkg(
-                            name,
-                            "1.0-1.1",
-                            "x86_64",
-                            "repo-oss",
-                            "Mock locale package",
-                            PackageKind::Package,
-                        )
-                    }
-                })
-                .collect()
-        };
+        let state = self.state.lock().unwrap();
         Ok(locales
             .iter()
-            .map(|locale| (locale.clone(), packages.clone()))
+            .map(|locale| {
+                let packages = mock_locale_package_names(locale)
+                    .into_iter()
+                    .map(|name| {
+                        if let Some(package) =
+                            state.catalog.iter().find(|package| package.name == name)
+                        {
+                            view(package, &state.installed)
+                        } else {
+                            let mut package = pkg(
+                                &name,
+                                "1.0-1.1",
+                                "x86_64",
+                                "repo-oss",
+                                "Mock locale package",
+                                PackageKind::Package,
+                            );
+                            package.installed_version = state.installed.get(&name).cloned();
+                            package
+                        }
+                    })
+                    .collect();
+                (locale.clone(), packages)
+            })
             .collect())
     }
 
@@ -1352,6 +1351,43 @@ fn action_for(
         },
         requested,
     }
+}
+
+fn mock_locale_package_names(locale: &str) -> Vec<String> {
+    if let Ok(mapping) = std::env::var("SAKU_MOCK_LOCALE_PACKAGE_MAP") {
+        for entry in mapping.split(';') {
+            let Some((key, value)) = entry.split_once('=') else {
+                continue;
+            };
+            if key.trim() != locale {
+                continue;
+            }
+            let mut names = Vec::new();
+            for name in value
+                .split('+')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+            return names;
+        }
+    }
+    let mut names = Vec::new();
+    if let Ok(configured) = std::env::var("SAKU_MOCK_LOCALE_PACKAGES") {
+        for name in configured
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
 }
 
 fn alias_from_url(url: &str) -> String {

@@ -238,6 +238,14 @@ unsafe extern "C" {
         locale_count: usize,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn saku_locale_removal_packages(
+        ctx: *mut SakuCtx,
+        removed: *const *const c_char,
+        removed_count: usize,
+        remaining: *const *const c_char,
+        remaining_count: usize,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_cleanlocks(
         ctx: *mut SakuCtx,
         only_duplicates: c_int,
@@ -912,6 +920,34 @@ impl Backend for ZyppBackend {
             .into_iter()
             .map(|(locale, packages)| (locale, packages.packages))
             .collect())
+    }
+
+    fn locale_removal_packages(
+        &self,
+        removed: &[String],
+        remaining: &[String],
+    ) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<String>,
+        }
+        let (removed_owned, removed_ptrs) = cstring_vec(removed)?;
+        let (remaining_owned, remaining_ptrs) = cstring_vec(remaining)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_locale_removal_packages(
+                self.ctx,
+                removed_ptrs.as_ptr(),
+                removed_ptrs.len(),
+                remaining_ptrs.as_ptr(),
+                remaining_ptrs.len(),
+                &mut error,
+            )
+        };
+        drop(removed_owned);
+        drop(remaining_owned);
+        let response: Packages = parse_output(output, error)?;
+        Ok(response.packages)
     }
 
     fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize> {

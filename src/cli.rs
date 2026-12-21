@@ -1055,6 +1055,10 @@ pub enum Command {
         #[arg(required = true, num_args = 1.., value_name = "LOCALE")]
         locales: Vec<String>,
 
+        /// Solve and print the transaction without committing
+        #[arg(short = 'D', long)]
+        dry_run: bool,
+
         /// Do not remove corresponding packages
         #[arg(short = 'n', long = "no-packages")]
         no_packages: bool,

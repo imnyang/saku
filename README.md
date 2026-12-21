@@ -226,8 +226,10 @@ Real differences from zypper:
 - `download` writes RPMs to `--directory DIR` (default `.`) rather than zypper's package cache.
   `--all-matches` downloads the best version per matched package and may include dependencies
   selected by the solver.
-- `removelocale` updates the requested locales list but does not remove already installed language
-  packages; `addlocale` installs matching packages unless `--no-packages` is given.
+- `removelocale` removes installed language packages that support the removed locales unless a
+  remaining requested locale still needs them (`--no-packages` only updates the locale list).
+  Like zypper, it works from the installed package set and does not refresh repositories.
+  `addlocale` installs matching packages unless `--no-packages` is given.
 - `source-install` and `removeptf` use libzypp's solver on a best-effort basis. `source-install`
   requires source package metadata from an enabled repository.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp

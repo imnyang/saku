@@ -4796,6 +4796,88 @@ char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
     });
 }
 
+char* saku_locale_removal_packages(saku_ctx* ctx, const char* const* removed,
+                                   size_t removed_count,
+                                   const char* const* remaining,
+                                   size_t remaining_count, char** error_out) {
+    return guarded(error_out, [&]() {
+        ensure_zypp(*ctx);
+        load_system_only(*ctx);
+
+        const auto expand_locale = [](const char* text,
+                                      std::unordered_set<std::string>& out) {
+            if (text == nullptr || *text == '\0') {
+                return;
+            }
+            for (zypp::Locale locale(text); locale; locale = locale.fallback()) {
+                const std::string code = locale.code();
+                if (code.empty()) {
+                    break;
+                }
+                out.insert(code);
+            }
+        };
+
+        std::unordered_set<std::string> current_ids;
+        for (size_t i = 0; i < remaining_count; ++i) {
+            expand_locale(remaining[i], current_ids);
+        }
+        std::unordered_set<std::string> removed_ids;
+        for (size_t i = 0; i < removed_count; ++i) {
+            std::unordered_set<std::string> expanded;
+            expand_locale(removed[i], expanded);
+            for (const auto& code : expanded) {
+                if (current_ids.find(code) == current_ids.end()) {
+                    removed_ids.insert(code);
+                }
+            }
+        }
+        if (removed_ids.empty()) {
+            return std::string("{\"packages\":[]}");
+        }
+
+        std::set<std::string> names;
+        for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
+            if (!solv || !solv.isSystem() || !solv.isKind(zypp::ResKind::package)) {
+                continue;
+            }
+            bool supports_removed = false;
+            bool supports_current = false;
+            try {
+                const zypp::LocaleSet locales = solv.getSupportedLocales();
+                for (const auto& locale : locales) {
+                    const std::string code = locale.code();
+                    if (current_ids.find(code) != current_ids.end()) {
+                        supports_current = true;
+                        break;
+                    }
+                    if (removed_ids.find(code) != removed_ids.end()) {
+                        supports_removed = true;
+                    }
+                }
+            } catch (...) {
+                continue;
+            }
+            if (supports_removed && !supports_current) {
+                names.insert(solv.name());
+            }
+        }
+
+        std::ostringstream out;
+        out << "{\"packages\":[";
+        bool first = true;
+        for (const auto& name : names) {
+            if (!first) {
+                out << ',';
+            }
+            first = false;
+            out << json_escape(name);
+        }
+        out << "]}";
+        return out.str();
+    });
+}
+
 char* saku_cleanlocks(saku_ctx* ctx, int only_duplicates, int only_empty,
                       char** error_out) {
     return guarded(error_out, [&]() {

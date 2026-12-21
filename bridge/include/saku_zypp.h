@@ -261,6 +261,17 @@ char* saku_locale_packages(saku_ctx* ctx,
                            const char* const* locales,
                            size_t locale_count,
                            char** error_out);
+/*
+ * Installed packages supporting a locale in `removed` (including locale
+ * fallbacks) unless they also support a `remaining` locale or one of its
+ * fallbacks. Returns {"packages":[...]}.
+ */
+char* saku_locale_removal_packages(saku_ctx* ctx,
+                                   const char* const* removed,
+                                   size_t removed_count,
+                                   const char* const* remaining,
+                                   size_t remaining_count,
+                                   char** error_out);
 
 /* Remove duplicate and/or empty locks. Returns {"removed":N}. */
 char* saku_cleanlocks(saku_ctx* ctx,

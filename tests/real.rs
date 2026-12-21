@@ -372,6 +372,97 @@ fn real_installed_search_and_batched_info() {
 }
 
 #[test]
+fn real_locales_all_lists_available_locales() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "locales", "-a"]);
+    let locales = value["locales"].as_array().expect("locales array");
+    assert!(
+        !locales.is_empty(),
+        "refreshed repositories must advertise at least one locale"
+    );
+
+    let mut previous: Option<&str> = None;
+    for locale in locales {
+        let code = locale["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("locale code must be a string: {locale}"));
+        assert!(!code.is_empty(), "locale code must not be empty: {locale}");
+        assert!(
+            locale["requested"].is_boolean(),
+            "locale row must carry a requested flag: {locale}"
+        );
+        let packages = locale["packages"].as_array().expect("packages array");
+        assert!(
+            packages.is_empty(),
+            "`locales -a` without -p must not populate packages: {locale}"
+        );
+        if let Some(previous) = previous {
+            assert!(
+                previous < code,
+                "locales must be sorted and unique: {previous} >= {code}"
+            );
+        }
+        previous = Some(code);
+    }
+}
+
+#[test]
+fn real_locales_packages_batched_query() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let value = run_saku(&["--json", "locales", "-p", "en", "en_US"]);
+    let locales = value["locales"].as_array().expect("locales array");
+    let codes: Vec<&str> = locales
+        .iter()
+        .map(|locale| {
+            locale["code"]
+                .as_str()
+                .unwrap_or_else(|| panic!("locale code must be a string: {locale}"))
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        ["en", "en_US"],
+        "must return exactly the requested locale rows: {value}"
+    );
+
+    let mut any_packages = false;
+    for locale in locales {
+        assert!(
+            locale["requested"].is_boolean(),
+            "locale row must carry a requested flag: {locale}"
+        );
+        let packages = locale["packages"].as_array().expect("packages array");
+        any_packages |= !packages.is_empty();
+
+        // The CLI projects the backend's package entries to sorted, unique names.
+        let mut previous: Option<&str> = None;
+        for package in packages {
+            let name = package
+                .as_str()
+                .unwrap_or_else(|| panic!("locale package must be a package name: {package}"));
+            assert!(!name.is_empty(), "package name must not be empty");
+            if let Some(previous) = previous {
+                assert!(
+                    previous < name,
+                    "locale packages must be sorted and unique: {previous} >= {name}"
+                );
+            }
+            previous = Some(name);
+        }
+    }
+    assert!(
+        any_packages,
+        "expected at least one requested locale to list packages: {value}"
+    );
+}
+
+#[test]
 fn real_dup_dry_run_shape() {
     if !real_enabled() {
         return skip_real();

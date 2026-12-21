@@ -950,6 +950,74 @@ struct FastPackageEntry {
 using FastCatalog =
     std::unordered_map<IdentId, FastPackageEntry>;
 
+/// Solvables already returned by a name query, split so the system repo can be
+/// fed to FastPackageEntry before available candidates (see build_catalog).
+struct MatchedSolvables {
+    std::vector<zypp::sat::Solvable> installed;
+    std::vector<zypp::sat::Solvable> available;
+
+    void add(const zypp::sat::Solvable& solv) {
+        if (solv.isSystem()) {
+            installed.push_back(solv);
+        } else {
+            available.push_back(solv);
+        }
+    }
+
+    void append(const MatchedSolvables& other) {
+        installed.insert(installed.end(), other.installed.begin(),
+                         other.installed.end());
+        available.insert(available.end(), other.available.begin(),
+                         other.available.end());
+    }
+
+    bool empty() const { return installed.empty() && available.empty(); }
+};
+
+/// Build the same catalog as build_catalog() from an already known set of
+/// matching solvables. This is only equivalent to filtering by ident when the
+/// query matched an attribute shared by every solvable of an ident (such as
+/// name): then all versions of a matched ident are present in the result and
+/// no full pool scan is needed.
+FastCatalog build_catalog_from_matched(const zypp::ResKind& kind,
+                                       const MatchedSolvables& matched,
+                                       bool need_candidates = true) {
+    FastCatalog catalog;
+    catalog.reserve(matched.installed.size() + matched.available.size());
+    const bool allow_vendor_change =
+        zypp::ZConfig::instance().solver_allowVendorChange();
+
+    for (const auto& solv : matched.installed) {
+        if (!solv || !solv.isKind(kind)) {
+            continue;
+        }
+        const IdentId ident = solv.ident().id();
+        auto [it, inserted] = catalog.try_emplace(ident);
+        FastPackageEntry& entry = it->second;
+        if (inserted) {
+            entry.name = solv.name();
+        }
+        entry.add_installed(solv);
+    }
+    for (const auto& solv : matched.available) {
+        if (!solv || solv.isSystem() || !solv.isKind(kind)) {
+            continue;
+        }
+        const IdentId ident = solv.ident().id();
+        auto [it, inserted] = catalog.try_emplace(ident);
+        FastPackageEntry& entry = it->second;
+        if (inserted) {
+            entry.name = solv.name();
+        }
+        entry.add_available(solv, allow_vendor_change, need_candidates);
+    }
+    for (auto& [ident, entry] : catalog) {
+        (void)ident;
+        entry.finish(allow_vendor_change);
+    }
+    return catalog;
+}
+
 FastCatalog build_catalog(const zypp::ResKind& kind,
                           const std::unordered_set<IdentId>* only_idents = nullptr,
                           bool need_candidates = true) {
@@ -966,12 +1034,15 @@ FastCatalog build_catalog(const zypp::ResKind& kind,
         zypp::sat::Pool::instance().findSystemRepo();
     if (system) {
         for (const auto& solv : system.solvables()) {
-            if (!solv || !solv.isKind(kind)) {
+            if (!solv) {
                 continue;
             }
             const IdentId ident = solv.ident().id();
             if (only_idents != nullptr
                 && only_idents->find(ident) == only_idents->end()) {
+                continue;
+            }
+            if (!solv.isKind(kind)) {
                 continue;
             }
             auto [it, inserted] = catalog.try_emplace(ident);
@@ -984,12 +1055,15 @@ FastCatalog build_catalog(const zypp::ResKind& kind,
     }
 
     for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
-        if (!solv || solv.isSystem() || !solv.isKind(kind)) {
+        if (!solv) {
             continue;
         }
         const IdentId ident = solv.ident().id();
         if (only_idents != nullptr
             && only_idents->find(ident) == only_idents->end()) {
+            continue;
+        }
+        if (solv.isSystem() || !solv.isKind(kind)) {
             continue;
         }
         auto [it, inserted] = catalog.try_emplace(ident);
@@ -1077,29 +1151,43 @@ std::string packages_json_refs(const zypp::ResKind& kind,
 }
 
 bool exact_ident(const zypp::ResKind& kind, const std::string& name,
-                 IdentId& out) {
+                 IdentId& out, MatchedSolvables* matched = nullptr) {
     zypp::PoolQuery query;
     query.addKind(kind);
     query.setMatchExact();
     query.setCaseSensitive(true);
     query.addAttribute(zypp::sat::SolvAttr::name, name);
+    bool found = false;
     for (const auto& solv : query) {
         if (!solv || !solv.isKind(kind)) {
             continue;
         }
-        out = solv.ident().id();
-        return true;
+        const IdentId ident = solv.ident().id();
+        if (!found) {
+            out = ident;
+            found = true;
+        }
+        // Same kind+name implies the same ident, and name queries return all
+        // versions of that ident. Ignore any unexpected other ident, matching
+        // the previous "use the first match's ident" behaviour.
+        if (matched != nullptr && ident == out) {
+            matched->add(solv);
+        }
     }
-    return false;
+    return found;
 }
 
 std::vector<IdentId> unique_idents(const zypp::PoolQuery& query,
-                                   const zypp::ResKind& kind) {
+                                   const zypp::ResKind& kind,
+                                   MatchedSolvables* matched = nullptr) {
     std::vector<IdentId> idents;
     std::unordered_set<IdentId> seen;
     for (const auto& solv : query) {
         if (!solv || !solv.isKind(kind)) {
             continue;
+        }
+        if (matched != nullptr) {
+            matched->add(solv);
         }
         const IdentId ident = solv.ident().id();
         if (seen.insert(ident).second) {
@@ -3922,6 +4010,8 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
                 || needle.find('?') != std::string::npos);
 
         std::unordered_set<IdentId> matched;
+        MatchedSolvables matched_solvables;
+        const bool direct_catalog = file_list == 0 && search_descriptions == 0;
         const auto collect = [&](const zypp::sat::SolvAttr& attr) {
             zypp::PoolQuery pool_query;
             pool_query.addKind(res_kind);
@@ -3940,7 +4030,11 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
             pool_query.addAttribute(attr, needle);
             for (const auto& solv : pool_query) {
                 if (solv && solv.isKind(res_kind)) {
-                    matched.insert(solv.ident().id());
+                    if (direct_catalog) {
+                        matched_solvables.add(solv);
+                    } else {
+                        matched.insert(solv.ident().id());
+                    }
                 }
             }
         };
@@ -3955,11 +4049,16 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
             collect(zypp::sat::SolvAttr::summary);
             collect(zypp::sat::SolvAttr::description);
         }
-        if (matched.empty()) {
+        if (direct_catalog ? matched_solvables.empty() : matched.empty()) {
             return std::string("{\"packages\":[]}");
         }
 
-        FastCatalog catalog = build_catalog(res_kind, &matched, true);
+        // A name query returns every solvable sharing the matching ident, so
+        // the catalog can be assembled without scanning the whole pool.
+        FastCatalog catalog =
+            direct_catalog
+                ? build_catalog_from_matched(res_kind, matched_solvables, true)
+                : build_catalog(res_kind, &matched, true);
         const std::set<std::string>* repos =
             system_only ? nullptr : repo_filter_for(*ctx);
         std::vector<PackageEntry> entries;
@@ -3996,6 +4095,7 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         if (match_substrings != 0) {
             std::unordered_set<IdentId> wanted;
+            MatchedSolvables matched_solvables;
             for (size_t i = 0; i < spec_count; ++i) {
                 const std::string name = specs[i] != nullptr ? specs[i] : "";
                 zypp::PoolQuery query;
@@ -4008,7 +4108,8 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 }
                 query.setCaseSensitive(false);
                 query.addAttribute(zypp::sat::SolvAttr::name, name);
-                std::vector<IdentId> idents = unique_idents(query, res_kind);
+                std::vector<IdentId> idents =
+                    unique_idents(query, res_kind, &matched_solvables);
                 if (idents.empty()) {
                     if (ctx->ignore_unknown) {
                         continue;
@@ -4022,7 +4123,8 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
             if (wanted.empty()) {
                 return std::string("{\"packages\":[]}");
             }
-            FastCatalog catalog = build_catalog(res_kind, &wanted, true);
+            FastCatalog catalog =
+                build_catalog_from_matched(res_kind, matched_solvables, true);
             const std::set<std::string>* repos = repo_filter_for(*ctx);
             std::vector<PackageEntry> entries;
             entries.reserve(catalog.size());
@@ -4051,14 +4153,21 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
         std::vector<std::vector<IdentId>> idents_per_spec;
         idents_per_spec.reserve(spec_count);
         std::unordered_set<IdentId> wanted;
+        MatchedSolvables exact_solvables;
+        bool all_exact = true;
 
         for (size_t i = 0; i < spec_count; ++i) {
             const std::string name = specs[i] != nullptr ? specs[i] : "";
             std::vector<IdentId> idents;
             IdentId exact = 0;
-            if (exact_ident(res_kind, name, exact)) {
+            MatchedSolvables spec_solvables;
+            if (exact_ident(res_kind, name, exact, &spec_solvables)) {
                 idents.push_back(exact);
+                if (all_exact) {
+                    exact_solvables.append(spec_solvables);
+                }
             } else {
+                all_exact = false;
                 idents = provided_idents(res_kind, name);
             }
             if (idents.empty()) {
@@ -4077,7 +4186,12 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
             return std::string("{\"packages\":[]}");
         }
 
-        FastCatalog catalog = build_catalog(res_kind, &wanted, true);
+        // Exact-name queries already yielded every solvable of each matched
+        // ident; only provided capabilities need a full pool scan.
+        FastCatalog catalog =
+            all_exact
+                ? build_catalog_from_matched(res_kind, exact_solvables, true)
+                : build_catalog(res_kind, &wanted, true);
         const std::set<std::string>* repos = repo_filter_for(*ctx);
         std::vector<std::string> entries;
         entries.reserve(names.size());

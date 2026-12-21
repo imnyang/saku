@@ -1,0 +1,464 @@
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+
+use super::helpers::{capitalize, human_bytes, human_signed_bytes};
+use super::printer::Printer;
+use super::table::{display_cols, pad_to_width};
+use crate::backend::{
+    CommitReport, Event, EventSink, KeyTrust, RefreshReport, RepoRefresh, SigningKey,
+};
+use crate::xmlout;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProgressKind {
+    Download,
+    Install,
+    Remove,
+    Refresh,
+}
+
+/// State of a running refresh.
+pub(super) struct RefreshView {
+    started: Instant,
+    pending: Vec<String>,
+    total: usize,
+    alias_width: usize,
+    downloaded: Option<(u64, u64)>,
+}
+
+impl RefreshView {
+    /// What is still being worked on, for the status line.
+    fn message(&self) -> String {
+        const SHOWN: usize = 2;
+        let mut names = self.pending.iter().take(SHOWN).cloned().collect::<Vec<_>>();
+        if self.pending.len() > SHOWN {
+            names.push(format!("+{}", self.pending.len() - SHOWN));
+        }
+        let mut message = names.join(", ");
+        if let Some((received, total)) = self.downloaded
+            && received < total
+        {
+            message.push_str(&format!(
+                " · {} / {}",
+                human_bytes(received),
+                human_bytes(total)
+            ));
+        }
+        message
+    }
+}
+
+#[derive(Serialize)]
+struct RefreshOut<'a> {
+    refresh: &'a RefreshReport,
+}
+
+impl Printer {
+    pub fn commit(&mut self, report: &CommitReport) {
+        let elapsed = self.commit_started.take().map(|start| start.elapsed());
+        self.finish_progress();
+        self.active_downloads.clear();
+
+        if self.xml {
+            self.push_xml(xmlout::commit_summary(report));
+            return;
+        }
+        if self.json || self.quiet {
+            return;
+        }
+        let time = elapsed
+            .map(|duration| format!(" in {:.1}s", duration.as_secs_f64()))
+            .unwrap_or_default();
+        println!(
+            "Committed {} action(s): downloaded {}, installed size {}{}.",
+            report.actions,
+            human_bytes(report.download_bytes),
+            human_signed_bytes(report.install_bytes),
+            time
+        );
+        if report.reboot_required {
+            self.note("Reboot required to complete the update.");
+        }
+    }
+
+    /// Set up the install progress bar before a real zypp commit.
+    pub fn commit_started(&mut self, _total: usize) {
+        if !self.quiet && !self.xml {
+            self.commit_started = Some(Instant::now());
+        }
+        self.active_downloads.clear();
+    }
+
+    fn finish_progress(&mut self) {
+        if let Some(multi) = self.download_multi.take() {
+            let _ = multi.clear();
+            if let Some(bar) = self.progress_bar.take() {
+                multi.remove(&bar);
+                bar.finish_and_clear();
+            }
+            for (_, row) in self.download_rows.drain(..) {
+                multi.remove(&row);
+                row.finish_and_clear();
+            }
+        } else if let Some(bar) = self.progress_bar.take() {
+            bar.finish_and_clear();
+        }
+        self.active_downloads.clear();
+        self.progress_kind = None;
+        self.progress_position = 0;
+    }
+
+    fn add_download_row(&mut self, name: &str) {
+        let Some(multi) = &self.download_multi else {
+            return;
+        };
+        if self.progress_kind != Some(ProgressKind::Download) {
+            return;
+        }
+        let row = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
+        row.set_style(
+            ProgressStyle::with_template("{spinner:.green}   {msg}")
+                .expect("valid progress row template"),
+        );
+        row.set_message(name.to_string());
+        let row = multi.add(row);
+        row.enable_steady_tick(Duration::from_millis(100));
+        self.download_rows.push((name.to_string(), row));
+    }
+
+    fn remove_download_row(&mut self, name: &str) {
+        let Some(index) = self
+            .download_rows
+            .iter()
+            .rposition(|(active, _)| active == name)
+        else {
+            return;
+        };
+        let (_, row) = self.download_rows.remove(index);
+        if let Some(multi) = &self.download_multi {
+            multi.remove(&row);
+        }
+        row.finish_and_clear();
+    }
+
+    /// Summary after a refresh; the repositories were printed as they finished.
+    /// Finish an automatic refresh that ran before a transaction command.
+    /// It never emits a JSON document; failures become warnings and the
+    /// command continues with whatever metadata is cached.
+    pub fn auto_refresh(&mut self, report: &RefreshReport) {
+        self.finish_progress();
+        self.refresh = None;
+        if self.quiet {
+            return;
+        }
+        for repo in &report.repos {
+            if let Some(error) = &repo.error {
+                let error = error.trim().replace('\n', "\n    ");
+                self.note(format!(
+                    "warning: repository '{}' could not be refreshed: {error}; continuing",
+                    repo.alias
+                ));
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, report: &RefreshReport) {
+        self.finish_progress();
+        let elapsed = self.refresh.take().map(|view| view.started.elapsed());
+        if self.xml {
+            self.push_xml(xmlout::refresh_report(report));
+            return;
+        }
+        if self.json {
+            self.emit_json(&RefreshOut { refresh: report });
+            return;
+        }
+        if self.quiet {
+            return;
+        }
+        let count = |matches: fn(&RepoRefresh) -> bool| {
+            report.repos.iter().filter(|repo| matches(repo)).count()
+        };
+        let failed = count(|repo| repo.error.is_some());
+        let updated = count(|repo| repo.updated);
+        let mut parts = Vec::new();
+        for (number, label) in [
+            (updated, "updated"),
+            (report.repos.len() - updated - failed, "up to date"),
+            (failed, "failed"),
+        ] {
+            if number > 0 {
+                parts.push(format!("{number} {label}"));
+            }
+        }
+        let time = elapsed
+            .map(|elapsed| format!(" in {:.1}s", elapsed.as_secs_f64()))
+            .unwrap_or_default();
+        println!("{}{}", parts.join(", "), self.dim(&time));
+    }
+
+    fn refresh_started(&mut self, aliases: &[String]) {
+        self.finish_progress();
+        let view = RefreshView {
+            started: Instant::now(),
+            pending: aliases.to_vec(),
+            total: aliases.len(),
+            alias_width: aliases
+                .iter()
+                .map(|alias| display_cols(alias))
+                .max()
+                .unwrap_or(0),
+            downloaded: None,
+        };
+        if self.color {
+            let bar = ProgressBar::new(view.total as u64);
+            bar.set_style(
+                ProgressStyle::with_template("{spinner:.cyan} {pos}/{len} {wide_msg:.dim}")
+                    .expect("valid progress template"),
+            );
+            bar.set_message(view.message());
+            bar.enable_steady_tick(Duration::from_millis(100));
+            self.progress_bar = Some(bar);
+            self.progress_kind = Some(ProgressKind::Refresh);
+        }
+        self.refresh = Some(view);
+    }
+
+    fn refreshed(&mut self, repo: &RepoRefresh) {
+        let width = match &mut self.refresh {
+            Some(view) => {
+                view.pending.retain(|alias| *alias != repo.alias);
+                view.alias_width
+            }
+            None => 0,
+        };
+        let alias = pad_to_width(&repo.alias, width);
+        let packages = match repo.packages {
+            1 => "1 package".to_string(),
+            count => format!("{count} packages"),
+        };
+        let line = match &repo.error {
+            Some(error) => format!(
+                "{} {alias}  {}\n    {}",
+                self.paint("31", "✗"),
+                self.paint("31", "failed"),
+                error.trim().replace('\n', "\n    ")
+            ),
+            None if repo.updated => format!(
+                "{} {alias}  {}     {}",
+                self.paint("32", "✓"),
+                self.paint("32", "updated"),
+                self.dim(&packages)
+            ),
+            None => format!(
+                "{} {alias}  {}  {}",
+                self.dim("✓"),
+                self.dim("up to date"),
+                self.dim(&packages)
+            ),
+        };
+        match (&self.progress_bar, &self.refresh) {
+            (Some(bar), Some(view)) => {
+                bar.suspend(|| println!("{line}"));
+                bar.set_position((view.total - view.pending.len()) as u64);
+                bar.set_message(view.message());
+            }
+            _ => println!("{line}"),
+        }
+    }
+}
+
+impl EventSink for Printer {
+    fn ask_key_trust(&mut self, key: &SigningKey) -> KeyTrust {
+        self.prompt_key_trust(key)
+    }
+
+    fn emit(&mut self, event: &Event) {
+        if self.json || self.xml || self.quiet {
+            return;
+        }
+
+        // A refresh shows its downloads in its own status line.
+        if let (Some(bar), Some(view)) = (&self.progress_bar, &mut self.refresh) {
+            match event {
+                Event::DownloadProgress {
+                    received, total, ..
+                } => {
+                    view.downloaded = Some((*received, *total));
+                    bar.set_message(view.message());
+                    return;
+                }
+                Event::DownloadFileStarted { .. } | Event::DownloadFileFinished { .. } => return,
+                _ => {}
+            }
+        }
+
+        match event {
+            Event::RefreshStarted { aliases } => self.refresh_started(aliases),
+            Event::Refreshed(repo) => self.refreshed(repo),
+            Event::DownloadFileStarted { name } => {
+                if !self.color {
+                    return;
+                }
+                self.active_downloads.push(name.clone());
+                self.add_download_row(name);
+            }
+            Event::DownloadFileFinished { name } => {
+                if !self.color {
+                    return;
+                }
+                if let Some(index) = self
+                    .active_downloads
+                    .iter()
+                    .rposition(|active| active == name)
+                {
+                    self.active_downloads.remove(index);
+                }
+                self.remove_download_row(name);
+            }
+            Event::DownloadProgress {
+                received, total, ..
+            } => {
+                if !self.color || *total == 0 {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Download) {
+                    self.finish_progress();
+                    let multi = MultiProgress::new();
+                    let bar =
+                        ProgressBar::with_draw_target(Some(*total), ProgressDrawTarget::hidden());
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.green} downloading [{bar:30.green/blue}] \
+                             {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    let bar = multi.add(bar);
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    self.progress_bar = Some(bar);
+                    self.download_multi = Some(multi);
+                    self.progress_kind = Some(ProgressKind::Download);
+                    let names = self.active_downloads.clone();
+                    for name in names {
+                        self.add_download_row(&name);
+                    }
+                }
+                if let Some(bar) = &self.progress_bar {
+                    bar.set_length((*total).max(*received));
+                    let position = (*received).max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            Event::InstallProgress {
+                percent,
+                current,
+                total,
+                name,
+            } => {
+                if !self.color {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Install) {
+                    self.finish_progress();
+                    let bar = ProgressBar::new((*total).max(1) as u64);
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} packages",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    self.progress_bar = Some(bar);
+                    self.progress_kind = Some(ProgressKind::Install);
+                }
+                if let Some(bar) = &self.progress_bar {
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    bar.set_length((*total).max(1) as u64);
+                    let position = if *percent >= 100 {
+                        *current as u64
+                    } else {
+                        current.saturating_sub(1) as u64
+                    };
+                    let position = position.max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            Event::RemoveProgress {
+                percent,
+                current,
+                total,
+                name,
+            } => {
+                if !self.color {
+                    return;
+                }
+                if self.progress_kind != Some(ProgressKind::Remove) {
+                    self.finish_progress();
+                    let bar = ProgressBar::new((*total).max(1) as u64);
+                    bar.set_style(
+                        ProgressStyle::with_template(
+                            "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} packages",
+                        )
+                        .expect("valid progress template")
+                        .progress_chars("=>-"),
+                    );
+                    bar.enable_steady_tick(Duration::from_millis(100));
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    self.progress_bar = Some(bar);
+                    self.progress_kind = Some(ProgressKind::Remove);
+                }
+                if let Some(bar) = &self.progress_bar {
+                    if !name.is_empty() {
+                        bar.set_message(format!(" {name}"));
+                    }
+                    bar.set_length((*total).max(1) as u64);
+                    let position = if *percent >= 100 {
+                        *current as u64
+                    } else {
+                        current.saturating_sub(1) as u64
+                    };
+                    let position = position.max(self.progress_position);
+                    self.progress_position = position;
+                    bar.set_position(position);
+                }
+            }
+            _ => {
+                if self.verbose == 0 {
+                    return;
+                }
+                match event {
+                    Event::Committing {
+                        kind,
+                        name,
+                        version,
+                    } => eprintln!("{} {name} {version}...", capitalize(kind.verb())),
+                    Event::Committed { kind, name } => {
+                        eprintln!("{} {name} done.", capitalize(kind.verb()))
+                    }
+                    Event::RefreshStarted { .. }
+                    | Event::Refreshed(_)
+                    | Event::DownloadFileStarted { .. }
+                    | Event::DownloadFileFinished { .. }
+                    | Event::DownloadProgress { .. }
+                    | Event::InstallProgress { .. }
+                    | Event::RemoveProgress { .. } => {}
+                }
+            }
+        }
+    }
+}

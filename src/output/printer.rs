@@ -1,0 +1,244 @@
+use std::cell::{Cell, RefCell};
+use std::io::{self, BufWriter, IsTerminal, Write};
+use std::time::Instant;
+
+use indicatif::{MultiProgress, ProgressBar};
+use serde::Serialize;
+
+use super::plan::InlinePlanState;
+use super::table::TableStyle;
+use super::transaction::{ProgressKind, RefreshView};
+use crate::error::Result;
+use crate::xmlout;
+
+/// All user-facing output goes through this type.
+///
+/// JSON mode is kept strictly machine-readable: progress and diagnostics go to
+/// stderr, and each command emits exactly one JSON document to stdout.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputOptions {
+    pub quiet: bool,
+    /// `Some(true)` forces colors (like `--color`), `Some(false)` disables
+    /// them (`--no-color`), and `None` auto-detects a terminal.
+    pub color: Option<bool>,
+    pub terse: bool,
+    pub no_abbrev: bool,
+    pub xml: bool,
+    pub table_style: Option<TableStyle>,
+    pub prompt_ids: bool,
+}
+
+pub struct Printer {
+    pub(super) json: bool,
+    pub(super) xml: bool,
+    pub(super) xml_fragments: RefCell<String>,
+    pub(super) xml_finished: Cell<bool>,
+    pub(super) verbose: u8,
+    pub(super) details: bool,
+    pub(super) quiet: bool,
+    pub(super) terse: bool,
+    pub(super) no_abbrev: bool,
+    pub(super) table_style: TableStyle,
+    pub(super) prompt_ids: bool,
+    pub(super) terminal: bool,
+    pub(super) color: bool,
+    pub(super) progress_bar: Option<ProgressBar>,
+    pub(super) progress_kind: Option<ProgressKind>,
+    pub(super) progress_position: u64,
+    pub(super) active_downloads: Vec<String>,
+    pub(super) download_multi: Option<MultiProgress>,
+    pub(super) download_rows: Vec<(String, ProgressBar)>,
+    pub(super) inline_plan: Option<InlinePlanState>,
+    pub(super) commit_started: Option<Instant>,
+    pub(super) refresh: Option<RefreshView>,
+}
+
+impl Printer {
+    pub fn new(json: bool, verbose: u8, details: bool) -> Self {
+        Self::with_options(json, verbose, details, OutputOptions::default())
+    }
+
+    pub fn with_options(json: bool, verbose: u8, details: bool, options: OutputOptions) -> Self {
+        let xml = options.xml;
+        let terminal = !json && !xml && io::stdout().is_terminal();
+        let color = !json
+            && !xml
+            && !options.terse
+            && match options.color {
+                Some(value) => value,
+                None => terminal && std::env::var_os("NO_COLOR").is_none(),
+            };
+        Self {
+            json,
+            xml,
+            xml_fragments: RefCell::new(String::new()),
+            xml_finished: Cell::new(false),
+            verbose,
+            details,
+            quiet: options.quiet,
+            terse: options.terse,
+            no_abbrev: options.no_abbrev || options.terse,
+            table_style: options.table_style.unwrap_or_default(),
+            prompt_ids: options.prompt_ids,
+            terminal,
+            color,
+            progress_bar: None,
+            progress_kind: None,
+            progress_position: 0,
+            active_downloads: Vec::new(),
+            download_multi: None,
+            download_rows: Vec::new(),
+            inline_plan: None,
+            commit_started: None,
+            refresh: None,
+        }
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
+    pub fn json_mode(&self) -> bool {
+        self.json
+    }
+
+    pub fn xml_mode(&self) -> bool {
+        self.xml
+    }
+
+    pub(super) fn push_xml(&self, fragment: String) {
+        if self.xml {
+            self.xml_fragments.borrow_mut().push_str(&fragment);
+        }
+    }
+
+    /// Append a structured XML message (only in XML mode).
+    pub fn xml_message(&self, kind: &str, message: impl AsRef<str>) {
+        if self.xml {
+            self.push_xml(xmlout::message(kind, message.as_ref()));
+        }
+    }
+
+    /// Finish the single `<stream>` XML document on stdout.
+    pub fn finish_xml(&self) {
+        if !self.xml || self.xml_finished.replace(true) {
+            return;
+        }
+        let fragments = self.xml_fragments.borrow();
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let _ = out.write_all(b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<stream>\n");
+        let _ = out.write_all(fragments.as_bytes());
+        let _ = out.write_all(b"</stream>\n");
+        let _ = out.flush();
+    }
+
+    pub fn xml_error(&self, message: &str) {
+        if self.xml {
+            self.push_xml(xmlout::message("error", message));
+        }
+    }
+
+    pub fn xml_repo_export(&self, count: usize, path: &str) {
+        if self.xml {
+            self.push_xml(xmlout::repo_export(count, path));
+        }
+    }
+
+    pub fn xml_download_result(&self, path: &str) {
+        if self.xml {
+            self.push_xml(xmlout::download_result(path));
+        }
+    }
+
+    pub fn xml_patch_check(&self, needed: usize, security: usize) {
+        if self.xml {
+            self.push_xml(xmlout::patch_check(needed, security));
+        }
+    }
+
+    pub fn xml_cleanlocks(&self, removed: usize) {
+        if self.xml {
+            self.push_xml(xmlout::cleanlocks(removed));
+        }
+    }
+
+    pub fn xml_versioncmp(&self, version1: &str, version2: &str, result: &str) {
+        if self.xml {
+            self.push_xml(xmlout::versioncmp(version1, version2, result));
+        }
+    }
+
+    pub fn xml_key_value(&self, tag: &str, value: &str) {
+        if self.xml {
+            self.push_xml(xmlout::key_value(tag, value));
+        }
+    }
+
+    pub fn verbose(&self) -> u8 {
+        self.verbose
+    }
+
+    pub fn emit_json<T: Serialize>(&self, value: &T) {
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        if let Err(err) = serde_json::to_writer_pretty(&mut out, value) {
+            eprintln!("saku: failed to serialize JSON output: {err}");
+            return;
+        }
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+
+    /// Write an already-serialized JSON document returned by the backend.
+    pub fn emit_raw_json(&self, raw: &str) -> Result<()> {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(raw.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    /// Human-readable status line (stderr, so it never pollutes `--json`).
+    pub fn note(&self, message: impl AsRef<str>) {
+        if self.quiet || self.xml {
+            return;
+        }
+        eprintln!("{}", message.as_ref());
+    }
+
+    /// Print a normal human output line to stdout (unless quiet or JSON mode).
+    pub fn line(&self, message: impl AsRef<str>) {
+        if self.json || self.xml || self.quiet {
+            return;
+        }
+        println!("{}", message.as_ref());
+    }
+
+    pub(super) fn paint(&self, code: &str, text: &str) -> String {
+        self.paint_styled(self.color, code, text)
+    }
+
+    pub(super) fn paint_styled(&self, enabled: bool, code: &str, text: &str) -> String {
+        if enabled && self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub(super) fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    pub(super) fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+}
+
+impl Drop for Printer {
+    fn drop(&mut self) {
+        self.finish_xml();
+    }
+}

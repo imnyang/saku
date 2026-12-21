@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use saku::cli::Cli;
 
 fn main() -> ExitCode {
@@ -35,6 +35,40 @@ fn main() -> ExitCode {
         }
     }
 
+    // zypper-style external subcommands: `saku <name>` runs `saku-<name>`
+    // from the subcommand directory or $PATH when `<name>` is not built in.
+    if args.len() >= 2
+        && let Some(first) = args[1].to_str()
+    {
+        if first == "help"
+            && let Some(target) = args.get(2).and_then(|arg| arg.to_str())
+            && !is_builtin_command(target)
+        {
+            match saku::subcommand::find(std::path::Path::new("/"), target) {
+                saku::subcommand::Lookup::Executable(subcommand) => {
+                    return saku::subcommand::show_manual(&subcommand);
+                }
+                saku::subcommand::Lookup::NotExecutable(path) => {
+                    eprintln!("saku: subcommand '{}' is not executable", path.display());
+                    return ExitCode::from(126);
+                }
+                saku::subcommand::Lookup::NotFound => {}
+            }
+        } else if !first.starts_with('-') && first != "?" && !is_builtin_command(first) {
+            match saku::subcommand::find(std::path::Path::new("/"), first) {
+                saku::subcommand::Lookup::Executable(subcommand) => {
+                    let remaining: Vec<_> = args.iter().skip(2).cloned().collect();
+                    return saku::subcommand::execute(&subcommand, &remaining);
+                }
+                saku::subcommand::Lookup::NotExecutable(path) => {
+                    eprintln!("saku: subcommand '{}' is not executable", path.display());
+                    return ExitCode::from(126);
+                }
+                saku::subcommand::Lookup::NotFound => {}
+            }
+        }
+    }
+
     let args = saku::cli::normalize_cli_args(args);
     let cli = Cli::parse_from(args);
 
@@ -42,7 +76,18 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("saku: {err}");
-            ExitCode::FAILURE
+            ExitCode::from(err.exit_code())
         }
     }
+}
+
+fn is_builtin_command(name: &str) -> bool {
+    if matches!(name, "help" | "?" | "subcommand") {
+        return true;
+    }
+    <Cli as CommandFactory>::command()
+        .get_subcommands()
+        .any(|command| {
+            command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
+        })
 }

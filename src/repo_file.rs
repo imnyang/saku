@@ -289,6 +289,7 @@ struct RepoBuilder {
     priority: i32,
     autorefresh: bool,
     keeppackages: bool,
+    content_keywords: Vec<String>,
 }
 
 impl RepoBuilder {
@@ -303,6 +304,7 @@ impl RepoBuilder {
             priority: DEFAULT_PRIORITY,
             autorefresh: false,
             keeppackages: false,
+            content_keywords: Vec::new(),
         }
     }
 
@@ -316,6 +318,13 @@ impl RepoBuilder {
             "autorefresh" => self.autorefresh = parse_bool(value, false),
             "keeppackages" => self.keeppackages = parse_bool(value, false),
             "priority" => self.priority = parse_priority(value),
+            "content" | "keywords" => {
+                self.content_keywords = value
+                    .split(|ch: char| ch.is_whitespace() || ch == ',')
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -332,6 +341,7 @@ impl RepoBuilder {
             autorefresh: self.autorefresh,
             keeppackages: self.keeppackages,
             service: None,
+            content_keywords: self.content_keywords,
         }
     }
 }
@@ -483,6 +493,7 @@ unknown=ignored
             autorefresh: true,
             keeppackages: true,
             service: None,
+            content_keywords: Vec::new(),
         }];
 
         let text = to_ini(&repos);
@@ -527,6 +538,7 @@ unknown=ignored
             autorefresh: false,
             keeppackages: false,
             service: None,
+            content_keywords: Vec::new(),
         }];
         expand_repo_variables(&mut repos, "15.6");
         assert_eq!(repos[0].name, "Raw $releasever");

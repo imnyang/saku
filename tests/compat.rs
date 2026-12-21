@@ -1649,3 +1649,682 @@ fn source_download_reports_source_packages_missing_from_repositories() {
     let _ = std::fs::remove_dir_all(&directory);
     let _ = std::fs::remove_file(&state);
 }
+
+#[test]
+fn global_short_t_and_i_keep_command_local_meanings() {
+    // -t before and after a command without its own -t is global --terse.
+    for args in [
+        &["-t", "repos"][..],
+        &["repos", "-t"][..],
+        &["--terse", "repos"][..],
+    ] {
+        let output = run_saku(args, None);
+        assert!(
+            output.status.success(),
+            "saku {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("repo-oss|Yes|Yes|"), "stdout: {stdout}");
+        assert!(!stdout.contains("Alias"), "stdout: {stdout}");
+    }
+
+    // Commands that own -t (package/service type) keep it.
+    let typed = run_json(&["--json", "packages", "-t", "package"], None);
+    assert!(!typed["packages"].as_array().unwrap().is_empty());
+    let search_type = run_json(&["--json", "search", "-t", "package", "vim"], None);
+    assert!(
+        search_type["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "vim")
+    );
+    // Invalid local -t values are still rejected by the command option.
+    let invalid = run_saku(&["search", "-t", "not-a-kind", "vim"], None);
+    assert!(!invalid.status.success());
+
+    // -i before a command is global --ignore-unknown.
+    let ignored = run_saku(&["-i", "info", "no-such-package"], None);
+    assert!(
+        ignored.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ignored.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ignored.stdout).contains("No matching items found."));
+
+    // After `info` (no local -i), -i is still --ignore-unknown.
+    let ignored_after = run_json(&["--json", "info", "-i", "vim", "no-such-package"], None);
+    let names: Vec<&str> = after_names(&ignored_after);
+    assert_eq!(names, ["vim"]);
+
+    // Commands owning -i keep it for their local meaning.
+    let search_installed = run_json(&["--json", "search", "-i", "htm"], None);
+    assert!(search_installed["packages"].as_array().unwrap().is_empty());
+    let packages_installed = run_json(&["--json", "packages", "-i"], None);
+    assert!(
+        packages_installed["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|package| package["installed_version"].is_string())
+    );
+    // Explicit --ignore-unknown still works alongside command-local -i.
+    let combined = run_json(
+        &[
+            "--json",
+            "--ignore-unknown",
+            "search",
+            "-i",
+            "vim",
+            "nosuch",
+        ],
+        None,
+    );
+    assert!(combined["packages"].is_array());
+
+    // Shell input goes through the same normalization.
+    let shell = run_shell_stdin(&["shell"], "-t repos\nexit\n", None);
+    assert!(shell.status.success());
+    let stdout = String::from_utf8_lossy(&shell.stdout);
+    assert!(stdout.contains("repo-oss|Yes|Yes|"), "stdout: {stdout}");
+}
+
+fn after_names(value: &Value) -> Vec<&str> {
+    value["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|package| package["name"].as_str().expect("package name"))
+        .collect()
+}
+
+#[test]
+fn ignore_unknown_skips_unknown_packages_in_transactions_and_downloads() {
+    let without = run_saku(
+        &[
+            "--json",
+            "install",
+            "htop",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(!without.status.success());
+    assert_eq!(without.status.code(), Some(104));
+
+    for args in [
+        &[
+            "--json",
+            "--ignore-unknown",
+            "install",
+            "htop",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ][..],
+        &[
+            "--json",
+            "install",
+            "htop",
+            "no-such-package",
+            "-i",
+            "--dry-run",
+            "--no-refresh",
+        ][..],
+    ] {
+        let value = run_json(args, None);
+        let actions = value["plan"]["actions"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|action| action["name"] == "htop"),
+            "{args:?}: {value}"
+        );
+        assert!(
+            value["plan"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning.as_str().unwrap().contains("no-such-package")),
+            "{args:?}: {value}"
+        );
+    }
+
+    let downloaded = run_json(
+        &[
+            "--json",
+            "-i",
+            "download",
+            "htop",
+            "no-such-package",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert!(
+        downloaded["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["name"] == "htop")
+    );
+
+    let update = run_json(
+        &[
+            "--json",
+            "--ignore-unknown",
+            "update",
+            "vim",
+            "no-such-package",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(
+        update["plan"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["name"] == "vim")
+    );
+}
+
+#[test]
+fn plus_content_enables_disabled_repositories_by_keyword_or_spec() {
+    let repos = temp_dir("plus-content");
+    std::fs::create_dir_all(&repos).unwrap();
+    std::fs::write(
+        repos.join("repo-oss.repo"),
+        "[repo-oss]\n\
+         name=Main Repository (OSS)\n\
+         baseurl=http://download.opensuse.org/tumbleweed/repo/oss/\n\
+         enabled=0\n\
+         gpgcheck=1\n\
+         autorefresh=1\n\
+         content=debug\n",
+    )
+    .unwrap();
+    let repos_str = repos.to_str().unwrap();
+
+    let without = run_saku_env(
+        &["--json", "search", "htop"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(without.status.success());
+    let value: Value = serde_json::from_slice(&without.stdout).unwrap();
+    assert!(value["packages"].as_array().unwrap().is_empty());
+
+    // Keyword match (repeatable option) enables the disabled repository.
+    let with_keyword = run_saku_env(
+        &[
+            "--json",
+            "--plus-content",
+            "other",
+            "--plus-content",
+            "debug",
+            "search",
+            "htop",
+        ],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(
+        with_keyword.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_keyword.stderr)
+    );
+    let value: Value = serde_json::from_slice(&with_keyword.stdout).unwrap();
+    assert!(
+        value["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "htop")
+    );
+
+    // Exact repository spec match also works, including --repo selection.
+    let with_spec = run_json(
+        &[
+            "--json",
+            "--plus-content",
+            "repo-oss",
+            "--repo",
+            "repo-oss",
+            "packages",
+            "--available",
+        ],
+        None,
+    );
+    assert!(
+        with_spec["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "htop")
+    );
+
+    // Listing shows temporarily enabled repositories and refresh includes them.
+    let listed = run_saku_env(
+        &["--json", "--plus-content", "debug", "repos"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let oss = value["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| repo["alias"] == "repo-oss")
+        .unwrap();
+    assert_eq!(oss["enabled"], true);
+
+    let refreshed = run_saku_env(
+        &["--json", "--plus-content", "debug", "refresh"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(refreshed.status.success());
+    let value: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert!(
+        value["refresh"]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["alias"] == "repo-oss")
+    );
+
+    let _ = std::fs::remove_dir_all(&repos);
+}
+
+#[test]
+fn no_cd_and_no_remote_ignore_repositories_by_url_scheme() {
+    let repos = temp_dir("scheme-filter");
+    std::fs::create_dir_all(&repos).unwrap();
+    std::fs::write(
+        repos.join("schemes.repo"),
+        "[local]\n\
+         name=Local\n\
+         baseurl=file:///var/cache/local-repo/\n\
+         enabled=1\n\
+         autorefresh=0\n\
+         [remote]\n\
+         name=Remote\n\
+         baseurl=http://example.test/repo/\n\
+         enabled=1\n\
+         autorefresh=0\n\
+         [cdrom]\n\
+         name=CD\n\
+         baseurl=cd:///?devices=/dev/sr0\n\
+         enabled=1\n\
+         autorefresh=0\n\
+         [dvdrom]\n\
+         name=DVD\n\
+         baseurl=dvd:///?devices=/dev/sr1\n\
+         enabled=1\n\
+         autorefresh=0\n",
+    )
+    .unwrap();
+    let repos_str = repos.to_str().unwrap();
+    let refresh_aliases = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["--json"];
+        args.extend_from_slice(extra);
+        args.push("refresh");
+        let output = run_saku_env(&args, None, &[("SAKU_REPOS_DIR", repos_str)]);
+        assert!(
+            output.status.success(),
+            "saku {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut aliases: Vec<String> = value["refresh"]["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|repo| repo["alias"].as_str().unwrap().to_string())
+            .collect();
+        aliases.sort();
+        aliases
+    };
+    assert_eq!(refresh_aliases(&[]), ["cdrom", "dvdrom", "local", "remote"]);
+    assert_eq!(refresh_aliases(&["--no-cd"]), ["local", "remote"]);
+    assert_eq!(
+        refresh_aliases(&["--no-remote"]),
+        ["cdrom", "dvdrom", "local"]
+    );
+    assert_eq!(refresh_aliases(&["--no-cd", "--no-remote"]), ["local"]);
+
+    // Repository listing keeps the configured repositories, like zypper.
+    let listed = run_saku_env(
+        &["--json", "--no-cd", "--no-remote", "repos"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(value["repos"].as_array().unwrap().len(), 4);
+
+    // Ignored repositories do not contribute packages to queries.
+    let searched = run_json(&["--json", "--no-remote", "search", "htop"], None);
+    assert!(searched["packages"].as_array().unwrap().is_empty());
+    let installed_only = run_json(&["--json", "--no-remote", "search", "-i", "vim"], None);
+    assert!(
+        installed_only["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|package| package["repo"] == "@System")
+    );
+
+    let _ = std::fs::remove_dir_all(&repos);
+}
+
+#[test]
+fn disable_repositories_and_system_resolvables_match_zypper() {
+    // --disable-repositories keeps installed packages but no repository data.
+    let installed = run_json(
+        &[
+            "--json",
+            "--disable-repositories",
+            "packages",
+            "--installed",
+        ],
+        None,
+    );
+    let packages = installed["packages"].as_array().unwrap();
+    assert!(!packages.is_empty());
+    assert!(packages.iter().all(|package| package["repo"] == "@System"));
+    assert!(packages.iter().any(|package| package["name"] == "vim"));
+
+    let available = run_json(
+        &["--json", "--disable-repositories", "search", "htop"],
+        None,
+    );
+    assert!(available["packages"].as_array().unwrap().is_empty());
+
+    let installed_search = run_json(&["--json", "--disable-repositories", "search", "vim"], None);
+    assert!(
+        installed_search["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|package| package["name"] == "vim" && package["repo"] == "@System")
+    );
+
+    let install = run_saku(
+        &[
+            "--disable-repositories",
+            "install",
+            "htop",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(!install.status.success());
+
+    // The configured repositories are still listed for repository management.
+    let repos = run_json(&["--json", "--disable-repositories", "repos"], None);
+    assert_eq!(repos["repos"].as_array().unwrap().len(), 2);
+
+    // --disable-system-resolvables ignores installed packages.
+    let none = run_json(
+        &[
+            "--json",
+            "--disable-system-resolvables",
+            "packages",
+            "--installed",
+        ],
+        None,
+    );
+    assert!(none["packages"].as_array().unwrap().is_empty());
+    let search_installed = run_json(
+        &[
+            "--json",
+            "--disable-system-resolvables",
+            "search",
+            "-i",
+            "vim",
+        ],
+        None,
+    );
+    assert!(search_installed["packages"].as_array().unwrap().is_empty());
+    let listing = run_json(
+        &["--json", "--disable-system-resolvables", "search", "vim"],
+        None,
+    );
+    let vim = listing["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "vim")
+        .unwrap();
+    assert!(vim["installed_version"].is_null());
+    let licenses = run_json(
+        &["--json", "--disable-system-resolvables", "licenses"],
+        None,
+    );
+    assert!(licenses["packages"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cache_and_services_directory_options_are_observed_by_mock() {
+    let services = temp_dir("servicesd");
+    std::fs::create_dir_all(&services).unwrap();
+    std::fs::write(
+        services.join("demo.service"),
+        "[demo]\n\
+         name = Demo Service\n\
+         url = https://example.test/repoindex.xml\n\
+         type = RIS\n\
+         enabled = 1\n\
+         autorefresh = 1\n\
+         repostoenable = repo-a repo-b\n\
+         repostodisable = repo-c\n",
+    )
+    .unwrap();
+    let services_str = services.to_str().unwrap();
+    let listed = run_saku_env(
+        &["--json", "--servicesd-dir", services_str, "services"],
+        None,
+        &[],
+    );
+    assert!(
+        listed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let value: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let service = &value["services"][0];
+    assert_eq!(service["alias"], "demo");
+    assert_eq!(service["name"], "Demo Service");
+    assert_eq!(service["url"], "https://example.test/repoindex.xml");
+    assert_eq!(service["enabled"], true);
+    assert_eq!(service["autorefresh"], true);
+    assert_eq!(
+        service["repos_to_enable"],
+        serde_json::json!(["repo-a", "repo-b"])
+    );
+    assert_eq!(service["repos_to_disable"], serde_json::json!(["repo-c"]));
+
+    // --pkg-cache-dir receives fabricated package downloads.
+    let pkg_cache = temp_dir("pkg-cache");
+    let state = temp_state("pkg-cache");
+    let pkg_cache_str = pkg_cache.to_str().unwrap();
+    let install = run_saku(
+        &[
+            "--json",
+            "--pkg-cache-dir",
+            pkg_cache_str,
+            "install",
+            "htop",
+            "--download-only",
+            "--yes",
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert!(
+        install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let mut found = false;
+    let mut pending = vec![pkg_cache.clone()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("htop-"))
+            {
+                found = true;
+            }
+        }
+    }
+    assert!(found, "downloaded rpm missing under --pkg-cache-dir");
+
+    let _ = std::fs::remove_dir_all(&pkg_cache);
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_dir_all(&services);
+}
+
+#[test]
+fn subcommand_lists_and_executes_saku_helpers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = temp_dir("subcommand-bin");
+    let execdir = temp_dir("subcommand-exec");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&execdir).unwrap();
+
+    let helper = execdir.join("saku-hello");
+    std::fs::write(&helper, "#!/bin/sh\necho \"hello:$*\"\nexit 7\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A helper on $PATH is listed with its path and is executable.
+    let path_helper = bin.join("saku-pathtool");
+    std::fs::write(&path_helper, "#!/bin/sh\necho \"path:$*\"\n").unwrap();
+    std::fs::set_permissions(&path_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let execdir_str = execdir.to_str().unwrap();
+    let bin_str = bin.to_str().unwrap();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_with_bin = format!("{bin_str}:{base_path}");
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["subcommand"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.contains("Available saku subcommands in"), "{stdout}");
+    assert!(stdout.contains(execdir_str), "{stdout}");
+    assert!(stdout.contains("hello"), "{stdout}");
+    assert!(stdout.contains("pathtool"), "{stdout}");
+    assert!(
+        stdout.contains(&path_helper.display().to_string()),
+        "{stdout}"
+    );
+
+    let json = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "subcommand"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let names: Vec<&str> = value["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"hello"));
+    assert!(names.contains(&"pathtool"));
+
+    // Execution forwards arguments and preserves the helper's exit code.
+    let run = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["hello", "one", "two"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("SAKU_SUBCOMMAND_SEARCH_PATH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello:one two");
+
+    let path_run = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["pathtool", "--flag"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(path_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&path_run.stdout).trim(),
+        "path:--flag"
+    );
+
+    // $PATH lookup can be disabled; execdir helpers still work.
+    let disabled_path = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["subcommand"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("SAKU_SUBCOMMAND_SEARCH_PATH", "0")
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&disabled_path.stdout);
+    assert!(stdout.contains("hello"), "{stdout}");
+    assert!(!stdout.contains("pathtool"), "{stdout}");
+    assert!(stdout.contains("disabled"), "{stdout}");
+
+    // Helpers cannot shadow built-in commands.
+    let shadow = execdir.join("saku-repos");
+    std::fs::write(&shadow, "#!/bin/sh\necho shadowed\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let builtin = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "repos"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("SAKU_SUBCOMMAND_SEARCH_PATH", "0")
+        .output()
+        .unwrap();
+    assert!(builtin.status.success());
+    let value: Value = serde_json::from_slice(&builtin.stdout).unwrap();
+    assert!(value["repos"].is_array());
+
+    // A non-executable helper is reported with shell exit code 126.
+    let broken = execdir.join("saku-broken");
+    std::fs::write(&broken, "#!/bin/sh\necho broken\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let denied = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["broken"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("SAKU_SUBCOMMAND_SEARCH_PATH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(126));
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&execdir);
+}

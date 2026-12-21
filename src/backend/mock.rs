@@ -32,6 +32,11 @@ pub struct MockBackend {
     repo_filter: Mutex<Option<HashSet<String>>>,
     root: PathBuf,
     cache_dir: PathBuf,
+    plus_content_repos: HashSet<String>,
+    disable_repositories: bool,
+    no_cd: bool,
+    no_remote: bool,
+    ignore_unknown: bool,
 }
 
 struct MockState {
@@ -74,10 +79,15 @@ impl MockBackend {
                 autorefresh: true,
                 keeppackages: false,
                 service: None,
+                content_keywords: Vec::new(),
             });
         }
         let state_file = std::env::var_os("SAKU_MOCK_STATE").map(PathBuf::from);
-        let mut services = Vec::new();
+        let mut services = if config.services_dir_explicit || config.root != Path::new("/") {
+            load_services_dir(&config.services_dir)
+        } else {
+            Vec::new()
+        };
         let mut locks = Vec::new();
 
         if let Some(path) = &state_file
@@ -86,18 +96,32 @@ impl MockBackend {
             let data = fs::read_to_string(path)?;
             let persisted: PersistedState = serde_json::from_str(&data)?;
             installed = persisted.installed;
-            services = persisted.services;
+            for service in persisted.services {
+                if let Some(existing) = services
+                    .iter_mut()
+                    .find(|known| known.alias == service.alias)
+                {
+                    *existing = service;
+                } else {
+                    services.push(service);
+                }
+            }
             locks = persisted.locks;
         }
+        if config.disable_system_resolvables {
+            installed = BTreeMap::new();
+        }
 
-        let cache_dir =
-            if std::env::var_os("SAKU_CACHE_DIR").is_some() || config.root != Path::new("/") {
-                config.cache_dir.clone()
-            } else {
-                // The mock backend is used by non-root test/development runs. Keep
-                // its fabricated package downloads out of the system cache.
-                std::env::temp_dir().join(format!("saku-mock-cache-{}", std::process::id()))
-            };
+        let plus_content_repos = resolve_plus_content(&repos, &config.plus_content);
+
+        let cache_dir = if config.cache_dir_explicit || config.root != Path::new("/") {
+            config.cache_dir.clone()
+        } else {
+            // The mock backend is used by non-root test/development runs. Keep
+            // its fabricated package downloads out of the system cache.
+            std::env::temp_dir().join(format!("saku-mock-cache-{}", std::process::id()))
+        };
+        let cache_dir = config.pkg_cache_dir.clone().unwrap_or(cache_dir);
 
         Ok(Self {
             state: Mutex::new(MockState {
@@ -114,6 +138,11 @@ impl MockBackend {
             repo_filter: Mutex::new(None),
             root: config.root.clone(),
             cache_dir,
+            plus_content_repos,
+            disable_repositories: config.disable_repositories,
+            no_cd: config.no_cd,
+            no_remote: config.no_remote,
+            ignore_unknown: config.ignore_unknown,
         })
     }
 
@@ -125,8 +154,73 @@ impl MockBackend {
             .is_none_or(|allowed| allowed.contains(alias))
     }
 
-    fn allowed_repos(&self) -> Option<HashSet<String>> {
-        self.repo_filter.lock().unwrap().clone()
+    fn repo_usable(&self, repo: &Repo) -> bool {
+        if self.no_cd && repo_url_is_cd(&repo.url) {
+            return false;
+        }
+        if self.no_remote && repo_url_is_remote(&repo.url) {
+            return false;
+        }
+        repo.enabled || self.plus_content_repos.contains(&repo.alias)
+    }
+
+    fn active_repo_aliases(&self, state: &MockState) -> HashSet<String> {
+        if self.disable_repositories {
+            return HashSet::new();
+        }
+        let allowed = self.repo_filter.lock().unwrap();
+        state
+            .repos
+            .iter()
+            .filter(|repo| {
+                allowed.as_ref().is_none_or(|set| set.contains(&repo.alias))
+                    && self.repo_usable(repo)
+            })
+            .map(|repo| repo.alias.clone())
+            .collect()
+    }
+
+    fn query_packages(&self, state: &MockState) -> Vec<Package> {
+        let active = self.active_repo_aliases(state);
+        let mut packages: Vec<Package> = state
+            .catalog
+            .iter()
+            .filter(|package| active.contains(&package.repo))
+            .map(|package| view(package, &state.installed))
+            .collect();
+        let has_repo_filter = self.repo_filter.lock().unwrap().is_some();
+        if has_repo_filter && !self.disable_repositories {
+            return packages;
+        }
+        // The system repository is always visible (unless asked to ignore
+        // installed resolvables). Add installed packages that have no visible
+        // repository candidate so installed-only/system queries still work
+        // with --disable-repositories or disabled repositories.
+        for (name, version) in &state.installed {
+            if packages.iter().any(|package| package.name == *name) {
+                continue;
+            }
+            let mut package = state
+                .catalog
+                .iter()
+                .find(|package| package.name == *name)
+                .cloned()
+                .unwrap_or_else(|| {
+                    pkg(
+                        name,
+                        version,
+                        "x86_64",
+                        "@System",
+                        "Installed package",
+                        PackageKind::Package,
+                    )
+                });
+            package.repo = "@System".to_string();
+            package.version = version.clone();
+            package.installed_version = Some(version.clone());
+            packages.push(package);
+        }
+        packages
     }
 
     fn persist(&self, state: &MockState) -> Result<()> {
@@ -159,13 +253,23 @@ impl Backend for MockBackend {
         &self.root
     }
 
+    fn ignore_unknown(&self) -> bool {
+        self.ignore_unknown
+    }
+
     fn repos(&self) -> Result<Vec<Repo>> {
         let state = self.state.lock().unwrap();
         Ok(state
             .repos
             .iter()
             .filter(|repo| self.repo_allowed(&repo.alias))
-            .cloned()
+            .map(|repo| {
+                let mut repo = repo.clone();
+                if self.plus_content_repos.contains(&repo.alias) {
+                    repo.enabled = true;
+                }
+                repo
+            })
             .collect())
     }
 
@@ -208,6 +312,7 @@ impl Backend for MockBackend {
             autorefresh: request.autorefresh,
             keeppackages: request.keeppackages,
             service: None,
+            content_keywords: Vec::new(),
         };
         state.repos.push(repo.clone());
         Ok(repo)
@@ -258,23 +363,29 @@ impl Backend for MockBackend {
         sink: &mut dyn EventSink,
     ) -> Result<RefreshReport> {
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
-        let is_allowed =
-            |repo: &&Repo| allowed.as_ref().is_none_or(|set| set.contains(&repo.alias));
         let selected: Vec<&Repo> = if aliases.is_empty() {
-            state.repos.iter().filter(is_allowed).collect()
-        } else {
-            aliases
+            state
+                .repos
                 .iter()
-                .map(|alias| {
-                    state
-                        .repos
-                        .iter()
-                        .find(|repo| &repo.alias == alias)
-                        .filter(is_allowed)
-                        .ok_or_else(|| Error::RepoNotFound(alias.clone()))
-                })
-                .collect::<Result<_>>()?
+                .filter(|repo| self.repo_allowed(&repo.alias) && self.repo_usable(repo))
+                .collect()
+        } else {
+            let mut selected = Vec::new();
+            for alias in aliases {
+                let repo = state
+                    .repos
+                    .iter()
+                    .find(|repo| &repo.alias == alias)
+                    .filter(|_repo| self.repo_allowed(alias))
+                    .ok_or_else(|| Error::RepoNotFound(alias.clone()))?;
+                if (self.no_cd && repo_url_is_cd(&repo.url))
+                    || (self.no_remote && repo_url_is_remote(&repo.url))
+                {
+                    continue;
+                }
+                selected.push(repo);
+            }
+            selected
         };
 
         sink.emit(&Event::RefreshStarted {
@@ -300,7 +411,24 @@ impl Backend for MockBackend {
     }
 
     fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport> {
-        self.refresh(aliases, false, sink)
+        if self.disable_repositories {
+            return Ok(RefreshReport { repos: Vec::new() });
+        }
+        let state = self.state.lock().unwrap();
+        let selected: Vec<String> = aliases
+            .iter()
+            .filter(|alias| {
+                state.repos.iter().any(|repo| {
+                    &repo.alias == *alias && self.repo_allowed(alias) && self.repo_usable(repo)
+                })
+            })
+            .cloned()
+            .collect();
+        drop(state);
+        if selected.is_empty() {
+            return Ok(RefreshReport { repos: Vec::new() });
+        }
+        self.refresh(&selected, false, sink)
     }
 
     fn search(
@@ -313,17 +441,10 @@ impl Backend for MockBackend {
             return Ok(Vec::new());
         }
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
-        let mut results: Vec<Package> = state
-            .catalog
-            .iter()
+        let mut results: Vec<Package> = self
+            .query_packages(&state)
+            .into_iter()
             .filter(|package| {
-                if !allowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&package.repo))
-                {
-                    return false;
-                }
                 let primary = if options.file_list {
                     package_file_matches(package, query, options)
                 } else {
@@ -343,7 +464,6 @@ impl Backend for MockBackend {
                             options.case_sensitive,
                         ))
             })
-            .map(|package| view(package, &state.installed))
             .filter(|package| !options.installed_only || package.is_installed())
             .collect();
         results.sort_by(|a, b| a.name.cmp(&b.name));
@@ -357,33 +477,33 @@ impl Backend for MockBackend {
         match_substrings: bool,
     ) -> Result<Vec<Package>> {
         if kind != PackageKind::Package && !specs.is_empty() {
+            if self.ignore_unknown {
+                return Ok(Vec::new());
+            }
             return Err(Error::PackageNotFound(specs[0].clone()));
         }
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
+        let packages = self.query_packages(&state);
         let mut results = Vec::new();
         for spec in specs {
-            let mut matched: Vec<&Package> = state
-                .catalog
+            let mut matched: Vec<&Package> = packages
                 .iter()
                 .filter(|package| {
-                    allowed
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&package.repo))
-                        && if match_substrings {
-                            package.name.to_lowercase().contains(&spec.to_lowercase())
-                        } else {
-                            package.name == *spec
-                        }
+                    if match_substrings {
+                        package.name.to_lowercase().contains(&spec.to_lowercase())
+                    } else {
+                        package.name == *spec
+                    }
                 })
                 .collect();
             if matched.is_empty() {
+                if self.ignore_unknown {
+                    continue;
+                }
                 return Err(Error::PackageNotFound(spec.clone()));
             }
             matched.sort_by(|a, b| a.name.cmp(&b.name));
-            for package in matched {
-                results.push(view(package, &state.installed));
-            }
+            results.extend(matched.into_iter().cloned());
         }
         Ok(results)
     }
@@ -393,7 +513,7 @@ impl Backend for MockBackend {
             return Ok(Vec::new());
         }
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
+        let packages = self.query_packages(&state);
         let mut results = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for capability in capabilities {
@@ -401,16 +521,9 @@ impl Backend for MockBackend {
             if capability.is_empty() {
                 continue;
             }
-            for package in state
-                .catalog
+            for package in packages
                 .iter()
-                .filter(|package| {
-                    allowed
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&package.repo))
-                        && provides_package(package, capability)
-                })
-                .map(|package| view(package, &state.installed))
+                .filter(|package| provides_package(package, capability))
             {
                 if seen.insert((
                     package.name.clone(),
@@ -418,7 +531,7 @@ impl Backend for MockBackend {
                     package.arch.clone(),
                     package.repo.clone(),
                 )) {
-                    results.push(package);
+                    results.push(package.clone());
                 }
             }
         }
@@ -431,16 +544,9 @@ impl Backend for MockBackend {
             return Ok(Vec::new());
         }
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
-        let mut packages: Vec<Package> = state
-            .catalog
-            .iter()
-            .filter(|package| {
-                allowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&package.repo))
-            })
-            .map(|package| view(package, &state.installed))
+        let mut packages: Vec<Package> = self
+            .query_packages(&state)
+            .into_iter()
             .filter(|package| {
                 if filter.installed_only && !package.is_installed() {
                     return false;
@@ -460,11 +566,11 @@ impl Backend for MockBackend {
 
     fn patches(&self) -> Result<Vec<Patch>> {
         let state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
+        let active = self.active_repo_aliases(&state);
         let mut patches: Vec<Patch> = state
             .patches
             .iter()
-            .filter(|patch| allowed.as_ref().is_none_or(|set| set.contains(&patch.repo)))
+            .filter(|patch| active.contains(&patch.repo))
             .map(|patch| {
                 let installed_version = state.installed.get(&patch.name);
                 let installed = installed_version.is_some();
@@ -500,12 +606,8 @@ impl Backend for MockBackend {
             ));
         }
         let mut state = self.state.lock().unwrap();
-        let allowed = self.allowed_repos();
-        let active = |package: &Package| {
-            allowed
-                .as_ref()
-                .is_none_or(|set| set.contains(&package.repo))
-        };
+        let active_aliases = self.active_repo_aliases(&state);
+        let active = |package: &Package| active_aliases.contains(&package.repo);
         let from_match = |package: &Package| {
             request.from_repos.is_empty() || request.from_repos.contains(&package.repo)
         };
@@ -535,6 +637,10 @@ impl Backend for MockBackend {
                             providers.into_iter().next()
                         });
                     let Some(entry) = entry else {
+                        if self.ignore_unknown {
+                            warnings.push(format!("package '{spec}' not found"));
+                            continue;
+                        }
                         return Err(Error::PackageNotFound(spec.clone()));
                     };
                     let installed = state.installed.get(&entry.name).cloned();
@@ -586,7 +692,7 @@ impl Backend for MockBackend {
                         .patches
                         .iter()
                         .filter(|patch| {
-                            active_repo(&allowed, &patch.repo)
+                            active_aliases.contains(&patch.repo)
                                 && from_match_repo(&request.from_repos, &patch.repo)
                                 && patch.category != "optional"
                                 && state
@@ -597,20 +703,19 @@ impl Backend for MockBackend {
                         .cloned()
                         .collect()
                 } else {
-                    request
-                        .specs
-                        .iter()
-                        .map(|spec| {
-                            state
-                                .patches
-                                .iter()
-                                .find(|patch| {
-                                    patch.name == *spec && active_repo(&allowed, &patch.repo)
-                                })
-                                .cloned()
-                                .ok_or_else(|| Error::PackageNotFound(spec.clone()))
-                        })
-                        .collect::<Result<_>>()?
+                    let mut wanted = Vec::new();
+                    for spec in &request.specs {
+                        match state.patches.iter().find(|patch| {
+                            patch.name == *spec && active_aliases.contains(&patch.repo)
+                        }) {
+                            Some(patch) => wanted.push(patch.clone()),
+                            None if self.ignore_unknown => {
+                                warnings.push(format!("patch '{spec}' not found"));
+                            }
+                            None => return Err(Error::PackageNotFound(spec.clone())),
+                        }
+                    }
+                    wanted
                 };
 
                 for patch in wanted {
@@ -632,15 +737,17 @@ impl Backend for MockBackend {
                 let candidates: Vec<String> = if request.specs.is_empty() {
                     state.installed.keys().cloned().collect()
                 } else {
-                    request
-                        .specs
-                        .iter()
-                        .map(|spec| {
-                            resolve_installed(&state.installed, spec)
-                                .map(str::to_string)
-                                .ok_or_else(|| Error::PackageNotFound(spec.clone()))
-                        })
-                        .collect::<Result<_>>()?
+                    let mut candidates = Vec::new();
+                    for spec in &request.specs {
+                        match resolve_installed(&state.installed, spec) {
+                            Some(name) => candidates.push(name.to_string()),
+                            None if self.ignore_unknown => {
+                                warnings.push(format!("package '{spec}' is not installed"));
+                            }
+                            None => return Err(Error::PackageNotFound(spec.clone())),
+                        }
+                    }
+                    candidates
                 };
 
                 for name in candidates {
@@ -667,7 +774,11 @@ impl Backend for MockBackend {
 
             PlanActionGroup::SourceInstall => {
                 let spec = request.specs.first().cloned().unwrap_or_default();
-                return Err(Error::Backend(format!("source package not found: {spec}")));
+                if self.ignore_unknown {
+                    warnings.push(format!("source package not found: {spec}"));
+                } else {
+                    return Err(Error::Backend(format!("source package not found: {spec}")));
+                }
             }
         }
 
@@ -1145,14 +1256,12 @@ impl Backend for MockBackend {
     }
 
     fn download_source_package(&self, package: &SourcePackage, destination: &Path) -> Result<()> {
-        let allowed = self.allowed_repos();
         let state = self.state.lock().unwrap();
-        let available = state.catalog.iter().any(|candidate| {
-            candidate.name == package.name
-                && allowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&candidate.repo))
-        });
+        let active = self.active_repo_aliases(&state);
+        let available = state
+            .catalog
+            .iter()
+            .any(|candidate| candidate.name == package.name && active.contains(&candidate.repo));
         if !available {
             return Err(Error::Backend(format!(
                 "Source package '{}' is not provided by any repository.",
@@ -1192,8 +1301,173 @@ fn mock_license(name: &str) -> &'static str {
     }
 }
 
-fn active_repo(allowed: &Option<HashSet<String>>, repo: &str) -> bool {
-    allowed.as_ref().is_none_or(|set| set.contains(repo))
+fn repo_scheme(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let end = trimmed.find(':')?;
+    if end == 0 {
+        return None;
+    }
+    let scheme = &trimmed[..end];
+    if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+fn repo_url_is_cd(url: &str) -> bool {
+    matches!(repo_scheme(url).as_deref(), Some("cd" | "dvd"))
+}
+
+/// Local schemes as defined by libzypp's `Url::schemeIsLocal`; URLs without a
+/// scheme are treated as local paths.
+fn repo_url_is_remote(url: &str) -> bool {
+    match repo_scheme(url) {
+        None => false,
+        Some(scheme) => !matches!(
+            scheme.as_str(),
+            "cd" | "dvd" | "dir" | "hd" | "iso" | "file"
+        ),
+    }
+}
+
+fn repo_keywords(repo: &Repo) -> HashSet<String> {
+    let mut keywords: HashSet<String> = repo.content_keywords.iter().cloned().collect();
+    for word in repo
+        .alias
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .chain(repo.name.split(|ch: char| !ch.is_ascii_alphanumeric()))
+    {
+        if !word.is_empty() {
+            keywords.insert(word.to_string());
+        }
+    }
+    keywords
+}
+
+fn repo_matches_spec(repo: &Repo, number: usize, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if spec == repo.alias || spec == repo.name {
+        return true;
+    }
+    let number_spec = spec.strip_prefix('#').unwrap_or(spec);
+    if number_spec
+        .parse::<usize>()
+        .is_ok_and(|value| value == number)
+    {
+        return true;
+    }
+    !repo.url.is_empty() && spec.trim_end_matches('/') == repo.url.trim_end_matches('/')
+}
+
+fn resolve_plus_content(repos: &[Repo], specs: &[String]) -> HashSet<String> {
+    let mut enabled = HashSet::new();
+    for spec in specs {
+        let mut exact = false;
+        for (index, repo) in repos.iter().enumerate() {
+            if repo_matches_spec(repo, index + 1, spec) {
+                enabled.insert(repo.alias.clone());
+                exact = true;
+            }
+        }
+        if exact {
+            continue;
+        }
+        for repo in repos {
+            if repo_keywords(repo).contains(spec.trim()) {
+                enabled.insert(repo.alias.clone());
+            }
+        }
+    }
+    enabled
+}
+
+fn parse_service_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn split_service_list(value: &str) -> Vec<String> {
+    value
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn load_services_dir(dir: &Path) -> Vec<Service> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("service"))
+        .collect();
+    paths.sort();
+    let mut services = Vec::new();
+    for path in paths {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut alias = String::new();
+        let mut name = None;
+        let mut url = String::new();
+        let mut service_type = "RIS".to_string();
+        let mut enabled = true;
+        let mut autorefresh = false;
+        let mut repos_to_enable = Vec::new();
+        let mut repos_to_disable = Vec::new();
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some(section) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                alias = section.trim().to_string();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "name" => name = Some(value.trim().to_string()),
+                "url" | "baseurl" => url = value.trim().to_string(),
+                "type" => service_type = value.trim().to_string(),
+                "enabled" => enabled = parse_service_bool(value, true),
+                "autorefresh" => autorefresh = parse_service_bool(value, false),
+                "repostoenable" => repos_to_enable = split_service_list(value),
+                "repostodisable" => repos_to_disable = split_service_list(value),
+                _ => {}
+            }
+        }
+        if alias.is_empty() || url.is_empty() {
+            continue;
+        }
+        services.push(Service {
+            alias: alias.clone(),
+            name: name.unwrap_or(alias),
+            url,
+            enabled,
+            autorefresh,
+            service_type,
+            repos_to_enable,
+            repos_to_disable,
+        });
+    }
+    services
 }
 
 fn from_match_repo(from_repos: &[String], repo: &str) -> bool {
@@ -1465,6 +1739,7 @@ fn repo(alias: &str, name: &str, url: &str) -> Repo {
         autorefresh: true,
         keeppackages: false,
         service: None,
+        content_keywords: Vec::new(),
     }
 }
 

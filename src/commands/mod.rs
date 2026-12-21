@@ -205,9 +205,19 @@ fn show_info(
 ) -> Result<()> {
     if let Some(raw) = backend.info_json(specs, kind, match_substrings)? {
         out.package_details_json(&raw)?;
+        if backend.ignore_unknown() {
+            let value: serde_json::Value = serde_json::from_str(&raw)?;
+            if value["packages"].as_array().is_some_and(Vec::is_empty) {
+                out.line("No matching items found.");
+            }
+        }
         return Ok(());
     }
     let packages = backend.info(specs, kind, match_substrings)?;
+    if packages.is_empty() && backend.ignore_unknown() {
+        out.line("No matching items found.");
+        return Ok(());
+    }
     out.package_details(&packages);
     Ok(())
 }
@@ -263,6 +273,9 @@ fn expand_download_matches(
             .filter(|package| from_repos.is_empty() || from_repos.contains(&package.repo))
             .collect();
         if matches.is_empty() {
+            if backend.ignore_unknown() {
+                continue;
+            }
             return Err(Error::PackageNotFound(spec.clone()));
         }
         for package in matches {
@@ -1969,7 +1982,10 @@ pub fn dispatch(
             }
         }
 
-        Command::SelfUpdate { .. } | Command::Completions { .. } | Command::Man => {
+        Command::SelfUpdate { .. }
+        | Command::Completions { .. }
+        | Command::Man
+        | Command::Subcommand => {
             unreachable!("handled before backend creation")
         }
     }

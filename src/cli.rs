@@ -46,6 +46,22 @@ pub struct Cli {
     #[arg(short = 'C', long = "cache-dir", value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
+    /// Use an alternative raw metadata cache directory
+    #[arg(long = "raw-cache-dir", global = true, value_name = "DIR")]
+    pub raw_cache_dir: Option<PathBuf>,
+
+    /// Use an alternative solv cache directory
+    #[arg(long = "solv-cache-dir", global = true, value_name = "DIR")]
+    pub solv_cache_dir: Option<PathBuf>,
+
+    /// Use an alternative package cache directory
+    #[arg(long = "pkg-cache-dir", global = true, value_name = "DIR")]
+    pub pkg_cache_dir: Option<PathBuf>,
+
+    /// Use an alternative services definition directory
+    #[arg(long = "servicesd-dir", global = true, value_name = "DIR")]
+    pub servicesd_dir: Option<PathBuf>,
+
     /// Do not ask anything; use default answers automatically
     #[arg(short = 'n', long = "non-interactive")]
     pub non_interactive: bool,
@@ -70,9 +86,13 @@ pub struct Cli {
     #[arg(short = 'A', long = "no-abbrev", global = true)]
     pub no_abbrev: bool,
 
-    /// Terse output for machine consumption
+    /// Terse output for machine consumption (also -t where the command has no -t option)
     #[arg(long, global = true)]
     pub terse: bool,
+
+    /// Ignore unknown packages (also -i where the command has no -i option)
+    #[arg(long = "ignore-unknown", global = true)]
+    pub ignore_unknown: bool,
 
     /// Emit machine-readable JSON
     #[arg(long, global = true, conflicts_with = "xmlout")]
@@ -111,6 +131,26 @@ pub struct Cli {
     #[arg(long = "plus-repo", global = true, value_name = "URI")]
     pub plus_repo: Vec<String>,
 
+    /// Additionally use disabled repositories providing a content keyword (repeatable)
+    #[arg(long = "plus-content", global = true, value_name = "TAG")]
+    pub plus_content: Vec<String>,
+
+    /// Do not read metadata from repositories
+    #[arg(long = "disable-repositories", global = true)]
+    pub disable_repositories: bool,
+
+    /// Ignore CD/DVD repositories
+    #[arg(long = "no-cd", global = true)]
+    pub no_cd: bool,
+
+    /// Ignore remote repositories
+    #[arg(long = "no-remote", global = true)]
+    pub no_remote: bool,
+
+    /// Do not read installed packages
+    #[arg(long = "disable-system-resolvables", global = true)]
+    pub disable_system_resolvables: bool,
+
     /// Do not refresh repositories automatically before install, update or dup
     #[arg(long = "no-refresh", global = true)]
     pub no_refresh: bool,
@@ -145,6 +185,10 @@ pub struct Cli {
 ///   define their own `-p` option
 /// - global `-s` is translated to `--table-style`, except for subcommands that
 ///   define their own `-s` option (`info` and `ps`)
+/// - global `-t` is translated to `--terse`, except for subcommands that
+///   define their own `-t` option (package type, service type/remote, ...)
+/// - global `-i` is translated to `--ignore-unknown`, except for subcommands
+///   that define their own `-i` option (installed-only, ...)
 /// - `search -x` is translated to `--match-exact` so the global `-x`/`--xmlout`
 ///   short can be defined without a clap conflict
 pub fn normalize_cli_args<I>(args: I) -> Vec<OsString>
@@ -152,22 +196,32 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let command = <Cli as CommandFactory>::command();
-    let mut local_p_commands = HashSet::new();
-    for subcommand in command.get_subcommands() {
-        let has_local_p = subcommand
-            .get_arguments()
-            .any(|arg| arg.get_short() == Some('p'));
-        if has_local_p {
-            local_p_commands.insert(subcommand.get_name().to_string());
-            for alias in subcommand.get_all_aliases() {
-                local_p_commands.insert(alias.to_string());
+    let owners = |short: char| -> HashSet<String> {
+        let mut commands = HashSet::new();
+        for subcommand in command.get_subcommands() {
+            let owns = subcommand
+                .get_arguments()
+                .any(|arg| arg.get_short() == Some(short));
+            if owns {
+                commands.insert(subcommand.get_name().to_string());
+                for alias in subcommand.get_all_aliases() {
+                    commands.insert(alias.to_string());
+                }
             }
         }
-    }
+        commands
+    };
+    let local_p_commands = owners('p');
+    let local_s_commands = owners('s');
+    let local_t_commands = owners('t');
+    let local_i_commands = owners('i');
 
     let mut normalized = Vec::new();
-    let mut local_p_command: Option<bool> = None;
-    let mut local_s_command = false;
+    let mut command_seen = false;
+    let mut local_p = false;
+    let mut local_s = false;
+    let mut local_t = false;
+    let mut local_i = false;
     let mut in_search = false;
     let mut skip_value = false;
     let mut end_options = false;
@@ -196,51 +250,58 @@ where
             continue;
         }
 
-        let local_p = match local_p_command {
-            None => {
-                if text == "-p" {
-                    normalized.push("--plus-repo".into());
+        if !command_seen {
+            if text == "-p" {
+                normalized.push("--plus-repo".into());
+                skip_value = true;
+                continue;
+            }
+            if text == "-s" {
+                normalized.push("--table-style".into());
+                skip_value = true;
+                continue;
+            }
+            if text == "-t" {
+                normalized.push("--terse".into());
+                continue;
+            }
+            if text == "-i" {
+                normalized.push("--ignore-unknown".into());
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("-p")
+                && !text.starts_with("--")
+                && !rest.is_empty()
+            {
+                let value = rest.strip_prefix('=').unwrap_or(rest);
+                normalized.push(format!("--plus-repo={value}").into());
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("-s")
+                && !text.starts_with("--")
+                && !rest.starts_with('-')
+                && !rest.is_empty()
+            {
+                let value = rest.strip_prefix('=').unwrap_or(rest);
+                normalized.push(format!("--table-style={value}").into());
+                continue;
+            }
+            if text.starts_with('-') {
+                if takes_global_value(text) {
                     skip_value = true;
-                    continue;
                 }
-                if text == "-s" {
-                    normalized.push("--table-style".into());
-                    skip_value = true;
-                    continue;
-                }
-                if let Some(rest) = text.strip_prefix("-p")
-                    && !text.starts_with("--")
-                    && !rest.is_empty()
-                {
-                    let value = rest.strip_prefix('=').unwrap_or(rest);
-                    normalized.push(format!("--plus-repo={value}").into());
-                    continue;
-                }
-                if let Some(rest) = text.strip_prefix("-s")
-                    && !text.starts_with("--")
-                    && !rest.starts_with('-')
-                    && !rest.is_empty()
-                {
-                    let value = rest.strip_prefix('=').unwrap_or(rest);
-                    normalized.push(format!("--table-style={value}").into());
-                    continue;
-                }
-                if text.starts_with('-') {
-                    if takes_global_value(text) {
-                        skip_value = true;
-                    }
-                    normalized.push(arg);
-                    continue;
-                }
-                let local = local_p_commands.contains(text);
-                local_s_command = matches!(text, "info" | "if" | "show" | "ps");
-                in_search = matches!(text, "search" | "se");
-                local_p_command = Some(local);
                 normalized.push(arg);
                 continue;
             }
-            Some(local) => local,
-        };
+            local_p = local_p_commands.contains(text);
+            local_s = local_s_commands.contains(text);
+            local_t = local_t_commands.contains(text);
+            local_i = local_i_commands.contains(text);
+            in_search = matches!(text, "search" | "se");
+            command_seen = true;
+            normalized.push(arg);
+            continue;
+        }
 
         if !local_p {
             if text == "-p" {
@@ -257,7 +318,7 @@ where
                 continue;
             }
         }
-        if !local_s_command {
+        if !local_s {
             if text == "-s" {
                 normalized.push("--table-style".into());
                 skip_value = true;
@@ -273,13 +334,16 @@ where
                 continue;
             }
         }
-        if in_search && text == "-x" {
-            normalized.push("--match-exact".into());
+        if !local_t && text == "-t" {
+            normalized.push("--terse".into());
             continue;
         }
-        if in_search && matches!(text, "-t" | "--type") {
-            normalized.push(arg);
-            skip_value = true;
+        if !local_i && text == "-i" {
+            normalized.push("--ignore-unknown".into());
+            continue;
+        }
+        if in_search && text == "-x" {
+            normalized.push("--match-exact".into());
             continue;
         }
         normalized.push(arg);
@@ -299,11 +363,16 @@ fn takes_global_value(option: &str) -> bool {
             | "--reposd-dir"
             | "-C"
             | "--cache-dir"
+            | "--raw-cache-dir"
+            | "--solv-cache-dir"
+            | "--pkg-cache-dir"
+            | "--servicesd-dir"
             | "--userdata"
             | "-r"
             | "--repo"
             | "--releasever"
             | "--plus-repo"
+            | "--plus-content"
             | "--table-style"
     )
 }
@@ -1453,4 +1522,7 @@ pub enum Command {
 
     /// Generate a man page
     Man,
+
+    /// List available subcommands
+    Subcommand,
 }

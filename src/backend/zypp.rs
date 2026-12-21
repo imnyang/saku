@@ -37,17 +37,35 @@ type ProblemCallback =
 type KeyCallback =
     Option<unsafe extern "C" fn(json: *const c_char, userdata: *mut c_void) -> c_int>;
 
+#[repr(C)]
+struct SakuOptions {
+    releasever: *const c_char,
+    plus_repos: *const *const c_char,
+    plus_repo_count: usize,
+    plus_content: *const *const c_char,
+    plus_content_count: usize,
+    gpg_auto_import_keys: c_int,
+    no_gpg_checks: c_int,
+    disable_repositories: c_int,
+    no_cd: c_int,
+    no_remote: c_int,
+    disable_system_resolvables: c_int,
+    ignore_unknown: c_int,
+    repos_dir: *const c_char,
+    services_dir: *const c_char,
+    cache_dir: *const c_char,
+    raw_cache_dir: *const c_char,
+    solv_cache_dir: *const c_char,
+    pkg_cache_dir: *const c_char,
+}
+
 // Keep this block in sync with bridge/include/saku_zypp.h.
 unsafe extern "C" {
     fn saku_bridge_version() -> *const c_char;
 
     fn saku_open(
         root: *const c_char,
-        releasever: *const c_char,
-        plus_repos: *const *const c_char,
-        plus_repo_count: usize,
-        gpg_auto_import_keys: c_int,
-        no_gpg_checks: c_int,
+        options: *const SakuOptions,
         error_out: *mut *mut c_char,
     ) -> *mut SakuCtx;
     fn saku_close(ctx: *mut SakuCtx);
@@ -119,6 +137,7 @@ unsafe extern "C" {
     fn saku_build_cache(
         root: *const c_char,
         alias: *const c_char,
+        options: *const SakuOptions,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
 
@@ -295,6 +314,135 @@ unsafe extern "C" {
     fn saku_string_free(value: *mut c_char);
 }
 
+const BUILD_CACHE_REPOS_DIR: &str = "SAKU_BUILD_CACHE_REPOS_DIR";
+const BUILD_CACHE_SERVICES_DIR: &str = "SAKU_BUILD_CACHE_SERVICES_DIR";
+const BUILD_CACHE_CACHE_DIR: &str = "SAKU_BUILD_CACHE_CACHE_DIR";
+const BUILD_CACHE_RAW_CACHE_DIR: &str = "SAKU_BUILD_CACHE_RAW_CACHE_DIR";
+const BUILD_CACHE_SOLV_CACHE_DIR: &str = "SAKU_BUILD_CACHE_SOLV_CACHE_DIR";
+const BUILD_CACHE_PKG_CACHE_DIR: &str = "SAKU_BUILD_CACHE_PKG_CACHE_DIR";
+
+struct SakuOptionsOwned {
+    releasever: Option<CString>,
+    plus_repos: Vec<CString>,
+    plus_content: Vec<CString>,
+    gpg_auto_import_keys: bool,
+    no_gpg_checks: bool,
+    disable_repositories: bool,
+    no_cd: bool,
+    no_remote: bool,
+    disable_system_resolvables: bool,
+    ignore_unknown: bool,
+    repos_dir: Option<CString>,
+    services_dir: Option<CString>,
+    cache_dir: Option<CString>,
+    raw_cache_dir: Option<CString>,
+    solv_cache_dir: Option<CString>,
+    pkg_cache_dir: Option<CString>,
+}
+
+fn optional_path_cstring(path: Option<&Path>) -> Result<Option<CString>> {
+    path.map(|path| cstring(&path.to_string_lossy()))
+        .transpose()
+}
+
+fn path_from_env(name: &str) -> Result<Option<CString>> {
+    match std::env::var_os(name) {
+        Some(value) if !value.is_empty() => cstring(&value.to_string_lossy()).map(Some),
+        _ => Ok(None),
+    }
+}
+
+impl SakuOptionsOwned {
+    fn from_config(config: &Config) -> Result<Self> {
+        let plus_repos = config
+            .plus_repos
+            .iter()
+            .map(|value| cstring(value))
+            .collect::<Result<Vec<_>>>()?;
+        let plus_content = config
+            .plus_content
+            .iter()
+            .map(|value| cstring(value))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            releasever: config.releasever.as_deref().map(cstring).transpose()?,
+            plus_repos,
+            plus_content,
+            gpg_auto_import_keys: config.gpg_auto_import_keys,
+            no_gpg_checks: config.no_gpg_checks,
+            disable_repositories: config.disable_repositories,
+            no_cd: config.no_cd,
+            no_remote: config.no_remote,
+            disable_system_resolvables: config.disable_system_resolvables,
+            ignore_unknown: config.ignore_unknown,
+            repos_dir: optional_path_cstring(Some(&config.repos_dir))?,
+            services_dir: optional_path_cstring(Some(&config.services_dir))?,
+            cache_dir: if config.cache_dir_explicit {
+                optional_path_cstring(Some(&config.cache_dir))?
+            } else {
+                None
+            },
+            raw_cache_dir: optional_path_cstring(config.raw_cache_dir.as_deref())?,
+            solv_cache_dir: optional_path_cstring(config.solv_cache_dir.as_deref())?,
+            pkg_cache_dir: optional_path_cstring(config.pkg_cache_dir.as_deref())?,
+        })
+    }
+
+    fn from_build_cache_env() -> Result<Self> {
+        Ok(Self {
+            releasever: None,
+            plus_repos: Vec::new(),
+            plus_content: Vec::new(),
+            gpg_auto_import_keys: false,
+            no_gpg_checks: false,
+            disable_repositories: false,
+            no_cd: false,
+            no_remote: false,
+            disable_system_resolvables: false,
+            ignore_unknown: false,
+            repos_dir: path_from_env(BUILD_CACHE_REPOS_DIR)?,
+            services_dir: path_from_env(BUILD_CACHE_SERVICES_DIR)?,
+            cache_dir: path_from_env(BUILD_CACHE_CACHE_DIR)?,
+            raw_cache_dir: path_from_env(BUILD_CACHE_RAW_CACHE_DIR)?,
+            solv_cache_dir: path_from_env(BUILD_CACHE_SOLV_CACHE_DIR)?,
+            pkg_cache_dir: path_from_env(BUILD_CACHE_PKG_CACHE_DIR)?,
+        })
+    }
+
+    fn with_c<R>(&self, f: impl FnOnce(&SakuOptions) -> R) -> R {
+        let plus_repo_ptrs: Vec<*const c_char> =
+            self.plus_repos.iter().map(|value| value.as_ptr()).collect();
+        let plus_content_ptrs: Vec<*const c_char> = self
+            .plus_content
+            .iter()
+            .map(|value| value.as_ptr())
+            .collect();
+        let ptr =
+            |value: &Option<CString>| value.as_ref().map_or(ptr::null(), |value| value.as_ptr());
+        let options = SakuOptions {
+            releasever: ptr(&self.releasever),
+            plus_repos: plus_repo_ptrs.as_ptr(),
+            plus_repo_count: plus_repo_ptrs.len(),
+            plus_content: plus_content_ptrs.as_ptr(),
+            plus_content_count: plus_content_ptrs.len(),
+            gpg_auto_import_keys: self.gpg_auto_import_keys as c_int,
+            no_gpg_checks: self.no_gpg_checks as c_int,
+            disable_repositories: self.disable_repositories as c_int,
+            no_cd: self.no_cd as c_int,
+            no_remote: self.no_remote as c_int,
+            disable_system_resolvables: self.disable_system_resolvables as c_int,
+            ignore_unknown: self.ignore_unknown as c_int,
+            repos_dir: ptr(&self.repos_dir),
+            services_dir: ptr(&self.services_dir),
+            cache_dir: ptr(&self.cache_dir),
+            raw_cache_dir: ptr(&self.raw_cache_dir),
+            solv_cache_dir: ptr(&self.solv_cache_dir),
+            pkg_cache_dir: ptr(&self.pkg_cache_dir),
+        };
+        f(&options)
+    }
+}
+
 /// Backend that talks to libzypp through the C++ bridge.
 ///
 /// The FFI boundary is coarse-grained: one C call per high-level operation.
@@ -306,6 +454,7 @@ pub struct ZyppBackend {
     cache_dir: PathBuf,
     auto_refresh_delay: Duration,
     releasever: Option<String>,
+    config: Config,
 }
 
 // libzypp owns a single session per process; the CLI drives one command at a
@@ -316,23 +465,10 @@ unsafe impl Sync for ZyppBackend {}
 impl ZyppBackend {
     pub fn open(config: &Config) -> Result<Self> {
         let root = cstring(&config.root.to_string_lossy())?;
-        let releasever = config.releasever.as_deref().map(cstring).transpose()?;
-        let (plus_owned, plus_pointers) = cstring_vec(&config.plus_repos)?;
+        let options = SakuOptionsOwned::from_config(config)?;
         let mut error = ptr::null_mut();
-        let ctx = unsafe {
-            saku_open(
-                root.as_ptr(),
-                releasever
-                    .as_ref()
-                    .map_or(ptr::null(), |value| value.as_ptr()),
-                plus_pointers.as_ptr(),
-                plus_pointers.len(),
-                config.gpg_auto_import_keys as c_int,
-                config.no_gpg_checks as c_int,
-                &mut error,
-            )
-        };
-        drop(plus_owned);
+        let ctx =
+            options.with_c(|options| unsafe { saku_open(root.as_ptr(), options, &mut error) });
 
         if ctx.is_null() {
             return Err(unsafe { take_error(error) });
@@ -344,6 +480,7 @@ impl ZyppBackend {
             cache_dir: config.cache_dir.clone(),
             auto_refresh_delay: config.auto_refresh_delay,
             releasever: config.releasever.clone(),
+            config: config.clone(),
         })
     }
 
@@ -453,6 +590,10 @@ impl Backend for ZyppBackend {
 
     fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn ignore_unknown(&self) -> bool {
+        self.config.ignore_unknown
     }
 
     fn repos(&self) -> Result<Vec<Repo>> {
@@ -570,6 +711,9 @@ impl Backend for ZyppBackend {
     }
 
     fn auto_refresh(&self, aliases: &[String], sink: &mut dyn EventSink) -> Result<RefreshReport> {
+        if self.config.disable_repositories {
+            return Ok(RefreshReport { repos: Vec::new() });
+        }
         let (owned, pointers) = cstring_vec(aliases)?;
         let mut error = ptr::null_mut();
         let output = unsafe {
@@ -1116,8 +1260,11 @@ pub const BUILD_CACHE_COMMAND: &str = "__build-cache";
 /// Helper process of a refresh: builds the solv cache of one repository.
 pub fn build_cache(root: &str, alias: &str) -> Result<()> {
     let (root, alias) = (cstring(root)?, cstring(alias)?);
+    let options = SakuOptionsOwned::from_build_cache_env()?;
     let mut error = ptr::null_mut();
-    let output = unsafe { saku_build_cache(root.as_ptr(), alias.as_ptr(), &mut error) };
+    let output = options.with_c(|options| unsafe {
+        saku_build_cache(root.as_ptr(), alias.as_ptr(), options, &mut error)
+    });
     let _: serde_json::Value = parse_output(output, error)?;
     Ok(())
 }
@@ -1184,6 +1331,21 @@ impl RepoImporter for ZyppImporter<'_> {
             .arg(alias);
         if let Some(releasever) = &self.backend.releasever {
             command.env("ZYPP_REPO_RELEASEVER", releasever);
+        }
+        let config = &self.backend.config;
+        command.env(BUILD_CACHE_REPOS_DIR, &config.repos_dir);
+        command.env(BUILD_CACHE_SERVICES_DIR, &config.services_dir);
+        if config.cache_dir_explicit {
+            command.env(BUILD_CACHE_CACHE_DIR, &config.cache_dir);
+        }
+        if let Some(path) = &config.raw_cache_dir {
+            command.env(BUILD_CACHE_RAW_CACHE_DIR, path);
+        }
+        if let Some(path) = &config.solv_cache_dir {
+            command.env(BUILD_CACHE_SOLV_CACHE_DIR, path);
+        }
+        if let Some(path) = &config.pkg_cache_dir {
+            command.env(BUILD_CACHE_PKG_CACHE_DIR, path);
         }
         Some(command)
     }

@@ -155,24 +155,46 @@ sudo saku self-update
 | `targetos` | `tos` | Print the target operating system ID |
 | `system-architecture` | | Print the detected system architecture |
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
+| `subcommand` | | List available `saku-*` helper subcommands |
 | `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 
 Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 `--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
 accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
-options include `-q`/`--quiet`, `--json`, `-x`/`--xmlout`, `--color`/`--no-color`, `--terse`,
-`-A`/`--no-abbrev`, `-s`/`--table-style` (0-11, like zypper: 0 ASCII, 1-9 line-drawing sets,
-10 colons, 11 no lines), `--promptids`, `-v`/`--verbose`, `--details`, `--no-gpg-checks`,
-`--gpg-auto-import-keys`, `--no-refresh`, `--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`,
-`--userdata`, `--non-interactive-include-reboot-patches`, `--releasever VERSION` (sets
-`$releasever` in repository variables for this command, including
-`$releasever_major`/`$releasever_minor`) and `--plus-repo`/`-p URI` (repeatable temporary
-repository, aliased `~plus-repo-1`, `~plus-repo-2`, ..., named by its URI, enabled with autorefresh
-and removed when the command ends). `?` is accepted as a help alias. See `saku help <command>` for
-the rest. `-p` keeps its command-specific meaning after `modifyrepo`, `locales` and `services`;
-elsewhere it is accepted as the global `--plus-repo` short form. `-s` is accepted as
-`--table-style` in global positions and after commands, except that `info -s` and `ps -s` keep
-their command-specific meanings (use `--table-style` after those commands).
+options include `-q`/`--quiet`, `--json`, `-x`/`--xmlout`, `--color`/`--no-color`, `--terse`/`-t`,
+`--ignore-unknown`/`-i`, `-A`/`--no-abbrev`, `-s`/`--table-style` (0-11, like zypper: 0 ASCII,
+1-9 line-drawing sets, 10 colons, 11 no lines), `--promptids`, `-v`/`--verbose`, `--details`,
+`--no-gpg-checks`, `--gpg-auto-import-keys`, `--no-refresh`, `--config`/`-c`, `--reposd-dir`/`-D`,
+`--servicesd-dir DIR`, `--cache-dir`/`-C`, `--raw-cache-dir DIR`, `--solv-cache-dir DIR`,
+`--pkg-cache-dir DIR`, `--plus-content TAG` (repeatable; temporarily enables matching disabled
+repositories by alias/spec or content keyword), `--disable-repositories`,
+`--disable-system-resolvables`, `--no-cd`, `--no-remote`, `--userdata`,
+`--non-interactive-include-reboot-patches`, `--releasever VERSION` (sets `$releasever` in repository
+variables for this command, including `$releasever_major`/`$releasever_minor`) and
+`--plus-repo`/`-p URI` (repeatable temporary repository, aliased `~plus-repo-1`, `~plus-repo-2`,
+..., named by its URI, enabled with autorefresh and removed when the command ends). `?` is accepted
+as a help alias. See `saku help <command>` for the rest.
+
+`-p` keeps its command-specific meaning after `modifyrepo`, `locales` and `services`; elsewhere it
+is accepted as the global `--plus-repo` short form. `-s` is accepted as `--table-style` in global
+positions and after commands, except that `info -s` and `ps -s` keep their command-specific meanings
+(use `--table-style` after those commands). Similarly, `-t` means global `--terse` except on
+commands that define their own `-t` (package/service type and similar options), and `-i` means
+global `--ignore-unknown` except on commands with their own `-i` (`search`, `packages`, `patterns`,
+`products`, `modifyservice`). The new directory and repository-filter long options are also
+accepted after the command.
+
+### Subcommands
+
+Like zypper, saku supports external `saku-<name>` helper executables. `saku <name> [ARGS...]`
+executes the helper when `<name>` is not a built-in command; the helper receives the remaining
+arguments and its exit status is returned (`126`/`127` for an unexecutable/missing helper). Helpers
+are looked up first in `/usr/lib/saku/commands` (or `$SAKU_SUBCOMMAND_DIR`) and then, unless
+`$SAKU_SUBCOMMAND_SEARCH_PATH` is `0`/`false`/`no`/`off`, in `$PATH`. Built-in commands always win
+over a helper of the same name. `saku subcommand` lists discovered helpers in zypper's format
+(`--json` gives a machine-readable list; `--terse` prints names). `saku help <name>` shows
+`saku-<name>`'s manual page with `man` when available. As in zypper, global options cannot be
+combined with external subcommands and helpers are not available from `saku shell`.
 
 ## Differences from zypper
 
@@ -202,17 +224,43 @@ Real differences from zypper:
   elements, and mutation confirmations use `<message type="info">`. XML mode is non-interactive:
   colors, progress, prompts and prose notes are suppressed (diagnostics go to stderr), and
   committing a transaction requires `--yes` (or `-n`). As in zypper, `-x` after `search` still
-  means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`, `self-update`
-  and `shell` reject `--xmlout`. `--promptids` prints zypper's prompt IDs and exits when used on
-  its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's interactive
-  prompts (plan confirmation, dependency conflict resolution, license acceptance and signing-key
-  trust). The `subcommand` helper is not implemented. `--terse` and `--ignore-unknown` have no
-  short `-t`/`-i` forms because those shorts are command options.
-- The following zypper global options are not implemented: `--raw-cache-dir`, `--solv-cache-dir`,
-  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-content`, `--disable-repositories`, `--no-cd`,
-  `--no-remote` and `--disable-system-resolvables`. `--config`/`-c` selects saku's zypp.conf used
-  for settings such as `repo.refresh.delay`, not arbitrary libzypp internals. `-c`/`-D`/`-C` and
-  `-n` must be given before the command (zypper's standard global option position).
+  means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`, `subcommand`,
+  `self-update` and `shell` reject `--xmlout`. `--promptids` prints zypper's prompt IDs and exits
+  when used on its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's
+  interactive prompts (plan confirmation, dependency conflict resolution, license acceptance and
+  signing-key trust).
+- `--config`/`-c` selects saku's zypp.conf used for settings such as `repo.refresh.delay`, not
+  arbitrary libzypp internals. `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's
+  standard global option position); the newer `--raw-cache-dir`, `--solv-cache-dir`,
+  `--pkg-cache-dir` and `--servicesd-dir` options are accepted in both positions. The directory
+  options are wired into libzypp's `RepoManager`/`ZConfig` paths (and passed to refresh
+  cache-builder helper processes). The mock backend observes `--pkg-cache-dir` for its fabricated
+  package downloads and loads `.service` files from `--servicesd-dir`; it has no real metadata
+  caches for `--raw-cache-dir`/`--solv-cache-dir`.
+- `--plus-content` enables a disabled repository immediately when given its alias, name, number or
+  URL. Content keywords are matched against cached repository metadata; a disabled repository
+  without cached content information is scanned during `refresh`, matching zypper. Automatic
+  refreshes before transactions only scan disabled repositories that already have content
+  information cached (keyword scanning of never-refreshed disabled repositories is not done by the
+  async auto-refresh path). `--no-cd` and `--no-remote` use libzypp's URL schemes (`cd`/`dvd` for
+  CD/DVD; `http`, `https`, `ftp`, `sftp`, `tftp`, `nfs`, `nfs4`, `smb`, `cifs` and `plugin` as
+  non-local) and apply to queries, resolving, refresh and automatic refreshes; like zypper's
+  repository listing, `saku repos` still shows all configured repositories. `--disable-repositories`
+  skips loading repository metadata for queries/resolution and disables automatic refresh while
+  repository management commands (including `repos` and explicit `refresh`) still work.
+  `--disable-system-resolvables` hides installed packages from queries and the solver (the mock
+  backend treats the installed set as empty for the invocation).
+- `--ignore-unknown` skips unknown package/capability arguments in `info`, transactions
+  (`install`/`reinstall`/`update`/`patch`/`remove` etc.), `download --all-matches` and
+  `source-install`, recording warnings in transaction plans and printing `No matching items found.`
+  for `info` when nothing matches. Unknown capabilities without the flag fail; saku uses zypper's
+  exit code `104` for its `package not found` error (errors reported directly by the libzypp bridge
+  still exit `1`). `search` without `--ignore-unknown` still exits `0` with an empty result rather
+  than zypper's informational `104`.
+- External `saku-*` subcommands are supported from the subcommand directory and `$PATH` (see
+  **Subcommands**); `$SAKU_SUBCOMMAND_SEARCH_PATH` replaces zypper.conf's
+  `subcommand.seachSubcommandInPath`, and `saku help <name>` relies on `man`. Global options before
+  a helper are not supported, matching zypper, and helpers are not available inside `saku shell`.
 - `--releasever` overrides `$releasever` for repository variable expansion only (the same
   `ZYPP_REPO_RELEASEVER` mechanism zypper uses); it does not change `targetos`, the target
   distribution or the solver. `--plus-repo` repositories are temporary (`~plus-repo-N`), never

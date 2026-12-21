@@ -44,17 +44,40 @@ typedef int (*saku_key_cb)(const char* key_json, void* userdata);
 const char* saku_bridge_version(void);
 
 /*
- * Opens a libzypp context for `root`. `releasever`, when non-NULL, overrides
+ * Session options for saku_open() and saku_build_cache(). All pointer fields
+ * may be NULL/zero for defaults. `releasever`, when non-NULL, overrides
  * libzypp's `$releasever` repository variable for this process (via
  * ZYPP_REPO_RELEASEVER). `plus_repos` are temporary repository URIs used for
- * this context only; they are never written to repos.d.
+ * this context only; they are never written to repos.d. `plus_content`
+ * temporarily enables matching disabled repositories. The *_dir fields
+ * override libzypp's repository/services/cache paths.
+ */
+typedef struct saku_options {
+    const char* releasever;
+    const char* const* plus_repos;
+    size_t plus_repo_count;
+    const char* const* plus_content;
+    size_t plus_content_count;
+    int gpg_auto_import_keys;
+    int no_gpg_checks;
+    int disable_repositories;
+    int no_cd;
+    int no_remote;
+    int disable_system_resolvables;
+    int ignore_unknown;
+    const char* repos_dir;
+    const char* services_dir;
+    const char* cache_dir;
+    const char* raw_cache_dir;
+    const char* solv_cache_dir;
+    const char* pkg_cache_dir;
+} saku_options;
+
+/*
+ * Opens a libzypp context for `root` with the given options (may be NULL).
  */
 saku_ctx* saku_open(const char* root,
-                    const char* releasever,
-                    const char* const* plus_repos,
-                    size_t plus_repo_count,
-                    int gpg_auto_import_keys,
-                    int no_gpg_checks,
+                    const saku_options* options,
                     char** error_out);
 void saku_close(saku_ctx* ctx);
 
@@ -141,9 +164,13 @@ char* saku_load_repo(saku_ctx* ctx,
 /*
  * Builds the solv cache of one repository if needed. Works without a context
  * and takes no libzypp lock, so that helper processes can build several caches
- * in parallel while another process owns the context.
+ * in parallel while another process owns the context. `options` supplies the
+ * same path overrides used by the parent context (may be NULL).
  */
-char* saku_build_cache(const char* root, const char* alias, char** error_out);
+char* saku_build_cache(const char* root,
+                       const char* alias,
+                       const saku_options* options,
+                       char** error_out);
 
 char* saku_search(saku_ctx* ctx,
                   const char* query,

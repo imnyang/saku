@@ -27,4 +27,14 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+impl Error {
+    /// Process exit code: zypper reports unknown capabilities as 104.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Error::PackageNotFound(_) => 104,
+            _ => 1,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

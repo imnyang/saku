@@ -17,7 +17,18 @@ pub const DEFAULT_AUTO_REFRESH_DELAY: Duration =
 pub struct Config {
     pub root: PathBuf,
     pub repos_dir: PathBuf,
+    pub services_dir: PathBuf,
+    /// True when the services directory was explicitly set
+    /// (`--servicesd-dir` or `SAKU_SERVICES_DIR`).
+    pub services_dir_explicit: bool,
     pub cache_dir: PathBuf,
+    /// True when the base cache directory was explicitly set (`--cache-dir`
+    /// or `SAKU_CACHE_DIR`). Only then is it passed to libzypp; otherwise
+    /// libzypp keeps its own `<root>/var/cache/zypp` default.
+    pub cache_dir_explicit: bool,
+    pub raw_cache_dir: Option<PathBuf>,
+    pub solv_cache_dir: Option<PathBuf>,
+    pub pkg_cache_dir: Option<PathBuf>,
     pub zypp_conf: PathBuf,
     pub auto_refresh_delay: Duration,
     pub gpg_auto_import_keys: bool,
@@ -26,6 +37,19 @@ pub struct Config {
     pub releasever: Option<String>,
     /// `--plus-repo`: temporary repositories for this invocation only.
     pub plus_repos: Vec<String>,
+    /// `--plus-content`: disabled repositories to temporarily enable by
+    /// repository spec or content keyword.
+    pub plus_content: Vec<String>,
+    /// `--disable-repositories`: do not load repository metadata.
+    pub disable_repositories: bool,
+    /// `--no-cd`: ignore `cd:`/`dvd:` repositories.
+    pub no_cd: bool,
+    /// `--no-remote`: ignore non-local repositories.
+    pub no_remote: bool,
+    /// `--disable-system-resolvables`: act as if nothing is installed.
+    pub disable_system_resolvables: bool,
+    /// `--ignore-unknown`: ignore unknown package/capability arguments.
+    pub ignore_unknown: bool,
 }
 
 impl Config {
@@ -40,9 +64,13 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("etc/zypp/repos.d"));
 
-        let cache_dir = env::var_os("SAKU_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("var/cache/saku"));
+        let services_env = env::var_os("SAKU_SERVICES_DIR").map(PathBuf::from);
+        let services_dir_explicit = services_env.is_some();
+        let services_dir = services_env.unwrap_or_else(|| root.join("etc/zypp/services.d"));
+
+        let cache_env = env::var_os("SAKU_CACHE_DIR").map(PathBuf::from);
+        let cache_dir_explicit = cache_env.is_some();
+        let cache_dir = cache_env.unwrap_or_else(|| root.join("var/cache/saku"));
 
         let zypp_conf = env::var_os("SAKU_ZYPP_CONF")
             .map(PathBuf::from)
@@ -52,13 +80,25 @@ impl Config {
         Self {
             root,
             repos_dir,
+            services_dir,
+            services_dir_explicit,
             cache_dir,
+            cache_dir_explicit,
+            raw_cache_dir: None,
+            solv_cache_dir: None,
+            pkg_cache_dir: None,
             zypp_conf,
             auto_refresh_delay,
             gpg_auto_import_keys,
             no_gpg_checks,
             releasever: None,
             plus_repos: Vec::new(),
+            plus_content: Vec::new(),
+            disable_repositories: false,
+            no_cd: false,
+            no_remote: false,
+            disable_system_resolvables: false,
+            ignore_unknown: false,
         }
     }
 }

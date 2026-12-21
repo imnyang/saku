@@ -9,6 +9,7 @@ pub mod output;
 #[allow(dead_code)]
 mod repo_file;
 pub mod self_update;
+pub mod subcommand;
 pub mod version;
 mod xmlout;
 
@@ -60,6 +61,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
                     | Command::SelfUpdate { .. }
                     | Command::Completions { .. }
                     | Command::Man
+                    | Command::Subcommand
             )
         )
     {
@@ -84,6 +86,42 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
             }
             Command::Man => {
                 clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Command::Subcommand => {
+                let root = cli
+                    .root
+                    .clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/"));
+                let discovery = subcommand::discover(&root);
+                if cli.json {
+                    let entries: Vec<_> = discovery
+                        .execdir
+                        .iter()
+                        .chain(discovery.path.iter())
+                        .map(|command| {
+                            serde_json::json!({
+                                "name": command.name,
+                                "path": command.path.display().to_string(),
+                            })
+                        })
+                        .collect();
+                    let printer =
+                        Printer::with_options(true, cli.verbose, cli.details, output_options(&cli));
+                    printer.emit_json(&serde_json::json!({ "subcommands": entries }));
+                } else if cli.terse {
+                    let names: Vec<&str> = discovery
+                        .execdir
+                        .iter()
+                        .chain(discovery.path.iter())
+                        .map(|command| command.name.as_str())
+                        .collect();
+                    if !cli.quiet && !names.is_empty() {
+                        println!("{}", names.join(", "));
+                    }
+                } else if !cli.quiet {
+                    print!("{}", subcommand::render_listing(&root, &discovery));
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             Command::SelfUpdate { prefix, check } => {
@@ -155,9 +193,29 @@ fn run_command(cli: Cli, command: Command, printer: &mut Printer) -> Result<Exit
     }
     if let Some(dir) = &cli.cache_dir {
         config.cache_dir = dir.clone();
+        config.cache_dir_explicit = true;
+    }
+    if let Some(dir) = &cli.raw_cache_dir {
+        config.raw_cache_dir = Some(dir.clone());
+    }
+    if let Some(dir) = &cli.solv_cache_dir {
+        config.solv_cache_dir = Some(dir.clone());
+    }
+    if let Some(dir) = &cli.pkg_cache_dir {
+        config.pkg_cache_dir = Some(dir.clone());
+    }
+    if let Some(dir) = &cli.servicesd_dir {
+        config.services_dir = dir.clone();
+        config.services_dir_explicit = true;
     }
     config.releasever = cli.releasever.clone();
     config.plus_repos = cli.plus_repo.clone();
+    config.plus_content = cli.plus_content.clone();
+    config.disable_repositories = cli.disable_repositories;
+    config.no_cd = cli.no_cd;
+    config.no_remote = cli.no_remote;
+    config.disable_system_resolvables = cli.disable_system_resolvables;
+    config.ignore_unknown = cli.ignore_unknown;
     let backend = backend::create(&config)?;
     if !cli.repo.is_empty() {
         let repos = backend.repos()?;
@@ -239,7 +297,7 @@ fn run_shell(outer: &Cli) -> Result<ExitCode> {
             Ok(code) => last_code = code,
             Err(err) => {
                 eprintln!("saku: {err}");
-                last_code = ExitCode::FAILURE;
+                last_code = ExitCode::from(err.exit_code());
             }
         }
     }
@@ -261,6 +319,29 @@ fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
     }
     inner.no_abbrev |= outer.no_abbrev;
     inner.terse |= outer.terse;
+    inner.ignore_unknown |= outer.ignore_unknown;
+    if inner.reposd_dir.is_none() {
+        inner.reposd_dir.clone_from(&outer.reposd_dir);
+    }
+    if inner.servicesd_dir.is_none() {
+        inner.servicesd_dir.clone_from(&outer.servicesd_dir);
+    }
+    if inner.cache_dir.is_none() {
+        inner.cache_dir.clone_from(&outer.cache_dir);
+    }
+    if inner.raw_cache_dir.is_none() {
+        inner.raw_cache_dir.clone_from(&outer.raw_cache_dir);
+    }
+    if inner.solv_cache_dir.is_none() {
+        inner.solv_cache_dir.clone_from(&outer.solv_cache_dir);
+    }
+    if inner.pkg_cache_dir.is_none() {
+        inner.pkg_cache_dir.clone_from(&outer.pkg_cache_dir);
+    }
+    inner.disable_repositories |= outer.disable_repositories;
+    inner.no_cd |= outer.no_cd;
+    inner.no_remote |= outer.no_remote;
+    inner.disable_system_resolvables |= outer.disable_system_resolvables;
     inner.json |= outer.json;
     inner.xmlout |= outer.xmlout;
     if outer.xmlout {
@@ -284,6 +365,9 @@ fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
     }
     if inner.plus_repo.is_empty() {
         inner.plus_repo.clone_from(&outer.plus_repo);
+    }
+    if inner.plus_content.is_empty() {
+        inner.plus_content.clone_from(&outer.plus_content);
     }
     inner.no_refresh |= outer.no_refresh;
     inner.auto_agree_with_licenses |= outer.auto_agree_with_licenses;

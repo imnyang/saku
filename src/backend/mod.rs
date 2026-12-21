@@ -233,6 +233,11 @@ pub trait Backend {
     /// Target root directory (used to resolve root-relative paths).
     fn root(&self) -> &Path;
 
+    /// Whether unknown packages/capabilities should be ignored (`--ignore-unknown`).
+    fn ignore_unknown(&self) -> bool {
+        false
+    }
+
     fn repos(&self) -> Result<Vec<Repo>>;
     /// Hide all repositories except `aliases` from repository-based commands.
     fn set_repo_filter(&self, aliases: &[String]) -> Result<()>;
@@ -409,6 +414,9 @@ pub struct Repo {
     pub keeppackages: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// Content keywords (used by the mock backend for `--plus-content`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

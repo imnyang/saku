@@ -1123,6 +1123,45 @@ fn verify_inr_purge_and_removeptf_commit_paths() {
 }
 
 #[test]
+fn source_install_options_and_ignore_unknown() {
+    let conflict = run_saku(&["source-install", "vim", "-d", "-D", "--no-refresh"], None);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let value = run_json(
+        &[
+            "--json",
+            "--ignore-unknown",
+            "source-install",
+            "vim",
+            "htop",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert_eq!(value["dry_run"], true);
+    assert!(value["plan"]["actions"].as_array().unwrap().is_empty());
+    let warnings: Vec<&str> = value["plan"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning.as_str().unwrap())
+        .collect();
+    assert!(
+        warnings.iter().any(|warning| warning.contains("vim")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning.contains("htop")),
+        "{warnings:?}"
+    );
+
+    let output = run_saku(&["source-install", "vim", "--no-refresh"], None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source package not found: vim"));
+}
+
+#[test]
 fn plus_repo_is_temporary_and_works_with_repo_selection() {
     let url = "https://example.test/plus/";
     let second = "https://example.test/second/";
@@ -1406,6 +1445,188 @@ fn download_aliases_installed_packages_and_all_matches() {
     let _ = std::fs::remove_dir_all(&short_dir);
     let _ = std::fs::remove_dir_all(&alias_dir);
     let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn download_defaults_to_package_cache_and_supports_directory() {
+    // Default destination follows --pkg-cache-dir directly.
+    let pkg_cache = temp_dir("download-default-pkg");
+    let dry = run_json(
+        &[
+            "--json",
+            "--pkg-cache-dir",
+            pkg_cache.to_str().unwrap(),
+            "download",
+            "htop",
+            "--dry-run",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["directory"], pkg_cache.to_string_lossy().as_ref());
+    assert!(
+        !pkg_cache.join("mock").exists(),
+        "dry-run must not write package cache files"
+    );
+
+    let value = run_json(
+        &[
+            "--json",
+            "--pkg-cache-dir",
+            pkg_cache.to_str().unwrap(),
+            "download",
+            "htop",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert_eq!(value["directory"], pkg_cache.to_string_lossy().as_ref());
+    let downloaded = value["downloaded"].as_array().unwrap();
+    assert_eq!(downloaded.len(), 1);
+    let path = PathBuf::from(downloaded[0].as_str().unwrap());
+    assert!(path.starts_with(&pkg_cache), "{}", path.display());
+    assert!(path.is_file(), "missing {}", path.display());
+    assert_eq!(
+        path.file_name().unwrap().to_string_lossy(),
+        "htop-3.3.0-1.1.x86_64.rpm"
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("mock rpm: htop 3.3.0-1.1")
+    );
+
+    // --cache-dir is a base directory and puts packages below packages/.
+    let cache_base = temp_dir("download-default-cache");
+    let value = run_json(
+        &[
+            "--json",
+            "--cache-dir",
+            cache_base.to_str().unwrap(),
+            "download",
+            "libzypp",
+            "--no-refresh",
+        ],
+        None,
+    );
+    let expected = cache_base.join("packages");
+    assert_eq!(value["directory"], expected.to_string_lossy().as_ref());
+    let path = PathBuf::from(value["downloaded"][0].as_str().unwrap());
+    assert!(path.starts_with(&expected), "{}", path.display());
+    assert!(path.is_file());
+
+    // --root places the default under <root>/var/cache/zypp/packages.
+    let root = temp_dir("download-default-root");
+    let value = run_json(
+        &[
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "download",
+            "vim",
+            "--no-refresh",
+        ],
+        None,
+    );
+    let expected = root.join("var/cache/zypp/packages");
+    assert_eq!(value["directory"], expected.to_string_lossy().as_ref());
+    let path = PathBuf::from(value["downloaded"][0].as_str().unwrap());
+    assert!(path.starts_with(&expected), "{}", path.display());
+    assert!(path.is_file());
+
+    // --directory still copies into an explicit flat destination, even when
+    // another package cache is configured.
+    let explicit = temp_dir("download-explicit-dir");
+    let value = run_json(
+        &[
+            "--json",
+            "--pkg-cache-dir",
+            pkg_cache.to_str().unwrap(),
+            "download",
+            "vim",
+            "--directory",
+            explicit.to_str().unwrap(),
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert_eq!(value["directory"], explicit.to_string_lossy().as_ref());
+    let path = PathBuf::from(value["downloaded"][0].as_str().unwrap());
+    assert_eq!(path.parent(), Some(explicit.as_path()));
+    assert!(path.is_file(), "missing {}", path.display());
+
+    // Human output reports the cached path.
+    let human = run_saku(
+        &[
+            "--pkg-cache-dir",
+            pkg_cache.to_str().unwrap(),
+            "download",
+            "vim",
+            "--no-refresh",
+        ],
+        None,
+    );
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("Downloaded "), "stdout: {stdout}");
+    assert!(
+        stdout.contains("vim-9.1.0-1.1.x86_64.rpm"),
+        "stdout: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&pkg_cache);
+    let _ = std::fs::remove_dir_all(&cache_base);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&explicit);
+}
+
+#[test]
+fn download_non_root_falls_back_to_xdg_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = temp_dir("download-xdg-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let xdg = temp_dir("download-xdg-cache");
+    let xdg_arg = xdg.to_str().unwrap();
+    // Make the default root-relative cache unusable by a normal user.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = run_saku_env(
+        &[
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "download",
+            "htop",
+            "--no-refresh",
+        ],
+        None,
+        &[("XDG_CACHE_HOME", xdg_arg)],
+    );
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = xdg.join("zypp/packages");
+    assert_eq!(value["directory"], expected.to_string_lossy().as_ref());
+    let path = PathBuf::from(value["downloaded"][0].as_str().unwrap());
+    assert!(path.starts_with(&expected), "{}", path.display());
+    assert!(path.is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&xdg);
 }
 
 #[test]
@@ -2535,6 +2756,127 @@ fn subcommand_lists_and_executes_saku_helpers() {
         .output()
         .unwrap();
     assert_eq!(denied.status.code(), Some(126));
+
+    // Global options before a helper are rejected like zypper (exit 3),
+    // rather than parsed by saku or forwarded to the helper.
+    for global in [
+        vec!["--json", "hello", "one"],
+        vec!["--pkg-cache-dir", "/tmp/saku-subcommand", "hello"],
+        vec!["-q", "-v", "hello", "one"],
+    ] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_saku"))
+            .args(&global)
+            .env("SAKU_REPOS_DIR", REPOS_DIR)
+            .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+            .env("PATH", &path_with_bin)
+            .output()
+            .unwrap();
+        assert_eq!(
+            rejected.status.code(),
+            Some(3),
+            "{global:?}: {}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            stderr.contains("Subcommand saku-hello does not support saku global options."),
+            "{global:?}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&rejected.stdout).contains("hello:"),
+            "helper must not run with global options: {global:?}"
+        );
+    }
+
+    // Unknown flags stay syntax errors instead of being treated as a helper
+    // invocation with global options.
+    let unknown = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--quality-option", "hello"])
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+
+    // `saku help <helper>` shows the helper's manual page via `man`.
+    let man = bin.join("man");
+    std::fs::write(&man, "#!/bin/sh\necho \"manual:$1\"\n").unwrap();
+    std::fs::set_permissions(&man, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manual = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["help", "hello"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(manual.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&manual.stdout).trim(),
+        "manual:saku-hello"
+    );
+    let help_flag = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--help", "hello"])
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(help_flag.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&help_flag.stdout).trim(),
+        "manual:saku-hello"
+    );
+    let version_flag = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--version", "hello"])
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert!(version_flag.status.success());
+    assert!(
+        String::from_utf8_lossy(&version_flag.stdout).contains("saku "),
+        "{}",
+        String::from_utf8_lossy(&version_flag.stdout)
+    );
+
+    // A non-executable helper is not a subcommand, so help reports it as an
+    // unknown command (syntax error) like zypper.
+    let missing = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["help", "broken"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("PATH", &path_with_bin)
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+
+    // Helpers cannot be executed from `saku shell`; the shell reports the
+    // zypper-style error and returns exit code 3.
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["shell"])
+        .env("SAKU_REPOS_DIR", REPOS_DIR)
+        .env("SAKU_SUBCOMMAND_DIR", execdir_str)
+        .env("SAKU_SUBCOMMAND_SEARCH_PATH", "0")
+        .env("PATH", &path_with_bin)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello one\nexit\n")
+        .unwrap();
+    let shell = shell.wait_with_output().unwrap();
+    assert_eq!(shell.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&shell.stderr)
+            .contains("shell does not support execution of subcommands."),
+        "{}",
+        String::from_utf8_lossy(&shell.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&shell.stdout).contains("hello:"));
 
     let _ = std::fs::remove_dir_all(&bin);
     let _ = std::fs::remove_dir_all(&execdir);

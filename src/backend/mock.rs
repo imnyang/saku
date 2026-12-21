@@ -115,14 +115,16 @@ impl MockBackend {
             installed = BTreeMap::new();
         }
 
-        let cache_dir = if config.cache_dir_explicit || config.root != Path::new("/") {
-            config.cache_dir.clone()
+        let cache_dir = if config.cache_dir_explicit
+            || config.pkg_cache_dir.is_some()
+            || config.root != Path::new("/")
+        {
+            config.package_cache_dir()
         } else {
             // The mock backend is used by non-root test/development runs. Keep
             // its fabricated package downloads out of the system cache.
             std::env::temp_dir().join(format!("saku-mock-cache-{}", std::process::id()))
         };
-        let cache_dir = config.pkg_cache_dir.clone().unwrap_or(cache_dir);
 
         Ok(Self {
             state: Mutex::new(MockState {
@@ -867,11 +869,17 @@ impl Backend for MockBackend {
             | PlanActionGroup::PurgeKernels => {}
 
             PlanActionGroup::SourceInstall => {
-                let spec = request.specs.first().cloned().unwrap_or_default();
-                if self.ignore_unknown {
-                    warnings.push(format!("source package not found: {spec}"));
-                } else {
-                    return Err(Error::Backend(format!("source package not found: {spec}")));
+                if request.specs.is_empty() {
+                    return Err(Error::Backend(
+                        "source-install requires a source package name".into(),
+                    ));
+                }
+                for spec in &request.specs {
+                    if self.ignore_unknown {
+                        warnings.push(format!("source package not found: {spec}"));
+                    } else {
+                        return Err(Error::Backend(format!("source package not found: {spec}")));
+                    }
                 }
             }
         }
@@ -1315,6 +1323,10 @@ impl Backend for MockBackend {
                 }
             })
             .collect())
+    }
+
+    fn package_cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone()
     }
 
     fn source_packages(&self) -> Result<Vec<SourcePackage>> {

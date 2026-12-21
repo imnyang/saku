@@ -1230,6 +1230,10 @@ impl Backend for ZyppBackend {
         Ok(response.files)
     }
 
+    fn package_cache_dir(&self) -> std::path::PathBuf {
+        self.config.package_cache_dir()
+    }
+
     fn source_packages(&self) -> Result<Vec<SourcePackage>> {
         #[derive(serde::Deserialize)]
         struct Packages {

@@ -393,6 +393,9 @@ pub trait Backend {
     /// Files a resolved plan needs, resolved to their libzypp cache locations.
     fn plan_downloads(&self, plan_id: &str) -> Result<Vec<PlanDownload>>;
 
+    /// Directory the backend uses for downloaded RPMs (the package cache).
+    fn package_cache_dir(&self) -> std::path::PathBuf;
+
     /// Source packages corresponding to installed binary packages
     /// (zypper `source-download`).
     fn source_packages(&self) -> Result<Vec<SourcePackage>>;

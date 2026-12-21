@@ -18,6 +18,9 @@ pub enum Error {
     PlanNotFound(String),
 
     #[error("{0}")]
+    Privileges(String),
+
+    #[error("{0}")]
     Update(String),
 
     #[error("I/O error: {0}")]
@@ -32,6 +35,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::PackageNotFound(_) => 104,
+            Error::Privileges(_) => 5,
             _ => 1,
         }
     }

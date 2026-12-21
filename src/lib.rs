@@ -15,12 +15,13 @@ mod xmlout;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command};
+use cli::{Cli, Command, is_builtin_command};
 use config::Config;
-use error::Result;
+use error::{Error, Result};
 use output::{OutputOptions, Printer};
 
 fn output_options(cli: &Cli) -> OutputOptions {
@@ -178,6 +179,70 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     result
 }
 
+/// Whether `path` exists as a writable directory, or can be created below a
+/// writable ancestor (libzypp's/zypper's `userMayUseDir`).
+fn user_may_use_dir(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return false;
+            }
+            let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: `cpath` is a valid NUL-terminated path for this call.
+            unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) == 0 }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            user_may_use_dir(parent)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Default destination for `download`: zypper's package cache, with the same
+/// non-root fallback to `$XDG_CACHE_HOME/zypp/packages`.
+fn download_default_dir(config: &Config) -> Result<std::path::PathBuf> {
+    let root_default = config.root.join("var/cache/zypp/packages");
+    let configured = config.package_cache_dir();
+    if unsafe { libc::geteuid() } == 0 || user_may_use_dir(&configured) {
+        return Ok(configured);
+    }
+    if configured == root_default {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| std::path::PathBuf::from(home).join(".cache"))
+            });
+        if let Some(base) = base {
+            let fallback = base.join("zypp/packages");
+            if user_may_use_dir(&fallback) {
+                return Ok(fallback);
+            }
+            return Err(Error::Privileges(format!(
+                "Insufficient privileges to use download directory '{}'.",
+                fallback.display()
+            )));
+        }
+    }
+    Err(Error::Privileges(format!(
+        "Insufficient privileges to use download directory '{}'.",
+        configured.display()
+    )))
+}
+
 fn run_command(cli: Cli, command: Command, printer: &mut Printer) -> Result<ExitCode> {
     let mut config = Config::resolve(
         cli.root.clone(),
@@ -216,6 +281,18 @@ fn run_command(cli: Cli, command: Command, printer: &mut Printer) -> Result<Exit
     config.no_remote = cli.no_remote;
     config.disable_system_resolvables = cli.disable_system_resolvables;
     config.ignore_unknown = cli.ignore_unknown;
+    // `download` defaults to libzypp's package cache like zypper; non-root
+    // users fall back to $XDG_CACHE_HOME/zypp/packages when the system cache
+    // is not writable. Pin the chosen path so the backend downloads there too.
+    if matches!(
+        &command,
+        Command::Download {
+            directory: None,
+            ..
+        }
+    ) {
+        config.pkg_cache_dir = Some(download_default_dir(&config)?);
+    }
     let backend = backend::create(&config)?;
     if !cli.repo.is_empty() {
         let repos = backend.repos()?;
@@ -254,6 +331,16 @@ fn run_shell(outer: &Cli) -> Result<ExitCode> {
         let line = line?;
         let words = split_shell_line(&line);
         if words.is_empty() {
+            continue;
+        }
+        if !is_builtin_command(&words[0])
+            && matches!(
+                subcommand::find(std::path::Path::new("/"), &words[0]),
+                subcommand::Lookup::Executable(_)
+            )
+        {
+            eprintln!("saku: shell does not support execution of subcommands.");
+            last_code = ExitCode::from(subcommand::EXIT_INVALID_ARGS);
             continue;
         }
         match words[0].as_str() {

@@ -53,6 +53,20 @@ pub struct Config {
 }
 
 impl Config {
+    /// Package cache directory, matching libzypp/zypper's
+    /// `repoPackagesCachePath`: `--pkg-cache-dir` directly, `--cache-dir`
+    /// below `packages/`, and otherwise `/var/cache/zypp/packages` relative to
+    /// the configured root.
+    pub fn package_cache_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.pkg_cache_dir {
+            dir.clone()
+        } else if self.cache_dir_explicit {
+            self.cache_dir.join("packages")
+        } else {
+            self.root.join("var/cache/zypp/packages")
+        }
+    }
+
     pub fn resolve(
         root_override: Option<PathBuf>,
         gpg_auto_import_keys: bool,
@@ -228,6 +242,26 @@ repo.refresh.delay = 25 # custom delay
                 "value {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn package_cache_dir_follows_root_cache_and_pkg_cache_options() {
+        let root = PathBuf::from("/mnt/sysroot");
+        let mut config = Config::resolve(Some(root.clone()), false, false);
+        assert_eq!(
+            config.package_cache_dir(),
+            root.join("var/cache/zypp/packages")
+        );
+
+        config.cache_dir = PathBuf::from("/var/cache/custom");
+        config.cache_dir_explicit = true;
+        assert_eq!(
+            config.package_cache_dir(),
+            PathBuf::from("/var/cache/custom/packages")
+        );
+
+        config.pkg_cache_dir = Some(PathBuf::from("/var/cache/pkg"));
+        assert_eq!(config.package_cache_dir(), PathBuf::from("/var/cache/pkg"));
     }
 
     #[test]

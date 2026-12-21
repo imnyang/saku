@@ -146,7 +146,7 @@ sudo saku self-update
 | `install-new-recommends` | `inr` | Install newly recommended packages |
 | `removeptf` | `rmptf` | Remove PTFs, preferring to replace dependent packages |
 | `purge-kernels` | | Remove old kernels according to `multiversion.kernels` |
-| `download` | | Download RPMs to a directory (`--directory`, default `.`) |
+| `download` | | Download RPMs to the package cache (`--directory` copies elsewhere) |
 | `licenses` | | Report licenses and EULAs of installed packages |
 | `shell` | `sh` | Read commands from stdin or an interactive prompt |
 | `ps` | | List running processes using deleted files (`-s`, `--print`) |
@@ -193,8 +193,12 @@ are looked up first in `/usr/lib/saku/commands` (or `$SAKU_SUBCOMMAND_DIR`) and 
 `$SAKU_SUBCOMMAND_SEARCH_PATH` is `0`/`false`/`no`/`off`, in `$PATH`. Built-in commands always win
 over a helper of the same name. `saku subcommand` lists discovered helpers in zypper's format
 (`--json` gives a machine-readable list; `--terse` prints names). `saku help <name>` shows
-`saku-<name>`'s manual page with `man` when available. As in zypper, global options cannot be
-combined with external subcommands and helpers are not available from `saku shell`.
+`saku-<name>`'s manual page with `man` from `$PATH` when available. As in zypper, global options
+before a helper are rejected with the invalid-arguments exit code `3`
+(`Subcommand saku-<name> does not support saku global options.`), and helpers are not available
+from `saku shell` (the shell prints `shell does not support execution of subcommands.` and
+returns `3`). A helper named directly with a non-executable file returns `126` in saku (zypper
+treats it as an unknown command).
 
 ## Differences from zypper
 
@@ -264,8 +268,11 @@ Real differences from zypper:
   than zypper's informational `104`.
 - External `saku-*` subcommands are supported from the subcommand directory and `$PATH` (see
   **Subcommands**); `$SAKU_SUBCOMMAND_SEARCH_PATH` replaces zypper.conf's
-  `subcommand.seachSubcommandInPath`, and `saku help <name>` relies on `man`. Global options before
-  a helper are not supported, matching zypper, and helpers are not available inside `saku shell`.
+  `subcommand.seachSubcommandInPath`, and `saku help <name>` relies on `man` from `$PATH` rather
+  than the fixed `/usr/bin/man`. Global options before a helper are rejected with zypper's
+  invalid-arguments exit code `3`, and helpers are rejected inside `saku shell` with the same
+  code. Directly invoking a non-executable `saku-<name>` reports exit `126` instead of zypper's
+  unknown-command syntax error `2`.
 - `--releasever` overrides `$releasever` for repository variable expansion only (the same
   `ZYPP_REPO_RELEASEVER` mechanism zypper uses); it does not change `targetos`, the target
   distribution or the solver. `--plus-repo` repositories are temporary (`~plus-repo-N`), never
@@ -276,15 +283,34 @@ Real differences from zypper:
   `--status`/`--dry-run`, `--delete` (default) and `--no-delete`. Existing source RPMs are matched
   by their `<name>-<evr>.<src|nosrc>.rpm` filename rather than by reading RPM headers, and missing
   source packages require an enabled repository providing the matching `srcpackage`.
-- `download` writes RPMs to `--directory DIR` (default `.`) rather than zypper's package cache.
+- `download` stores RPMs in libzypp's package cache by default, like zypper:
+  `/var/cache/zypp/packages` relative to `--root`, `<cache-dir>/packages` with `--cache-dir`,
+  or `--pkg-cache-dir` directly. For non-root users an unwritable default cache falls back to
+  `$XDG_CACHE_HOME/zypp/packages` (`$HOME/.cache/zypp/packages`), and an unusable cache exits `5`
+  (privileges), matching zypper. saku additionally accepts `-d`/`--directory DIR` (alias
+  `--download-dir`) to copy downloaded files to another directory; zypper has no such option.
   `--all-matches` downloads the best version per matched package and may include dependencies
   selected by the solver.
 - `removelocale` removes installed language packages that support the removed locales unless a
   remaining requested locale still needs them (`--no-packages` only updates the locale list).
   Like zypper, it works from the installed package set and does not refresh repositories.
   `addlocale` installs matching packages unless `--no-packages` is given.
-- `source-install` and `removeptf` use libzypp's solver on a best-effort basis. `source-install`
-  requires source package metadata from an enabled repository.
+- `source-install` and `removeptf` use libzypp's solver on a best-effort basis.
+  `source-install` looks up source packages by name or version and falls back from a
+  named binary package to its source package like zypper's `source_find`.
+  `-d`/`--build-deps-only` adds the source package's build requirements, `-D`/`--no-build-deps`
+  installs the source package without build dependencies (installed through libzypp after the
+  transaction), and the two flags conflict. With `--download-only` a standalone source package
+  is retrieved without installing it. Remaining gaps: the mock backend has no source package
+  metadata (every name fails with `source package not found`, or warns with
+  `--ignore-unknown`), a wildcard source spec matching several packages installs only one best
+  match, and local `.src.rpm` arguments are not staged as temporary repositories.
+  `removeptf` deselects installed packages in the solver (using a conflict for locked packages),
+  so dependants are preferably replaced by official updates rather than removed, matching
+  zypper's removal semantics. Remaining gaps: only plain removal arguments are accepted
+  (explicit `+`/`~` install modifiers are not implemented), install-only options such as
+  `--force`, `--oldpackage`, `--from` and `--allow-unsigned-rpm` are not offered, and the mock
+  backend treats `removeptf` as a plain remove because it has no dependency/PTF metadata.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
   plugins. Some legacy short aliases (`-r`, `-R`, `-l`) cannot be used with `modifyservice` because
   saku reserves them as global options; the long forms work.

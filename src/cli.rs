@@ -180,6 +180,125 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// Whether `name` is a built-in saku command (or built-in help aliases).
+pub fn is_builtin_command(name: &str) -> bool {
+    if matches!(name, "help" | "?" | "subcommand") {
+        return true;
+    }
+    <Cli as CommandFactory>::command()
+        .get_subcommands()
+        .any(|command| {
+            command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
+        })
+}
+
+/// Where the command starts in `args` after leading global options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadingCommand {
+    pub index: usize,
+    /// False when an unrecognized global option appeared before the command.
+    pub known_globals: bool,
+}
+
+/// Find the first positional command after the leading global options.
+///
+/// `args` should already have been passed through [`normalize_cli_args`].
+pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
+    use std::collections::HashMap;
+
+    let command = <Cli as CommandFactory>::command();
+    let mut long: HashMap<String, bool> = HashMap::new();
+    let mut short: HashMap<char, bool> = HashMap::new();
+    for arg in command.get_arguments() {
+        let takes_value = arg.get_action().takes_values();
+        if let Some(name) = arg.get_long() {
+            long.insert(format!("--{name}"), takes_value);
+        }
+        if let Some(aliases) = arg.get_long_and_visible_aliases() {
+            for alias in aliases {
+                long.insert(format!("--{alias}"), takes_value);
+            }
+        }
+        if let Some(name) = arg.get_short() {
+            short.insert(name, takes_value);
+        }
+        if let Some(aliases) = arg.get_all_short_aliases() {
+            for alias in aliases {
+                short.insert(alias, takes_value);
+            }
+        }
+    }
+    // Clap generates these itself, so they are not in `get_arguments()`.
+    long.entry("--help".into()).or_insert(false);
+    long.entry("--version".into()).or_insert(false);
+    short.entry('h').or_insert(false);
+    short.entry('V').or_insert(false);
+
+    let mut known_globals = true;
+    let mut skip_next = false;
+    let mut end_options = false;
+    let mut index = 1;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            return Some(LeadingCommand {
+                index,
+                known_globals,
+            });
+        };
+        if skip_next {
+            skip_next = false;
+            index += 1;
+            continue;
+        }
+        if end_options || !text.starts_with('-') || text == "-" {
+            return Some(LeadingCommand {
+                index,
+                known_globals,
+            });
+        }
+        if text == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if let Some(long_arg) = text.strip_prefix("--") {
+            let (name, has_value) = match long_arg.split_once('=') {
+                Some((name, _)) => (format!("--{name}"), true),
+                None => (text.to_string(), false),
+            };
+            match long.get(&name) {
+                Some(true) if !has_value => skip_next = true,
+                Some(_) => {}
+                None => known_globals = false,
+            }
+            index += 1;
+            continue;
+        }
+        let body = &text[1..];
+        let mut takes_next = false;
+        for (pos, ch) in body.char_indices() {
+            match short.get(&ch) {
+                Some(true) => {
+                    if body[pos + ch.len_utf8()..].is_empty() {
+                        takes_next = true;
+                    }
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    known_globals = false;
+                    break;
+                }
+            }
+        }
+        if takes_next {
+            skip_next = true;
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Rewrite accepted zypper shorthands before clap parses them:
 /// - global `-p` is translated to `--plus-repo`, except for subcommands that
 ///   define their own `-p` option
@@ -1053,15 +1172,15 @@ pub enum Command {
         #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
         from: Vec<String>,
 
-        /// Destination directory (default: current directory; zypper uses its package cache)
+        /// Destination directory (default: zypper's package cache; see
+        /// --pkg-cache-dir, --cache-dir and --root)
         #[arg(
             short = 'd',
             long = "directory",
             alias = "download-dir",
-            value_name = "DIR",
-            default_value = "."
+            value_name = "DIR"
         )]
-        directory: PathBuf,
+        directory: Option<PathBuf>,
 
         /// Download all packages and capabilities matching the arguments
         #[arg(long = "all-matches")]
@@ -1189,7 +1308,11 @@ pub enum Command {
         build_deps_only: bool,
 
         /// Do not install build dependencies
-        #[arg(short = 'D', long = "no-build-deps")]
+        #[arg(
+            short = 'D',
+            long = "no-build-deps",
+            conflicts_with = "build_deps_only"
+        )]
         no_build_deps: bool,
 
         /// Solve and print the transaction without committing

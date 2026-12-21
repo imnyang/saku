@@ -18,6 +18,10 @@ use std::process::{Command, ExitCode, Stdio};
 /// Default directory for `saku-*` helper executables.
 pub const EXEC_DIR: &str = "/usr/lib/saku/commands";
 
+/// zypper's `ZYPPER_EXIT_ERR_INVALID_ARGS`, used when a helper is invoked with
+/// global options or from the shell.
+pub const EXIT_INVALID_ARGS: u8 = 3;
+
 const PREFIX: &str = "saku-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,13 +209,10 @@ pub fn execute(subcommand: &Subcommand, args: &[OsString]) -> ExitCode {
 
 /// Show the manual page for a helper, as `zypper help <subcommand>` does.
 pub fn show_manual(subcommand: &Subcommand) -> ExitCode {
-    match Command::new("/usr/bin/man")
-        .arg(&subcommand.file_name)
-        .status()
-    {
+    match Command::new("man").arg(&subcommand.file_name).status() {
         Ok(status) => match status.code() {
             Some(code) => ExitCode::from(code as u8),
-            None => ExitCode::from(1),
+            None => ExitCode::from(128u8.saturating_add(status.signal().unwrap_or(0) as u8)),
         },
         Err(err) => {
             eprintln!(

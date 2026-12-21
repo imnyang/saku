@@ -519,6 +519,10 @@ struct saku_ctx {
 
     std::string pending_plan_id;
     zypp::sat::Transaction pending_transaction;
+    /// Source packages requested without build dependencies; libzypp's
+    /// resolver deliberately skips source packages there, so they are
+    /// installed via ZYpp::installSrcPackage after the transaction commit.
+    std::vector<zypp::SrcPackage::constPtr> pending_source_packages;
     unsigned long pending_download_bytes = 0;
     long long pending_install_bytes = 0;
     unsigned long next_plan = 1;
@@ -1667,6 +1671,93 @@ Selection find_selection(const std::string& spec, bool installed_only,
     } catch (...) {
         return installed_only ? Selection() : exact;
     }
+}
+
+Selection selection_from_best(const zypp::PoolQuery& query, const zypp::ResKind& kind) {
+    zypp::PoolItemBest best(query.begin(), query.end());
+    Selection selection;
+    selection.kind = kind;
+    for (const auto& item : best) {
+        if (!item) {
+            continue;
+        }
+        selection.add_item(item);
+        if (selection.name.empty()) {
+            selection.name = item.satSolvable().name();
+        }
+    }
+    if (selection.exists) {
+        selection.sort_items();
+    }
+    return selection;
+}
+
+/// Match a binary or source package by name/glob/version, like zypper's
+/// source_find() first step (names only, no capability provides).
+Selection find_named_selection(const std::string& spec, const zypp::ResKind& kind) {
+    try {
+        const zypp::Capability cap(spec);
+        if (!cap) {
+            return Selection();
+        }
+        const zypp::sat::Solvable::SplitIdent splid(kind, cap.detail().name());
+        zypp::PoolQuery query;
+        query.setMatchGlob();
+        query.setCaseSensitive(true);
+        query.addKind(kind);
+        query.addDependency(zypp::sat::SolvAttr::name, splid.name().asString(),
+                            cap.detail().op(), cap.detail().ed(),
+                            zypp::Arch(cap.detail().arch()));
+        return selection_from_best(query, kind);
+    } catch (...) {
+        return Selection();
+    }
+}
+
+/// Resolve a `source-install` argument the way zypper's source_find() does:
+/// source packages by name first, then the source package of a named binary.
+Selection find_source_selection(const std::string& spec) {
+    Selection source = find_named_selection(spec, zypp::ResKind::srcpackage);
+    if (source.exists) {
+        return source;
+    }
+    const Selection binary = find_named_selection(spec, zypp::ResKind::package);
+    if (!binary.exists) {
+        return source;
+    }
+    for (const auto& item : binary.available) {
+        const zypp::Package::constPtr pkg =
+            zypp::asKind<zypp::Package>(item.satSolvable());
+        if (!pkg) {
+            continue;
+        }
+        const std::string source_name = pkg->sourcePkgName();
+        if (source_name.empty()) {
+            continue;
+        }
+        const zypp::Edition source_edition = pkg->sourcePkgEdition();
+        const Selection all = Selection::find(zypp::ResKind::srcpackage, source_name);
+        Selection matched;
+        matched.kind = zypp::ResKind::srcpackage;
+        matched.name = source_name;
+        for (const auto& candidate : all.installed) {
+            if (candidate->edition() == source_edition) {
+                matched.add_item(candidate);
+            }
+        }
+        for (const auto& candidate : all.available) {
+            if (candidate->edition() == source_edition) {
+                matched.add_item(candidate);
+            }
+        }
+        if (matched.exists) {
+            matched.sort_items();
+            if (matched.candidate_obj()) {
+                return matched;
+            }
+        }
+    }
+    return Selection();
 }
 
 zypp::PoolItem find_from_repo_item(const std::string& spec, const zypp::ResKind& kind,
@@ -3077,6 +3168,31 @@ std::string plan_json(saku_ctx& ctx, const zypp::sat::Transaction& transaction,
                           is_requested(name, solv, requested_names));
         out.end_object();
     }
+    // Source packages selected with `source-install --no-build-deps` are
+    // installed outside the solver transaction; still report them in the plan.
+    for (const auto& source : ctx.pending_source_packages) {
+        if (!source) {
+            continue;
+        }
+        const zypp::sat::Solvable solv = source->satSolvable();
+        try {
+            download_bytes += solv.lookupNumAttribute(zypp::sat::SolvAttr::downloadsize);
+            install_bytes += static_cast<long long>(
+                solv.lookupNumAttribute(zypp::sat::SolvAttr::installsize));
+        } catch (...) {
+        }
+        out.begin_object();
+        out.string_field("kind", "install");
+        out.string_field("name", solv.name());
+        out.string_field("arch", solv.arch().asString());
+        out.string_field("repo", safe_repo_alias(solv));
+        out.key("version_before");
+        out.null();
+        out.key("version_after");
+        out.string(solv.edition().asString());
+        out.boolean_field("requested", is_requested(solv.name(), solv, requested_names));
+        out.end_object();
+    }
 
     out.end_array();
     out.number_field("download_bytes", download_bytes);
@@ -3198,6 +3314,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                             void* problem_userdata) {
     const auto start = Clock::now();
     const bool ignore_unknown = ctx.ignore_unknown;
+    ctx.pending_source_packages.clear();
     cleanup_local_rpm_staging(ctx);
     // Removal only needs the installed packages, like zypper: loading every
     // repository cache adds no solvables the solver could use for a removal.
@@ -3515,6 +3632,10 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             throw_resolution_failure(*resolver);
         }
     } else if (action == "removeptf") {
+        // removeptf is install with the remove modifier: prefer replacing
+        // dependants over removing them as well. Deselecting the PTF (rather
+        // than forcing a conflict) lets the solver upgrade dependants to an
+        // official update; locked packages go through a solver conflict.
         for (const auto& spec : specs) {
             Selection selectable = find_selection(spec, true, kind);
             if (!selectable.exists || !selectable.installed_obj()) {
@@ -3525,11 +3646,11 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                 throw zypp::Exception("package/capability not installed: " + spec);
             }
             mark_requested(requested_names, selectable);
-            const zypp::sat::Solvable solv =
-                selectable.installed_obj().satSolvable();
-            zypp::Capability capability(solv.arch(), solv.name(), zypp::Rel::EQ,
-                                         solv.edition(), solv.kind());
-            resolver->addConflict(capability);
+            if (selectable.has_locks()) {
+                add_lock_conflict(*resolver, selectable.installed_obj());
+                continue;
+            }
+            selectable.installed_obj().status().setToBeUninstalled(zypp::ResStatus::USER);
         }
         if (!solve_with_prompts(*resolver, [&]() { return resolver->resolvePool(); },
                                 problem_callback, problem_userdata)) {
@@ -3541,8 +3662,7 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
         }
         resolver->setSolveSrcPackages(!no_build_deps);
         for (const auto& spec : specs) {
-            Selection selectable =
-                find_selection(spec, false, zypp::ResKind::srcpackage);
+            Selection selectable = find_source_selection(spec);
             if (!selectable.exists) {
                 if (ignore_unknown) {
                     warnings.push_back("source package not found: " + spec);
@@ -3566,6 +3686,24 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                     candidate.satSolvable().dep_requires();
                 for (const auto& capability : requires) {
                     resolver->addRequire(capability);
+                }
+            } else if (no_build_deps) {
+                // libzypp's solver skips source packages unless they are
+                // explicitly solved; install this one standalone after commit.
+                const zypp::SrcPackage::constPtr source =
+                    zypp::asKind<zypp::SrcPackage>(candidate.satSolvable());
+                if (!source) {
+                    throw zypp::Exception(
+                        "source package has no installable candidate: " + spec);
+                }
+                const bool duplicate = std::any_of(
+                    ctx.pending_source_packages.begin(),
+                    ctx.pending_source_packages.end(),
+                    [&](const zypp::SrcPackage::constPtr& existing) {
+                        return existing->satSolvable().ident() == candidate.satSolvable().ident();
+                    });
+                if (!duplicate) {
+                    ctx.pending_source_packages.push_back(source);
                 }
             } else if (!selectable.set_on_system(candidate, zypp::ResStatus::USER)) {
                 throw zypp::Exception("cannot select source package: " + spec);
@@ -4810,7 +4948,8 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         }
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
 
-        const size_t actions = ctx->pending_transaction.actionSize();
+        const size_t actions = ctx->pending_transaction.actionSize()
+            + ctx->pending_source_packages.size();
         const unsigned long download_bytes = ctx->pending_download_bytes;
         const long long install_bytes = ctx->pending_install_bytes;
         bool reboot_required = false;
@@ -4847,6 +4986,7 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
                 ctx->progress.install_total++;
             }
         }
+        ctx->progress.install_total += ctx->pending_source_packages.size();
         struct ProgressGuard {
             saku_detail::ProgressBridge& bridge;
             ~ProgressGuard() {
@@ -4881,6 +5021,23 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         if (!result.allDone() && !(dry && result.noError())) {
             throw zypp::Exception("transaction commit failed");
         }
+        if (dry_run == 0 && !ctx->pending_source_packages.empty()) {
+            // Mirrors zypper's install_src_pkgs(): --download-only retrieves
+            // the source rpm, otherwise rpm installs it (source packages are
+            // install-only and never part of the target transaction).
+            for (const auto& source : ctx->pending_source_packages) {
+                if (!source) {
+                    continue;
+                }
+                if (download_only != 0 || mode == zypp::DownloadOnly) {
+                    zypp::ManagedFile localfile = ctx->zypp->provideSrcPackage(source);
+                    (void)localfile;
+                } else {
+                    ctx->zypp->installSrcPackage(source);
+                }
+            }
+        }
+        ctx->pending_source_packages.clear();
 
         ctx->pending_plan_id.clear();
         ctx->pool_loaded = false;

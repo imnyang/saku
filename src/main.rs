@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
-use saku::cli::Cli;
+use clap::Parser;
+use saku::cli::{Cli, is_builtin_command};
 
 fn main() -> ExitCode {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -48,11 +48,8 @@ fn main() -> ExitCode {
                 saku::subcommand::Lookup::Executable(subcommand) => {
                     return saku::subcommand::show_manual(&subcommand);
                 }
-                saku::subcommand::Lookup::NotExecutable(path) => {
-                    eprintln!("saku: subcommand '{}' is not executable", path.display());
-                    return ExitCode::from(126);
+                saku::subcommand::Lookup::NotExecutable(_) | saku::subcommand::Lookup::NotFound => {
                 }
-                saku::subcommand::Lookup::NotFound => {}
             }
         } else if !first.starts_with('-') && first != "?" && !is_builtin_command(first) {
             match saku::subcommand::find(std::path::Path::new("/"), first) {
@@ -70,6 +67,37 @@ fn main() -> ExitCode {
     }
 
     let args = saku::cli::normalize_cli_args(args);
+    // zypper rejects global options combined with external subcommands
+    // rather than forwarding them or silently ignoring the command.
+    if let Some(leading) = saku::cli::leading_command(&args)
+        && leading.index > 1
+        && leading.known_globals
+        && let Some(name) = args[leading.index].to_str()
+        && !name.starts_with('-')
+        && !is_builtin_command(name)
+        && let saku::subcommand::Lookup::Executable(subcommand) =
+            saku::subcommand::find(std::path::Path::new("/"), name)
+    {
+        let leading_args = &args[1..leading.index];
+        let has_flag = |long: &str, short: &str| {
+            leading_args
+                .iter()
+                .any(|arg| matches!(arg.to_str(), Some(value) if value == long || value == short))
+        };
+        if has_flag("--help", "-h") {
+            return saku::subcommand::show_manual(&subcommand);
+        }
+        if has_flag("--version", "-V") {
+            // Let clap handle the global version action.
+        } else {
+            eprintln!(
+                "saku: Subcommand {} does not support saku global options.",
+                subcommand.file_name
+            );
+            eprintln!("Type 'saku help <COMMAND>' to get command-specific help.");
+            return ExitCode::from(saku::subcommand::EXIT_INVALID_ARGS);
+        }
+    }
     let cli = Cli::parse_from(args);
 
     match saku::run_with_exit_code(cli) {
@@ -79,15 +107,4 @@ fn main() -> ExitCode {
             ExitCode::from(err.exit_code())
         }
     }
-}
-
-fn is_builtin_command(name: &str) -> bool {
-    if matches!(name, "help" | "?" | "subcommand") {
-        return true;
-    }
-    <Cli as CommandFactory>::command()
-        .get_subcommands()
-        .any(|command| {
-            command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
-        })
 }

@@ -760,6 +760,82 @@ fn real_install_dry_run_resolves_real_plan() {
 }
 
 #[test]
+fn real_download_dry_run_reports_package_cache() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let pkg = real_pkg();
+    let value = run_saku(&["--json", "download", &pkg, "--dry-run", "--no-refresh"]);
+    assert_eq!(value["dry_run"], true);
+    assert!(value["result"].is_null());
+    let directory = value["directory"].as_str().expect("directory string");
+    assert!(
+        Path::new(directory).ends_with("zypp/packages"),
+        "download must default to libzypp's package cache, got {directory}"
+    );
+    assert!(
+        value["plan"]["actions"]
+            .as_array()
+            .expect("actions array")
+            .iter()
+            .any(|action| action["name"] == pkg),
+        "{value}"
+    );
+}
+
+#[test]
+fn real_source_install_and_removeptf_ignore_unknown() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let source = run_saku(&[
+        "--json",
+        "--ignore-unknown",
+        "source-install",
+        "saku-no-such-source",
+        "--dry-run",
+        "--no-refresh",
+    ]);
+    assert_eq!(source["dry_run"], true);
+    assert!(source["plan"]["actions"].as_array().unwrap().is_empty());
+    assert!(
+        source["plan"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("saku-no-such-source")),
+        "{source}"
+    );
+
+    let ptf = run_saku(&[
+        "--json",
+        "--ignore-unknown",
+        "removeptf",
+        "saku-no-such-ptf",
+        "--dry-run",
+        "--no-refresh",
+    ]);
+    assert_eq!(ptf["dry_run"], true);
+    assert!(ptf["plan"]["actions"].as_array().unwrap().is_empty());
+    assert!(
+        ptf["plan"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("saku-no-such-ptf")),
+        "{ptf}"
+    );
+}
+
+#[test]
 fn real_search_finds_available_package() {
     if !real_enabled() {
         return skip_real();

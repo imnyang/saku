@@ -752,6 +752,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 };
                 ctx.backend.resolve(&request, &mut conflicts)?
             };
+            let explicit_directory = directory.is_some();
+            let directory = directory.unwrap_or_else(|| ctx.backend.package_cache_dir());
             let directory_label = directory.display().to_string();
             if dry_run {
                 if ctx.out.json_mode() {
@@ -788,7 +790,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             let report = ctx
                 .backend
                 .commit(&plan.id, true, DownloadMode::Only, ctx.out)?;
-            std::fs::create_dir_all(&directory)?;
+            if explicit_directory {
+                std::fs::create_dir_all(&directory)?;
+            }
             let mut downloaded = Vec::new();
             for file in files {
                 let source = if file.cached.is_file() {
@@ -801,12 +805,22 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                         file.name
                     )));
                 };
-                let name = Path::new(&file.name)
-                    .file_name()
-                    .map(|name| name.to_os_string())
-                    .unwrap_or_else(|| "package.rpm".into());
-                let destination = directory.join(name);
-                std::fs::copy(&source, &destination)?;
+                // The default destination is the package cache itself, where
+                // libzypp already placed the file; only copy when the caller
+                // asked for an explicit directory.
+                let destination = if explicit_directory {
+                    let name = Path::new(&file.name)
+                        .file_name()
+                        .map(|name| name.to_os_string())
+                        .unwrap_or_else(|| "package.rpm".into());
+                    let destination = directory.join(name);
+                    if destination != source {
+                        std::fs::copy(&source, &destination)?;
+                    }
+                    destination
+                } else {
+                    source
+                };
                 downloaded.push(destination.display().to_string());
             }
             if ctx.out.json_mode() {

@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.4.0
+Version:        0.5.0
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later
@@ -45,6 +45,10 @@ install -d %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/saku.1*
 
 %changelog
+* Mon Dec 21 2026 imnyang <imnyang@pm.me> - 0.5.0-0
+- Add XML output, table styles, promptids, source-download, subcommand helpers,
+  releasever/plus-repo and remaining global options, exit-code alignment,
+  locale performance/atomicity/removal, self-update hardening, and downloader tests
 * Mon Dec 21 2026 imnyang <imnyang@pm.me> - 0.4.0-0
 - Add zypper-compatible command aliases, options, services/locales/download/verify,
   parallel mirrorlist/metalink downloads, range resume, and self-update checksum hardening

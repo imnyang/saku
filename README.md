@@ -27,7 +27,7 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.4.0. It is developed and primarily tested on openSUSE Tumbleweed; CI
+This is version 0.5.0. It is developed and primarily tested on openSUSE Tumbleweed; CI
 also builds and runs the offline libzypp and mock tests on openSUSE Leap.
 
 ## Benchmarks

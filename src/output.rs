@@ -1936,7 +1936,6 @@ impl Printer {
     pub fn services_with_repos(&self, services: &[Service], repos: &[Repo]) {
         if self.xml {
             self.push_xml(xmlout::services(services, repos));
-            return;
         }
     }
 

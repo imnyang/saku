@@ -1442,12 +1442,12 @@ fn root_distribution_version(root: &Path) -> String {
         }
     }
     let product = root.join("etc/products.d/baseproduct");
-    if let Ok(content) = fs::read_to_string(product) {
-        if let Some(start) = content.find("<version>") {
-            let rest = &content[start + "<version>".len()..];
-            if let Some((version, _)) = rest.split_once("</version>") {
-                return version.trim().to_string();
-            }
+    if let Ok(content) = fs::read_to_string(product)
+        && let Some(start) = content.find("<version>")
+    {
+        let rest = &content[start + "<version>".len()..];
+        if let Some((version, _)) = rest.split_once("</version>") {
+            return version.trim().to_string();
         }
     }
     String::new()

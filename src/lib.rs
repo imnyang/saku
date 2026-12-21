@@ -52,20 +52,20 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
         output::print_prompt_ids();
         return Ok(ExitCode::SUCCESS);
     }
-    if cli.xmlout {
-        match cli.command.as_ref() {
+    if cli.xmlout
+        && matches!(
+            cli.command.as_ref(),
             Some(
                 Command::Shell
-                | Command::SelfUpdate { .. }
-                | Command::Completions { .. }
-                | Command::Man,
-            ) => {
-                return Err(error::Error::Backend(
-                    "XML output is not supported for this command".into(),
-                ));
-            }
-            _ => {}
-        }
+                    | Command::SelfUpdate { .. }
+                    | Command::Completions { .. }
+                    | Command::Man
+            )
+        )
+    {
+        return Err(error::Error::Backend(
+            "XML output is not supported for this command".into(),
+        ));
     }
     if matches!(cli.command.as_ref(), Some(Command::Shell)) {
         return run_shell(&cli);

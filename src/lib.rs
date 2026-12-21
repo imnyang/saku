@@ -35,6 +35,8 @@ fn output_options(cli: &Cli) -> OutputOptions {
         terse: cli.terse,
         no_abbrev: cli.no_abbrev,
         xml: cli.xmlout,
+        table_style: cli.table_style,
+        prompt_ids: cli.promptids,
     }
 }
 
@@ -46,71 +48,89 @@ pub fn run(cli: Cli) -> Result<()> {
 /// Like [`run`], but returns the process exit code (e.g. 102 for
 /// `needs-rebooting` when a reboot is suggested).
 pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
-    if cli.xmlout
-        && matches!(
-            &cli.command,
-            Command::Shell
+    if cli.promptids && cli.command.is_none() {
+        output::print_prompt_ids();
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cli.xmlout {
+        match cli.command.as_ref() {
+            Some(
+                Command::Shell
                 | Command::SelfUpdate { .. }
                 | Command::Completions { .. }
-                | Command::Man
-        )
-    {
-        return Err(error::Error::Backend(
-            "XML output is not supported for this command".into(),
-        ));
+                | Command::Man,
+            ) => {
+                return Err(error::Error::Backend(
+                    "XML output is not supported for this command".into(),
+                ));
+            }
+            _ => {}
+        }
     }
-    if matches!(&cli.command, Command::Shell) {
+    if matches!(cli.command.as_ref(), Some(Command::Shell)) {
         return run_shell(&cli);
     }
 
-    match &cli.command {
-        Command::Completions { shell } => {
-            clap_complete::generate(*shell, &mut Cli::command(), "saku", &mut std::io::stdout());
-            return Ok(ExitCode::SUCCESS);
-        }
-        Command::Man => {
-            clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        Command::SelfUpdate { prefix, check } => {
-            let printer =
-                Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
-            if *check {
-                let report = self_update::check()?;
-                if printer.json_mode() {
-                    printer.emit_json(&serde_json::json!({ "self_update": report }));
-                } else if report.update_available {
-                    printer.note(format!(
-                        "Update available: saku {} -> {} (run 'sudo saku self-update')",
-                        report.current_version, report.latest_version
-                    ));
-                } else {
-                    printer.note(format!("saku {} is up to date.", report.current_version));
-                }
-            } else {
-                let report = self_update::run(prefix.as_deref())?;
-                if printer.json_mode() {
-                    printer.emit_json(&serde_json::json!({ "self_update": report }));
-                } else if report.updated {
-                    printer.note(format!(
-                        "Updated saku {} to {} ({})",
-                        report.current_version, report.latest_version, report.path
-                    ));
-                } else {
-                    printer.note(format!(
-                        "saku {} is already up to date.",
-                        report.current_version
-                    ));
-                }
+    if let Some(command) = &cli.command {
+        match command {
+            Command::Completions { shell } => {
+                clap_complete::generate(
+                    *shell,
+                    &mut Cli::command(),
+                    "saku",
+                    &mut std::io::stdout(),
+                );
+                return Ok(ExitCode::SUCCESS);
             }
-            return Ok(ExitCode::SUCCESS);
+            Command::Man => {
+                clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Command::SelfUpdate { prefix, check } => {
+                let printer =
+                    Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
+                if *check {
+                    let report = self_update::check()?;
+                    if printer.json_mode() {
+                        printer.emit_json(&serde_json::json!({ "self_update": report }));
+                    } else if report.update_available {
+                        printer.note(format!(
+                            "Update available: saku {} -> {} (run 'sudo saku self-update')",
+                            report.current_version, report.latest_version
+                        ));
+                    } else {
+                        printer.note(format!("saku {} is up to date.", report.current_version));
+                    }
+                } else {
+                    let report = self_update::run(prefix.as_deref())?;
+                    if printer.json_mode() {
+                        printer.emit_json(&serde_json::json!({ "self_update": report }));
+                    } else if report.updated {
+                        printer.note(format!(
+                            "Updated saku {} to {} ({})",
+                            report.current_version, report.latest_version, report.path
+                        ));
+                    } else {
+                        printer.note(format!(
+                            "saku {} is already up to date.",
+                            report.current_version
+                        ));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => {}
         }
-        _ => {}
     }
+    let Some(command) = cli.command.clone() else {
+        return Err(error::Error::Backend(
+            "a subcommand is required (try 'saku --help')".into(),
+        ));
+    };
 
     let mut printer =
         Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
-    let result = run_command(cli, &mut printer);
+    let result = run_command(cli, command, &mut printer);
     if printer.xml_mode() {
         if let Err(err) = &result {
             printer.xml_error(&err.to_string());
@@ -120,7 +140,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     result
 }
 
-fn run_command(cli: Cli, printer: &mut Printer) -> Result<ExitCode> {
+fn run_command(cli: Cli, command: Command, printer: &mut Printer) -> Result<ExitCode> {
     let mut config = Config::resolve(
         cli.root.clone(),
         cli.gpg_auto_import_keys,
@@ -151,7 +171,7 @@ fn run_command(cli: Cli, printer: &mut Printer) -> Result<ExitCode> {
 
     commands::dispatch(
         backend.as_ref(),
-        cli.command,
+        command,
         printer,
         cli.no_refresh,
         cli.non_interactive,
@@ -210,7 +230,7 @@ fn run_shell(outer: &Cli) -> Result<ExitCode> {
         };
         let mut command = parsed;
         merge_shell_options(&mut command, outer);
-        if matches!(&command.command, Command::Shell) {
+        if matches!(&command.command, Some(Command::Shell)) {
             eprintln!("saku: nested shell is not supported");
             last_code = ExitCode::FAILURE;
             continue;
@@ -268,6 +288,10 @@ fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
     inner.no_refresh |= outer.no_refresh;
     inner.auto_agree_with_licenses |= outer.auto_agree_with_licenses;
     inner.auto_agree_with_product_licenses |= outer.auto_agree_with_product_licenses;
+    if inner.table_style.is_none() {
+        inner.table_style = outer.table_style;
+    }
+    inner.promptids |= outer.promptids;
 }
 
 fn split_shell_line(line: &str) -> Vec<String> {

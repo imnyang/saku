@@ -187,6 +187,9 @@ pub trait Backend {
     /// Short backend name used in diagnostics.
     fn name(&self) -> &'static str;
 
+    /// Target root directory (used to resolve root-relative paths).
+    fn root(&self) -> &Path;
+
     fn repos(&self) -> Result<Vec<Repo>>;
     /// Hide all repositories except `aliases` from repository-based commands.
     fn set_repo_filter(&self, aliases: &[String]) -> Result<()>;
@@ -303,6 +306,12 @@ pub trait Backend {
     fn refresh_services(&self, force: bool, restore_status: bool) -> Result<()>;
     /// Files a resolved plan needs, resolved to their libzypp cache locations.
     fn plan_downloads(&self, plan_id: &str) -> Result<Vec<PlanDownload>>;
+
+    /// Source packages corresponding to installed binary packages
+    /// (zypper `source-download`).
+    fn source_packages(&self) -> Result<Vec<SourcePackage>>;
+    /// Download one source package to `destination`.
+    fn download_source_package(&self, package: &SourcePackage, destination: &Path) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +714,24 @@ pub struct ModifyServiceRequest {
     pub rr_to_disable: Vec<String>,
     pub cl_to_enable: bool,
     pub cl_to_disable: bool,
+}
+
+/// A source package needed to cover installed binary packages
+/// (zypper `source-download`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePackage {
+    /// Source package name (without version or `.src` suffix).
+    pub name: String,
+    /// Source package edition (epoch:version-release).
+    pub version: String,
+    /// Source package type, `src` or `nosrc`.
+    pub arch: String,
+    /// Full source package identifier: `name-version.arch`.
+    pub longname: String,
+    /// Installed binary packages built from this source package, formatted as
+    /// `name-version.arch`.
+    #[serde(default)]
+    pub installed_packages: Vec<String>,
 }
 
 /// A file a download plan will fetch.

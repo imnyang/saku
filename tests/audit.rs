@@ -55,6 +55,7 @@ fn zypper_commands_and_aliases_are_accepted() {
         "ve",
         "source-install",
         "si",
+        "source-download",
         "install-new-recommends",
         "inr",
         "update",
@@ -144,6 +145,9 @@ fn supported_global_options_parse() {
         vec!["--reposd-dir", "tests/fixtures/repos.d", "--json", "repos"],
         vec!["--cache-dir", cache_str, "--json", "repos"],
         vec!["--userdata", "test-id", "--json", "repos"],
+        vec!["--table-style", "0", "--json", "repos"],
+        vec!["-s", "1", "--json", "repos"],
+        vec!["--json", "repos", "--table-style", "10"],
         vec![
             "--non-interactive-include-reboot-patches",
             "--json",
@@ -196,4 +200,57 @@ fn xmlout_conflicts_with_json_and_terse() {
             "stderr: {stderr}"
         );
     }
+}
+
+#[test]
+fn table_style_values_and_promptids_behave_like_zypper() {
+    for style in 0..=11 {
+        let output = run(&["--table-style", &style.to_string(), "--json", "repos"]);
+        assert!(
+            output.status.success(),
+            "table style {style} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for invalid in ["12", "99", "nope"] {
+        let output = run(&["--table-style", invalid, "repos"]);
+        assert!(!output.status.success(), "style {invalid} should fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Invalid table style") && stderr.contains("0 to 11"),
+            "unexpected error for {invalid}: {stderr}"
+        );
+    }
+
+    let promptids = run(&["--promptids"]);
+    assert!(
+        promptids.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&promptids.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&promptids.stdout);
+    for expected in [
+        "PROMPT_YN_INST_REMOVE_CONTINUE=0",
+        "PROMPT_DEP_RESOLVE=1",
+        "PROMPT_YN_LICENSE_AGREE=10",
+        "PROMPT_YN_GPG_KEY_TRUST=14",
+        "PROMPT_YN_RUN_SEARCH_PACKAGES=25",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "stdout: {stdout}"
+        );
+    }
+    assert_eq!(stdout.lines().count(), 25);
+    assert!(!stdout.contains("PROMPT_YN_GPG_KEY_IMPORT_TRUSTED"));
+
+    // With a command, --promptids enables prompt markers instead of exiting.
+    let combined = run(&["--promptids", "--json", "repos"]);
+    assert!(combined.status.success());
+    assert!(
+        String::from_utf8_lossy(&combined.stdout).contains("\"repos\""),
+        "stdout: {}",
+        String::from_utf8_lossy(&combined.stdout)
+    );
 }

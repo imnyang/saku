@@ -11,7 +11,7 @@ use crate::backend::{
     ModifyRepoRequest, ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense,
     Patch, PatchReference, PlanAction, PlanActionGroup, PlanActionKind, PlanDownload, PlanRequest,
     ProcessFile, ProcessInfo, RefreshReport, Repo, RepoRefresh, SearchOptions, Service,
-    TransactionPlan, read_requested_locales, write_requested_locales,
+    SourcePackage, TransactionPlan, read_requested_locales, write_requested_locales,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -153,6 +153,10 @@ impl MockBackend {
 impl Backend for MockBackend {
     fn name(&self) -> &'static str {
         "mock"
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
     }
 
     fn repos(&self) -> Result<Vec<Repo>> {
@@ -1107,6 +1111,67 @@ impl Backend for MockBackend {
                 }
             })
             .collect())
+    }
+
+    fn source_packages(&self) -> Result<Vec<SourcePackage>> {
+        let state = self.state.lock().unwrap();
+        let mut sources: BTreeMap<String, SourcePackage> = BTreeMap::new();
+        for (name, version) in &state.installed {
+            let package = state.catalog.iter().find(|package| &package.name == name);
+            if package.is_none() && state.patches.iter().any(|patch| &patch.name == name) {
+                continue;
+            }
+            let arch = package
+                .map(|package| package.arch.as_str())
+                .unwrap_or("noarch");
+            let longname = format!("{name}-{version}.src");
+            let entry = sources
+                .entry(longname.clone())
+                .or_insert_with(|| SourcePackage {
+                    name: name.clone(),
+                    version: version.clone(),
+                    arch: "src".to_string(),
+                    longname,
+                    installed_packages: Vec::new(),
+                });
+            entry
+                .installed_packages
+                .push(format!("{name}-{version}.{arch}"));
+        }
+        let mut result: Vec<SourcePackage> = sources.into_values().collect();
+        for source in &mut result {
+            source.installed_packages.sort();
+        }
+        Ok(result)
+    }
+
+    fn download_source_package(&self, package: &SourcePackage, destination: &Path) -> Result<()> {
+        let allowed = self.allowed_repos();
+        let state = self.state.lock().unwrap();
+        let available = state.catalog.iter().any(|candidate| {
+            candidate.name == package.name
+                && allowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&candidate.repo))
+        });
+        if !available {
+            return Err(Error::Backend(format!(
+                "Source package '{}' is not provided by any repository.",
+                package.longname
+            )));
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            destination,
+            format!(
+                "mock source rpm: {}\ninstalled: {}\n",
+                package.longname,
+                package.installed_packages.join(", ")
+            ),
+        )?;
+        Ok(())
     }
 }
 

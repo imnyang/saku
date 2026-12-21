@@ -42,6 +42,7 @@
 #include <zypp/ResKind.h>
 #include <zypp/RepoInfo.h>
 #include <zypp/RepoManager.h>
+#include <zypp/SrcPackage.h>
 #include <zypp/RepoManagerOptions.h>
 #include <zypp/Repository.h>
 #include <zypp/ResPool.h>
@@ -61,6 +62,7 @@
 #include <zypp/ZYppFactory.h>
 #include <zypp/repo/RepoProvideFile.h>
 #include <zypp/repo/RepoType.h>
+#include <zypp/repo/SrcPackageProvider.h>
 #include <zypp/sat/Pool.h>
 #include <zypp/sat/Solvable.h>
 #include <zypp/sat/SolvAttr.h>
@@ -4466,6 +4468,130 @@ char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char**
         locks.removeLock(query);
         locks.save(ctx->locks_file());
         return std::string("{\"removed\":") + json_escape(name) + "}";
+    });
+}
+
+char* saku_source_packages(saku_ctx* ctx, char** error_out) {
+    return guarded(error_out, [&]() {
+        load_system_only(*ctx);
+        struct Entry {
+            std::string name;
+            std::string version;
+            std::string arch;
+            std::string longname;
+            std::vector<std::string> installed;
+        };
+        std::map<std::string, Entry> sources;
+        const zypp::Repository system =
+            zypp::sat::Pool::instance().findSystemRepo();
+        if (system) {
+            for (const auto& solv : system.solvables()) {
+                if (!solv || !solv.isKind(zypp::ResKind::package)) {
+                    continue;
+                }
+                zypp::Package::constPtr pkg = zypp::asKind<zypp::Package>(solv);
+                if (!pkg) {
+                    continue;
+                }
+                const std::string source_name = pkg->sourcePkgName();
+                const std::string source_version = pkg->sourcePkgEdition().asString();
+                std::string source_type = pkg->sourcePkgType();
+                if (source_type.empty()) {
+                    source_type = "src";
+                }
+                const std::string longname =
+                    source_name + "-" + source_version + "." + source_type;
+                Entry& entry = sources[longname];
+                if (entry.longname.empty()) {
+                    entry.name = source_name;
+                    entry.version = source_version;
+                    entry.arch = source_type;
+                    entry.longname = longname;
+                }
+                entry.installed.push_back(solv.name() + "-"
+                                          + solv.edition().asString() + "."
+                                          + solv.arch().asString());
+            }
+        }
+        std::ostringstream out;
+        out << "{\"packages\":[";
+        bool first = true;
+        for (auto& [longname, entry] : sources) {
+            (void)longname;
+            std::sort(entry.installed.begin(), entry.installed.end());
+            if (!first) {
+                out << ',';
+            }
+            first = false;
+            out << "{\"name\":" << json_escape(entry.name)
+                << ",\"version\":" << json_escape(entry.version)
+                << ",\"arch\":" << json_escape(entry.arch)
+                << ",\"longname\":" << json_escape(entry.longname)
+                << ",\"installed_packages\":[";
+            for (size_t i = 0; i < entry.installed.size(); ++i) {
+                if (i > 0) {
+                    out << ',';
+                }
+                out << json_escape(entry.installed[i]);
+            }
+            out << "]}";
+        }
+        out << "]}";
+        return out.str();
+    });
+}
+
+char* saku_source_download(saku_ctx* ctx, const char* source_name,
+                           const char* source_version, const char* source_type,
+                           const char* destination, char** error_out) {
+    return guarded(error_out, [&]() {
+        const std::string name = source_name != nullptr ? source_name : "";
+        const std::string version =
+            source_version != nullptr ? source_version : "";
+        const std::string type = source_type != nullptr ? source_type : "";
+        const std::string dest = destination != nullptr ? destination : "";
+        if (name.empty() || version.empty() || dest.empty()) {
+            throw zypp::Exception("source package name, version and destination are required");
+        }
+        const std::string longname = name + "-" + version + "." + type;
+        load_repository_pool(*ctx, true);
+
+        const zypp::Edition edition(version);
+        zypp::SrcPackage::constPtr found;
+        zypp::SrcPackage::constPtr fallback;
+        zypp::ResPool pool(zypp::ResPool::instance());
+        for (auto it = pool.byIdentBegin<zypp::SrcPackage>(name);
+             it != pool.byIdentEnd<zypp::SrcPackage>(name); ++it) {
+            zypp::SrcPackage::constPtr candidate =
+                (*it)->asKind<zypp::SrcPackage>();
+            if (!candidate || candidate->edition() != edition) {
+                continue;
+            }
+            if (type.empty() || candidate->sourcePkgType() == type) {
+                found = candidate;
+                break;
+            }
+            if (!fallback) {
+                fallback = candidate;
+            }
+        }
+        if (!found) {
+            found = fallback;
+        }
+        if (!found) {
+            throw zypp::Exception("Source package '" + longname
+                                  + "' is not provided by any repository.");
+        }
+        zypp::repo::RepoMediaAccess access;
+        zypp::repo::SrcPackageProvider provider(access);
+        zypp::ManagedFile localfile = provider.provideSrcPackage(found);
+        const zypp::Pathname destination_path(dest);
+        zypp::filesystem::assert_dir(destination_path.dirname());
+        if (zypp::filesystem::hardlinkCopy(localfile, destination_path) != 0) {
+            throw zypp::Exception("Error downloading source package '" + longname + "'.");
+        }
+        return std::string("{\"path\":")
+            + json_escape(destination_path.asString()) + "}";
     });
 }
 

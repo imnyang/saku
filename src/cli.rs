@@ -5,13 +5,15 @@ use std::path::PathBuf;
 use clap::{ArgAction, CommandFactory, Parser, Subcommand};
 
 use crate::backend::{DownloadMode, PackageKind};
+use crate::output::parse_table_style;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "saku",
     version,
     about = "A libzypp-based package manager (a zypper replacement)",
-    propagate_version = true
+    propagate_version = true,
+    arg_required_else_help = true
 )]
 pub struct Cli {
     /// Operate on a different root directory (chroot-style)
@@ -121,21 +123,36 @@ pub struct Cli {
     #[arg(long = "auto-agree-with-product-licenses", global = true)]
     pub auto_agree_with_product_licenses: bool,
 
+    /// Table line style 0-11 (also -s; 0 ASCII, 10 colons, 11 no lines)
+    #[arg(
+        long = "table-style",
+        global = true,
+        value_name = "0-11",
+        value_parser = parse_table_style
+    )]
+    pub table_style: Option<crate::output::TableStyle>,
+
+    /// List zypper prompt IDs and exit (with a command: emit IDs before prompts)
+    #[arg(long = "promptids", global = true)]
+    pub promptids: bool,
+
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 /// Rewrite accepted zypper shorthands before clap parses them:
 /// - global `-p` is translated to `--plus-repo`, except for subcommands that
 ///   define their own `-p` option
+/// - global `-s` is translated to `--table-style`, except for subcommands that
+///   define their own `-s` option (`info` and `ps`)
 /// - `search -x` is translated to `--match-exact` so the global `-x`/`--xmlout`
 ///   short can be defined without a clap conflict
 pub fn normalize_cli_args<I>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut local_p_commands = HashSet::new();
     let command = <Cli as CommandFactory>::command();
+    let mut local_p_commands = HashSet::new();
     for subcommand in command.get_subcommands() {
         let has_local_p = subcommand
             .get_arguments()
@@ -150,6 +167,7 @@ where
 
     let mut normalized = Vec::new();
     let mut local_p_command: Option<bool> = None;
+    let mut local_s_command = false;
     let mut in_search = false;
     let mut skip_value = false;
     let mut end_options = false;
@@ -185,12 +203,26 @@ where
                     skip_value = true;
                     continue;
                 }
+                if text == "-s" {
+                    normalized.push("--table-style".into());
+                    skip_value = true;
+                    continue;
+                }
                 if let Some(rest) = text.strip_prefix("-p")
                     && !text.starts_with("--")
                     && !rest.is_empty()
                 {
                     let value = rest.strip_prefix('=').unwrap_or(rest);
                     normalized.push(format!("--plus-repo={value}").into());
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix("-s")
+                    && !text.starts_with("--")
+                    && !rest.starts_with('-')
+                    && !rest.is_empty()
+                {
+                    let value = rest.strip_prefix('=').unwrap_or(rest);
+                    normalized.push(format!("--table-style={value}").into());
                     continue;
                 }
                 if text.starts_with('-') {
@@ -201,6 +233,7 @@ where
                     continue;
                 }
                 let local = local_p_commands.contains(text);
+                local_s_command = matches!(text, "info" | "if" | "show" | "ps");
                 in_search = matches!(text, "search" | "se");
                 local_p_command = Some(local);
                 normalized.push(arg);
@@ -221,6 +254,22 @@ where
             {
                 let value = rest.strip_prefix('=').unwrap_or(rest);
                 normalized.push(format!("--plus-repo={value}").into());
+                continue;
+            }
+        }
+        if !local_s_command {
+            if text == "-s" {
+                normalized.push("--table-style".into());
+                skip_value = true;
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("-s")
+                && !text.starts_with("--")
+                && !rest.starts_with('-')
+                && !rest.is_empty()
+            {
+                let value = rest.strip_prefix('=').unwrap_or(rest);
+                normalized.push(format!("--table-style={value}").into());
                 continue;
             }
         }
@@ -255,10 +304,11 @@ fn takes_global_value(option: &str) -> bool {
             | "--repo"
             | "--releasever"
             | "--plus-repo"
+            | "--table-style"
     )
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// List configured repositories
     #[command(alias = "lr")]
@@ -1093,6 +1143,32 @@ pub enum Command {
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
         yes: bool,
+    },
+
+    /// Download source rpms for all installed packages to a local directory
+    #[command(name = "source-download")]
+    SourceDownload {
+        /// Download all source rpms to this directory
+        #[arg(
+            short = 'd',
+            long = "directory",
+            alias = "download-dir",
+            value_name = "DIR",
+            default_value = "/var/cache/zypper/source-download"
+        )]
+        directory: PathBuf,
+
+        /// Delete extraneous source rpms in the local directory (default)
+        #[arg(long, conflicts_with = "no_delete")]
+        delete: bool,
+
+        /// Do not delete extraneous source rpms in the local directory
+        #[arg(long = "no-delete")]
+        no_delete: bool,
+
+        /// Do not download or delete anything; show missing and extraneous source rpms
+        #[arg(long = "status", alias = "dry-run")]
+        status: bool,
     },
 
     /// Install newly added recommended packages

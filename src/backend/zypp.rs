@@ -14,7 +14,7 @@ use crate::backend::{
     ConflictResolver, DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest,
     ModifyServiceRequest, Package, PackageFilter, PackageKind, PackageLicense, Patch,
     PlanActionGroup, PlanDownload, PlanRequest, ProcessInfo, RefreshReport, Repo, ResolverProblem,
-    SearchOptions, Service, SigningKey, TransactionPlan, read_requested_locales,
+    SearchOptions, Service, SigningKey, SourcePackage, TransactionPlan, read_requested_locales,
     write_requested_locales,
 };
 use crate::config::Config;
@@ -205,6 +205,15 @@ unsafe extern "C" {
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
 
+    fn saku_source_packages(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
+    fn saku_source_download(
+        ctx: *mut SakuCtx,
+        source_name: *const c_char,
+        source_version: *const c_char,
+        source_type: *const c_char,
+        destination: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_locks(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
     fn saku_system_architecture(error_out: *mut *mut c_char) -> *mut c_char;
     fn saku_target_os(root: *const c_char, error_out: *mut *mut c_char) -> *mut c_char;
@@ -432,6 +441,10 @@ impl ZyppBackend {
 impl Backend for ZyppBackend {
     fn name(&self) -> &'static str {
         "zypp"
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
     }
 
     fn repos(&self) -> Result<Vec<Repo>> {
@@ -1029,6 +1042,35 @@ impl Backend for ZyppBackend {
         let output = unsafe { saku_downloads(self.ctx, plan_id.as_ptr(), &mut error) };
         let response: Downloads = parse_output(output, error)?;
         Ok(response.files)
+    }
+
+    fn source_packages(&self) -> Result<Vec<SourcePackage>> {
+        #[derive(serde::Deserialize)]
+        struct Packages {
+            packages: Vec<SourcePackage>,
+        }
+        let response: Packages = self.call_no_arg(saku_source_packages)?;
+        Ok(response.packages)
+    }
+
+    fn download_source_package(&self, package: &SourcePackage, destination: &Path) -> Result<()> {
+        let name = cstring(&package.name)?;
+        let version = cstring(&package.version)?;
+        let arch = cstring(&package.arch)?;
+        let destination = cstring(&destination.to_string_lossy())?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_source_download(
+                self.ctx,
+                name.as_ptr(),
+                version.as_ptr(),
+                arch.as_ptr(),
+                destination.as_ptr(),
+                &mut error,
+            )
+        };
+        let _: serde_json::Value = parse_output(output, error)?;
+        Ok(())
     }
 }
 

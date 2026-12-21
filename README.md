@@ -142,6 +142,7 @@ sudo saku self-update
 | `locales`, `addlocale`, `removelocale` | `lloc`, `aloc`, `rloc` | List and manage requested locales |
 | `verify` | `ve` | Verify and repair installed package dependencies |
 | `source-install` | `si` | Install source packages and their build dependencies |
+| `source-download` | | Download source RPMs for all installed packages |
 | `install-new-recommends` | `inr` | Install newly recommended packages |
 | `removeptf` | `rmptf` | Remove PTFs, preferring to replace dependent packages |
 | `purge-kernels` | | Remove old kernels according to `multiversion.kernels` |
@@ -160,15 +161,18 @@ Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 `--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
 accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
 options include `-q`/`--quiet`, `--json`, `-x`/`--xmlout`, `--color`/`--no-color`, `--terse`,
-`-A`/`--no-abbrev`, `-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys`,
-`--no-refresh`, `--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`, `--userdata`,
-`--non-interactive-include-reboot-patches`, `--releasever VERSION` (sets `$releasever` in
-repository variables for this command, including `$releasever_major`/`$releasever_minor`) and
-`--plus-repo`/`-p URI` (repeatable temporary repository, aliased `~plus-repo-1`, `~plus-repo-2`, ...,
-named by its URI, enabled with autorefresh and removed when the command ends). `?` is accepted as
-a help alias. See `saku help <command>` for the rest. `-p` keeps its command-specific meaning after
-`modifyrepo`, `locales` and `services`; elsewhere it is accepted as the global `--plus-repo` short
-form.
+`-A`/`--no-abbrev`, `-s`/`--table-style` (0-11, like zypper: 0 ASCII, 1-9 line-drawing sets,
+10 colons, 11 no lines), `--promptids`, `-v`/`--verbose`, `--details`, `--no-gpg-checks`,
+`--gpg-auto-import-keys`, `--no-refresh`, `--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`,
+`--userdata`, `--non-interactive-include-reboot-patches`, `--releasever VERSION` (sets
+`$releasever` in repository variables for this command, including
+`$releasever_major`/`$releasever_minor`) and `--plus-repo`/`-p URI` (repeatable temporary
+repository, aliased `~plus-repo-1`, `~plus-repo-2`, ..., named by its URI, enabled with autorefresh
+and removed when the command ends). `?` is accepted as a help alias. See `saku help <command>` for
+the rest. `-p` keeps its command-specific meaning after `modifyrepo`, `locales` and `services`;
+elsewhere it is accepted as the global `--plus-repo` short form. `-s` is accepted as
+`--table-style` in global positions and after commands, except that `info -s` and `ps -s` keep
+their command-specific meanings (use `--table-style` after those commands).
 
 ## Differences from zypper
 
@@ -189,32 +193,36 @@ Real differences from zypper:
   refresh/clean, reboot, process and transaction commands (`repos`, `search`, `info`, `packages`,
   `list-updates`, `patches`, `list-patches`, `patch-check`, `what-provides`, `patterns`,
   `products`, `locks`, `licenses`, `locales`, `services`, `refresh`, `clean`, `needs-rebooting`,
-  `ps`, `download`,
-  `versioncmp`, `targetos`, `system-architecture`, and install/remove/update/verify/dup/patch
-  transactions). Query/list output follows zypper's `<repo-list>`, `<search-result>`,
-  `<pattern-list>`, `<product-list>`, `<update-status>`, `<locks>` and `<service-list>` elements;
-  transactions emit `<install-summary>`/`<commit-summary>`. Commands without a zypper XML schema
-  (for example `refresh`, `clean`, `licenses`, `locales`, `ps` and `needs-rebooting`) use
-  structured saku elements, and mutation confirmations use `<message type="info">`. XML mode is
-  non-interactive: colors, progress, prompts and prose notes are suppressed (diagnostics go to
-  stderr), and committing a transaction requires `--yes` (or `-n`). As in zypper, `-x` after
-  `search` still means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`,
-  `self-update` and `shell` reject `--xmlout`. `--promptids` and the `subcommand` helper are not
-  implemented. `--terse` and `--ignore-unknown` have no short `-t`/`-i` forms because those shorts
-  are command options.
+  `ps`, `download`, `versioncmp`, `targetos`, `system-architecture`, and
+  install/remove/update/verify/dup/patch transactions). Query/list output follows zypper's
+  `<repo-list>`, `<search-result>`, `<pattern-list>`, `<product-list>`, `<update-status>`,
+  `<locks>` and `<service-list>` elements; transactions emit
+  `<install-summary>`/`<commit-summary>`. Commands without a zypper XML schema (for example
+  `refresh`, `clean`, `licenses`, `locales`, `ps` and `needs-rebooting`) use structured saku
+  elements, and mutation confirmations use `<message type="info">`. XML mode is non-interactive:
+  colors, progress, prompts and prose notes are suppressed (diagnostics go to stderr), and
+  committing a transaction requires `--yes` (or `-n`). As in zypper, `-x` after `search` still
+  means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`, `self-update`
+  and `shell` reject `--xmlout`. `--promptids` prints zypper's prompt IDs and exits when used on
+  its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's interactive
+  prompts (plan confirmation, dependency conflict resolution, license acceptance and signing-key
+  trust). The `subcommand` helper is not implemented. `--terse` and `--ignore-unknown` have no
+  short `-t`/`-i` forms because those shorts are command options.
 - The following zypper global options are not implemented: `--raw-cache-dir`, `--solv-cache-dir`,
-  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-content`,
-  `--disable-repositories`, `--no-cd`, `--no-remote`,
-  `--disable-system-resolvables`, and `--table-style`/`-s`. `--config`/`-c` selects saku's
-  zypp.conf used for settings such as `repo.refresh.delay`, not arbitrary libzypp internals.
-  `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's standard global option
-  position).
+  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-content`, `--disable-repositories`, `--no-cd`,
+  `--no-remote` and `--disable-system-resolvables`. `--config`/`-c` selects saku's zypp.conf used
+  for settings such as `repo.refresh.delay`, not arbitrary libzypp internals. `-c`/`-D`/`-C` and
+  `-n` must be given before the command (zypper's standard global option position).
 - `--releasever` overrides `$releasever` for repository variable expansion only (the same
   `ZYPP_REPO_RELEASEVER` mechanism zypper uses); it does not change `targetos`, the target
   distribution or the solver. `--plus-repo` repositories are temporary (`~plus-repo-N`), never
   written to `repos.d`, and are also honored by `refresh` and automatic refreshes (zypper ignores
   `--plus-repo` for repository-management commands such as `refresh` and `clean`).
-- The `source-download` command is not implemented.
+- `source-download` downloads source RPMs for installed packages to
+  `/var/cache/zypper/source-download` (root-relative) or `-d`/`--directory` and supports
+  `--status`/`--dry-run`, `--delete` (default) and `--no-delete`. Existing source RPMs are matched
+  by their `<name>-<evr>.<src|nosrc>.rpm` filename rather than by reading RPM headers, and missing
+  source packages require an enabled repository providing the matching `srcpackage`.
 - `download` writes RPMs to `--directory DIR` (default `.`) rather than zypper's package cache.
   `--all-matches` downloads the best version per matched package and may include dependencies
   selected by the solver.

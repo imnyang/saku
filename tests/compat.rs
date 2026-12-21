@@ -1407,3 +1407,245 @@ fn download_aliases_installed_packages_and_all_matches() {
     let _ = std::fs::remove_dir_all(&alias_dir);
     let _ = std::fs::remove_file(&state);
 }
+
+#[test]
+fn table_styles_shape_tables_and_preserve_command_short_flags() {
+    let default = run_saku(&["repos"], None);
+    assert!(default.status.success());
+    let stdout = String::from_utf8_lossy(&default.stdout);
+    assert!(
+        stdout.contains("Alias") && stdout.contains(" | "),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("-+-"),
+        "default ASCII rule should use '+': {stdout}"
+    );
+
+    let light = run_saku(&["--table-style", "1", "repos"], None);
+    assert!(light.status.success());
+    let stdout = String::from_utf8_lossy(&light.stdout);
+    assert!(stdout.contains("│") && stdout.contains("─") && stdout.contains("┼"));
+
+    let colon = run_saku(&["repos", "-s", "10"], None);
+    assert!(colon.status.success());
+    let stdout = String::from_utf8_lossy(&colon.stdout);
+    assert!(
+        stdout.contains(" : ") && stdout.contains("-+-"),
+        "stdout: {stdout}"
+    );
+
+    let none = run_saku(&["--table-style", "11", "repos"], None);
+    assert!(none.status.success());
+    let stdout = String::from_utf8_lossy(&none.stdout);
+    assert!(!stdout.contains('|') && !stdout.contains('+') && !stdout.contains('─'));
+
+    let heavy = run_saku(&["--table-style=2", "packages"], None);
+    assert!(heavy.status.success());
+    let stdout = String::from_utf8_lossy(&heavy.stdout);
+    assert!(
+        stdout.contains("┃") && stdout.contains("╋"),
+        "stdout: {stdout}"
+    );
+
+    let invalid = run_saku(&["--table-style", "12", "repos"], None);
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("Invalid table style 12"));
+    assert!(stderr.contains("0 to 11"));
+
+    // info/short keeps its own -s; the long form still selects table style.
+    let info = run_saku(&["info", "-s", "vim"], None);
+    assert!(
+        info.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    assert!(String::from_utf8_lossy(&info.stdout).contains("Information for package:"));
+    let info_style = run_saku(&["info", "--table-style", "1", "vim"], None);
+    assert!(info_style.status.success());
+}
+
+#[test]
+fn source_download_status_downloads_and_deletes_source_rpms() {
+    let state = temp_state("source-download");
+    let directory = temp_dir("source-download");
+    let dir_arg = directory.to_str().unwrap();
+
+    let status = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--status",
+            "-d",
+            dir_arg,
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert_eq!(status["status"], true);
+    assert_eq!(status["dry_run"], true);
+    assert_eq!(status["summary"]["installed_packages"], 4);
+    assert_eq!(status["summary"]["required_source_packages"], 4);
+    assert_eq!(status["summary"]["available"], 0);
+    assert_eq!(status["summary"]["missing"], 4);
+    assert_eq!(status["summary"]["superfluous"], 0);
+    assert!(directory.is_dir());
+    assert!(status["packages"].as_array().unwrap().iter().any(|entry| {
+        entry["source_package"] == "libzypp-17.38.17-1.1.src"
+            && entry["status"] == "missing"
+            && entry["installed_packages"][0] == "libzypp-17.38.17-1.1.x86_64"
+    }));
+
+    let existing = directory.join("libzypp-17.38.17-1.1.src.rpm");
+    let extra = directory.join("extra-1.0-1.src.rpm");
+    std::fs::write(&existing, "existing\n").unwrap();
+    std::fs::write(&extra, "extra\n").unwrap();
+
+    let status = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--directory",
+            dir_arg,
+            "--status",
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert_eq!(status["summary"]["available"], 1);
+    assert_eq!(status["summary"]["missing"], 3);
+    assert_eq!(status["summary"]["superfluous"], 1);
+    let packages = status["packages"].as_array().unwrap();
+    assert!(packages.iter().any(|entry| {
+        entry["source_package"] == "libzypp-17.38.17-1.1.src"
+            && entry["status"] == "ok"
+            && entry["local_file"] == "libzypp-17.38.17-1.1.src.rpm"
+    }));
+    assert!(packages.iter().any(|entry| {
+        entry["source_package"] == "extra-1.0-1.src"
+            && entry["status"] == "superfluous"
+            && entry["local_file"] == "extra-1.0-1.src.rpm"
+    }));
+
+    // --dry-run is an alias for --status and changes nothing.
+    let dry = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--dry-run",
+            "-d",
+            dir_arg,
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(std::fs::read_to_string(&extra).unwrap(), "extra\n");
+    assert!(!directory.join("vim-9.0.1-1.1.src.rpm").exists());
+
+    // Download work is suppressed in status mode.
+    let downloaded = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--download-dir",
+            dir_arg,
+            "--no-delete",
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    let downloaded_paths = downloaded["downloaded"].as_array().unwrap();
+    assert_eq!(downloaded_paths.len(), 3);
+    for path in downloaded_paths {
+        assert!(Path::new(path.as_str().unwrap()).is_file());
+    }
+    assert!(downloaded["deleted"].as_array().unwrap().is_empty());
+    assert!(extra.is_file());
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "existing\n");
+    let kernel_source =
+        std::fs::read_to_string(directory.join("kernel-default-6.12.6-1.1.src.rpm")).unwrap();
+    assert!(kernel_source.contains("mock source rpm: kernel-default-6.12.6-1.1.src"));
+
+    // Default --delete removes extraneous source rpms; nothing is downloaded.
+    let human = run_saku(
+        &["source-download", "-d", dir_arg, "--no-refresh"],
+        Some(&state),
+    );
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("Using download directory"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Installed packages:"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("No source packages to download."),
+        "stdout: {stdout}"
+    );
+    assert!(!extra.exists());
+    assert!(existing.is_file());
+
+    let final_status = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--status",
+            "-d",
+            dir_arg,
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert_eq!(final_status["summary"]["available"], 4);
+    assert_eq!(final_status["summary"]["missing"], 0);
+    assert_eq!(final_status["summary"]["superfluous"], 0);
+
+    let _ = std::fs::remove_dir_all(&directory);
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
+fn source_download_reports_source_packages_missing_from_repositories() {
+    let state = temp_state("source-missing");
+    std::fs::write(&state, r#"{"installed":{"ghost-pkg":"1.0-1.1"}}"#).unwrap();
+    let directory = temp_dir("source-missing-dir");
+    let dir_arg = directory.to_str().unwrap();
+
+    let status = run_json(
+        &[
+            "--json",
+            "source-download",
+            "--status",
+            "-d",
+            dir_arg,
+            "--no-refresh",
+        ],
+        Some(&state),
+    );
+    assert_eq!(status["summary"]["installed_packages"], 1);
+    assert_eq!(status["summary"]["missing"], 1);
+    assert_eq!(
+        status["packages"][0]["source_package"],
+        "ghost-pkg-1.0-1.1.src"
+    );
+
+    let failed = run_saku(
+        &["--json", "source-download", "-d", dir_arg, "--no-refresh"],
+        Some(&state),
+    );
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("not provided by any repository"),
+        "stderr: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&directory);
+    let _ = std::fs::remove_file(&state);
+}

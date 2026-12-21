@@ -19,6 +19,138 @@ use crate::xmlout;
 
 const ACTION_PREVIEW_LIMIT: usize = 12;
 
+/// zypper's prompt identifiers (`PROMPT_*` in `output/prompt.h`).
+///
+/// These are the names and numbers printed by `zypper --promptids` and used
+/// in machine-readable prompt output.
+pub const PROMPT_IDS: &[(&str, u8)] = &[
+    ("PROMPT_YN_INST_REMOVE_CONTINUE", 0),
+    ("PROMPT_DEP_RESOLVE", 1),
+    ("PROMPT_AUTH_USERNAME", 2),
+    ("PROMPT_AUTH_PASSWORD", 3),
+    ("PROMPT_ARI_RPM_DOWNLOAD_PROBLEM", 4),
+    ("PROMPT_ARI_REPO_PROBLEM", 5),
+    ("PROMPT_ARI_RPM_REMOVE_PROBLEM", 6),
+    ("PROMPT_ARI_RPM_INSTALL_PROBLEM", 7),
+    ("PROMPT_ARI_MEDIA_PROBLEM", 8),
+    ("PROMPT_YN_MEDIA_CHANGE", 9),
+    ("PROMPT_YN_LICENSE_AGREE", 10),
+    ("PROMPT_YN_GPG_UNSIGNED_FILE_ACCEPT", 11),
+    ("PROMPT_YN_GPG_UNKNOWN_KEY_ACCEPT", 13),
+    ("PROMPT_YN_GPG_KEY_TRUST", 14),
+    ("PROMPT_YN_GPG_CHECK_FAILED_IGNORE", 15),
+    ("PROMPT_GPG_NO_DIGEST_ACCEPT", 16),
+    ("PROMPT_GPG_UNKNOWN_DIGEST_ACCEPT", 17),
+    ("PROMPT_GPG_WRONG_DIGEST_ACCEPT", 18),
+    ("PROMPT_YN_REMOVE_LOCK", 19),
+    ("PROMPT_PATCH_MESSAGE_CONTINUE", 20),
+    ("PROMPT_ARI_PATCH_SCRIPT_PROBLEM", 21),
+    ("PROMPT_MEDIA_EJECT", 22),
+    ("PROMPT_PACKAGEKIT_QUIT", 23),
+    ("PROMPT_YN_CONTINUE_ON_FILECONFLICT", 24),
+    ("PROMPT_YN_RUN_SEARCH_PACKAGES", 25),
+];
+
+pub const PROMPT_INST_REMOVE_CONTINUE: &str = "PROMPT_YN_INST_REMOVE_CONTINUE";
+pub const PROMPT_DEP_RESOLVE: &str = "PROMPT_DEP_RESOLVE";
+pub const PROMPT_LICENSE_AGREE: &str = "PROMPT_YN_LICENSE_AGREE";
+pub const PROMPT_GPG_KEY_TRUST: &str = "PROMPT_YN_GPG_KEY_TRUST";
+
+/// Print the same `PROMPT_NAME=id` listing as `zypper --promptids`.
+pub fn print_prompt_ids() {
+    for (name, id) in PROMPT_IDS {
+        println!("{name}={id}");
+    }
+}
+
+fn prompt_id(name: &str) -> u8 {
+    PROMPT_IDS
+        .iter()
+        .find_map(|(candidate, id)| (*candidate == name).then_some(*id))
+        .expect("known prompt id")
+}
+
+/// Table drawing style, matching libzypp's `TableLineStyle` values 0-11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TableStyle(u8);
+
+impl TableStyle {
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        if value <= 11 { Some(Self(value)) } else { None }
+    }
+
+    pub const fn value(self) -> u8 {
+        self.0
+    }
+
+    fn glyphs(self) -> TableGlyphs {
+        match self.0 {
+            0 => TableGlyphs::lines("|", "-", "+"),
+            1 => TableGlyphs::lines("│", "─", "┼"),
+            2 => TableGlyphs::lines("┃", "━", "╋"),
+            3 => TableGlyphs::lines("║", "═", "╬"),
+            4 => TableGlyphs::lines("┆", "┄", "┼"),
+            5 => TableGlyphs::lines("┇", "┅", "┋"),
+            6 => TableGlyphs::lines("│", "━", "┿"),
+            7 => TableGlyphs::lines("│", "═", "╪"),
+            8 => TableGlyphs::lines("┃", "─", "╂"),
+            9 => TableGlyphs::lines("║", "─", "╫"),
+            10 => TableGlyphs::lines(":", "-", "+"),
+            11 => TableGlyphs::none(),
+            _ => TableGlyphs::lines("|", "-", "+"),
+        }
+    }
+}
+
+impl std::str::FromStr for TableStyle {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let parsed = value.parse::<u64>().ok();
+        match parsed {
+            Some(number) if number <= 11 => Ok(Self(number as u8)),
+            Some(number) => Err(format!(
+                "Invalid table style {number}. Use an integer number from 0 to 11"
+            )),
+            None => Err(format!(
+                "Invalid table style {value}. Use an integer number from 0 to 11"
+            )),
+        }
+    }
+}
+
+pub fn parse_table_style(value: &str) -> std::result::Result<TableStyle, String> {
+    value.parse()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableGlyphs {
+    vertical: &'static str,
+    horizontal: &'static str,
+    cross: &'static str,
+    none: bool,
+}
+
+impl TableGlyphs {
+    const fn lines(vertical: &'static str, horizontal: &'static str, cross: &'static str) -> Self {
+        Self {
+            vertical,
+            horizontal,
+            cross,
+            none: false,
+        }
+    }
+
+    const fn none() -> Self {
+        Self {
+            vertical: "",
+            horizontal: "",
+            cross: "",
+            none: true,
+        }
+    }
+}
+
 /// All user-facing output goes through this type.
 ///
 /// JSON mode is kept strictly machine-readable: progress and diagnostics go to
@@ -32,6 +164,8 @@ pub struct OutputOptions {
     pub terse: bool,
     pub no_abbrev: bool,
     pub xml: bool,
+    pub table_style: Option<TableStyle>,
+    pub prompt_ids: bool,
 }
 
 pub struct Printer {
@@ -44,6 +178,8 @@ pub struct Printer {
     quiet: bool,
     terse: bool,
     no_abbrev: bool,
+    table_style: TableStyle,
+    prompt_ids: bool,
     terminal: bool,
     color: bool,
     progress_bar: Option<ProgressBar>,
@@ -269,6 +405,8 @@ impl Printer {
             quiet: options.quiet,
             terse: options.terse,
             no_abbrev: options.no_abbrev || options.terse,
+            table_style: options.table_style.unwrap_or_default(),
+            prompt_ids: options.prompt_ids,
             terminal,
             color,
             progress_bar: None,
@@ -368,6 +506,14 @@ impl Printer {
         self.verbose
     }
 
+    /// Print a table using the configured `--table-style`.
+    pub fn table(&self, headers: &[&str], rows: &[Vec<String>]) {
+        if self.json || self.quiet {
+            return;
+        }
+        self.print_table(headers, rows);
+    }
+
     pub fn emit_json<T: Serialize>(&self, value: &T) {
         let stdout = io::stdout();
         let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
@@ -444,7 +590,7 @@ impl Printer {
                 ]
             })
             .collect();
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
     }
 
     pub fn packages(&self, packages: &[Package]) {
@@ -584,7 +730,7 @@ impl Printer {
                 ]
             })
             .collect();
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
     }
 
     /// Print a package list from the backend's JSON response without
@@ -658,10 +804,8 @@ impl Printer {
 
         let stdout = io::stdout();
         let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
-        let _ = write_table_row(&mut out, &headers, &widths);
-        let separators: [String; 6] = std::array::from_fn(|index| "-".repeat(widths[index]));
-        let separator_refs: [&str; 6] = std::array::from_fn(|index| separators[index].as_str());
-        let _ = write_table_row(&mut out, &separator_refs, &widths);
+        let _ = write_table_row(&mut out, &headers, &widths, self.table_style);
+        let _ = write_table_rule(&mut out, &widths, self.table_style);
         for package in packages {
             let status = if package.installed { "i" } else { " " };
             let cells: [&str; 6] = [
@@ -672,7 +816,7 @@ impl Printer {
                 package.repo,
                 package.summary,
             ];
-            let _ = write_table_row(&mut out, &cells, &widths);
+            let _ = write_table_row(&mut out, &cells, &widths, self.table_style);
         }
         let _ = out.flush();
     }
@@ -733,7 +877,7 @@ impl Printer {
                 ]
             })
             .collect();
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
     }
 
     pub fn package_details(&self, packages: &[Package]) {
@@ -939,6 +1083,7 @@ impl Printer {
             human_signed_bytes(plan.install_bytes)
         );
 
+        self.prompt_marker(PROMPT_INST_REMOVE_CONTINUE, false);
         if let Some(mut state) = self.inline_plan.take()
             && self.terminal
             && let Some(answer) = self.confirm_inline(plan, &prompt, &mut state)?
@@ -1614,7 +1759,7 @@ impl Printer {
             }
         }
 
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
         println!();
         println!("You may wish to restart these processes.");
         println!(
@@ -1718,7 +1863,7 @@ impl Printer {
             }
             return;
         }
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
     }
 
     pub fn services(
@@ -1785,7 +1930,7 @@ impl Printer {
                 row
             })
             .collect();
-        print_table(&headers, &rows);
+        self.print_table(&headers, &rows);
     }
 
     pub fn services_with_repos(&self, services: &[Service], repos: &[Repo]) {
@@ -1834,6 +1979,7 @@ impl Printer {
             return Ok(None);
         }
 
+        self.prompt_marker(PROMPT_DEP_RESOLVE, true);
         loop {
             eprint!("Choose solution [1-{} / c]: ", problem.solutions.len());
             io::stderr().flush()?;
@@ -1947,6 +2093,7 @@ impl Printer {
 
             let prompt =
                 format!("Do you agree with the terms of the license agreement for {names}? [y/N] ");
+            self.prompt_marker(PROMPT_LICENSE_AGREE, false);
             if !self.confirm(&prompt)? {
                 self.note(format!(
                     "Aborting installation due to user disagreement with {names} license."
@@ -2004,6 +2151,7 @@ impl Printer {
             "Do you want to reject the key, or trust always? [r/a] "
         };
 
+        self.prompt_marker(PROMPT_GPG_KEY_TRUST, true);
         let ask = || -> KeyTrust {
             let mut err = io::stderr();
             let _ = write!(err, "{text}");
@@ -2642,8 +2790,26 @@ fn plan_summary(plan: &TransactionPlan) -> String {
     summary.join(", ")
 }
 
-fn print_table(headers: &[&str], rows: &[Vec<String>]) {
-    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
+impl Printer {
+    fn print_table(&self, headers: &[&str], rows: &[Vec<String>]) {
+        print_table_with_style(self.table_style, headers, rows);
+    }
+
+    fn prompt_marker(&self, name: &str, stderr: bool) {
+        if !self.prompt_ids {
+            return;
+        }
+        let marker = format!("{name}={}", prompt_id(name));
+        if stderr {
+            eprintln!("{marker}");
+        } else {
+            println!("{marker}");
+        }
+    }
+}
+
+fn print_table_with_style(style: TableStyle, headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|header| display_cols(header)).collect();
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             if index < widths.len() {
@@ -2654,22 +2820,32 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let _ = write_table_row(&mut out, headers, &widths);
-    let separators: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
-    let separator_refs: Vec<&str> = separators.iter().map(String::as_str).collect();
-    let _ = write_table_row(&mut out, &separator_refs, &widths);
+    let _ = write_table_row(&mut out, headers, &widths, style);
+    let _ = write_table_rule(&mut out, &widths, style);
     for row in rows {
         let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-        let _ = write_table_row(&mut out, &cells, &widths);
+        let _ = write_table_row(&mut out, &cells, &widths, style);
     }
     let _ = out.flush();
 }
 
-fn write_table_row<W: Write>(out: &mut W, cells: &[&str], widths: &[usize]) -> io::Result<()> {
+fn write_table_row<W: Write>(
+    out: &mut W,
+    cells: &[&str],
+    widths: &[usize],
+    style: TableStyle,
+) -> io::Result<()> {
     const SPACES: &[u8] = b"                                                                ";
+    let glyphs = style.glyphs();
     for (index, cell) in cells.iter().enumerate() {
         if index > 0 {
-            out.write_all(b" | ")?;
+            if glyphs.none {
+                out.write_all(b"  ")?;
+            } else {
+                out.write_all(b" ")?;
+                out.write_all(glyphs.vertical.as_bytes())?;
+                out.write_all(b" ")?;
+            }
         }
         if index + 1 == cells.len() {
             out.write_all(cell.trim_end().as_bytes())?;
@@ -2685,6 +2861,24 @@ fn write_table_row<W: Write>(out: &mut W, cells: &[&str], widths: &[usize]) -> i
                 out.write_all(&SPACES[..chunk])?;
                 padding -= chunk;
             }
+        }
+    }
+    out.write_all(b"\n")
+}
+
+fn write_table_rule<W: Write>(out: &mut W, widths: &[usize], style: TableStyle) -> io::Result<()> {
+    let glyphs = style.glyphs();
+    if glyphs.none {
+        return Ok(());
+    }
+    for (index, width) in widths.iter().enumerate() {
+        if index > 0 {
+            out.write_all(glyphs.horizontal.as_bytes())?;
+            out.write_all(glyphs.cross.as_bytes())?;
+            out.write_all(glyphs.horizontal.as_bytes())?;
+        }
+        for _ in 0..*width {
+            out.write_all(glyphs.horizontal.as_bytes())?;
         }
     }
     out.write_all(b"\n")
@@ -2875,6 +3069,49 @@ mod tests {
         assert_eq!(display_cols("e\u{301}"), 1);
         assert_eq!(pad_to_width("한글", 6), "한글  ");
         assert_eq!(pad_to_width("abc", 3), "abc");
+    }
+
+    #[test]
+    fn table_styles_parse_and_map_to_libzypp_glyphs() {
+        assert_eq!("0".parse::<TableStyle>().unwrap(), TableStyle::default());
+        for value in 0..=11 {
+            assert!(format!("{value}").parse::<TableStyle>().is_ok());
+        }
+        for invalid in ["12", "99", "nope", "-1"] {
+            assert!(invalid.parse::<TableStyle>().is_err(), "{invalid}");
+        }
+        assert_eq!(TableStyle::from_u8(1).unwrap().glyphs().vertical, "│");
+        assert_eq!(TableStyle::from_u8(2).unwrap().glyphs().horizontal, "━");
+        assert_eq!(TableStyle::from_u8(10).unwrap().glyphs().vertical, ":");
+        let none = TableStyle::from_u8(11).unwrap().glyphs();
+        assert!(none.none);
+        assert_eq!(none.vertical, "");
+
+        let mut row = Vec::new();
+        write_table_row(
+            &mut row,
+            &["A", "B"],
+            &[2, 3],
+            TableStyle::from_u8(10).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(row).unwrap(), "A  : B\n");
+        let mut rule = Vec::new();
+        write_table_rule(&mut rule, &[2, 3], TableStyle::from_u8(10).unwrap()).unwrap();
+        assert_eq!(String::from_utf8(rule).unwrap(), "---+----\n");
+        let mut empty = Vec::new();
+        write_table_rule(&mut empty, &[2, 3], TableStyle::from_u8(11).unwrap()).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn prompt_ids_match_zypper() {
+        assert_eq!(PROMPT_IDS.len(), 25);
+        assert_eq!(prompt_id(PROMPT_INST_REMOVE_CONTINUE), 0);
+        assert_eq!(prompt_id(PROMPT_DEP_RESOLVE), 1);
+        assert_eq!(prompt_id(PROMPT_LICENSE_AGREE), 10);
+        assert_eq!(prompt_id(PROMPT_GPG_KEY_TRUST), 14);
+        assert_eq!(prompt_id("PROMPT_YN_RUN_SEARCH_PACKAGES"), 25);
     }
 
     #[test]

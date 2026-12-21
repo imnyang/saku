@@ -226,6 +226,23 @@ char* saku_clean(saku_ctx* ctx,
                  int raw_metadata,
                  char** error_out);
 
+/*
+ * Lists source packages covering all installed binary packages, grouped by
+ * source package long name (name-version.src|nosrc). Does not need repositories.
+ */
+char* saku_source_packages(saku_ctx* ctx, char** error_out);
+
+/*
+ * Provides one source package from the enabled repositories and copies it to
+ * `destination`. Fails if no repository provides that source package.
+ */
+char* saku_source_download(saku_ctx* ctx,
+                           const char* source_name,
+                           const char* source_version,
+                           const char* source_type,
+                           const char* destination,
+                           char** error_out);
+
 char* saku_locks(saku_ctx* ctx, char** error_out);
 char* saku_system_architecture(char** error_out);
 char* saku_target_os(const char* root, char** error_out);

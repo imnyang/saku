@@ -1,0 +1,275 @@
+use std::process::ExitCode;
+
+use serde_json::json;
+
+use super::Ctx;
+use super::repo::apply_repo_filter;
+use crate::backend::{Backend, PackageFilter, PackageKind, Patch, SearchOptions};
+use crate::cli::Command;
+use crate::error::Result;
+use crate::output::Printer;
+
+fn show_packages(backend: &dyn Backend, out: &Printer, filter: &PackageFilter) -> Result<()> {
+    if let Some(raw) = backend.packages_json(filter)? {
+        out.packages_json_for_kind(&raw, filter.kind)?;
+        return Ok(());
+    }
+    let packages = backend.packages(filter)?;
+    out.packages_for_kind(&packages, filter.kind);
+    Ok(())
+}
+
+fn show_info(
+    backend: &dyn Backend,
+    out: &Printer,
+    specs: &[String],
+    kind: PackageKind,
+    match_substrings: bool,
+) -> Result<()> {
+    if let Some(raw) = backend.info_json(specs, kind, match_substrings)? {
+        out.package_details_json(&raw)?;
+        if backend.ignore_unknown() {
+            let value: serde_json::Value = serde_json::from_str(&raw)?;
+            if value["packages"].as_array().is_some_and(Vec::is_empty) {
+                out.line("No matching items found.");
+            }
+        }
+        return Ok(());
+    }
+    let packages = backend.info(specs, kind, match_substrings)?;
+    if packages.is_empty() && backend.ignore_unknown() {
+        out.line("No matching items found.");
+        return Ok(());
+    }
+    out.package_details(&packages);
+    Ok(())
+}
+
+fn filter_patches(patches: &mut Vec<Patch>, category: Option<&str>, bugzilla: Option<&str>) {
+    if let Some(category) = category {
+        patches.retain(|patch| patch.category.eq_ignore_ascii_case(category));
+    }
+    if let Some(issue) = bugzilla {
+        let wanted: Vec<&str> = issue
+            .split(',')
+            .map(str::trim)
+            .map(|value| value.trim_start_matches('#'))
+            .filter(|value| !value.is_empty())
+            .collect();
+        patches.retain(|patch| {
+            patch.references.iter().any(|reference| {
+                reference.kind.eq_ignore_ascii_case("bugzilla")
+                    && (wanted.is_empty()
+                        || wanted
+                            .iter()
+                            .any(|id| *id == reference.id.trim_start_matches('#')))
+            })
+        });
+    }
+}
+
+pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Search {
+            query,
+            installed_only,
+            not_installed_only,
+            search_descriptions,
+            match_exact,
+            match_substrings: _,
+            case_sensitive,
+            file_list,
+            kind,
+        } => {
+            let query = query.join(" ");
+            let options = SearchOptions {
+                descriptions: search_descriptions,
+                installed_only,
+                match_exact,
+                case_sensitive,
+                file_list,
+            };
+            if !not_installed_only
+                && let Some(raw) = ctx.backend.search_json(&query, kind, &options)?
+            {
+                ctx.out.packages_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut packages = ctx.backend.search(&query, kind, &options)?;
+            if not_installed_only {
+                packages.retain(|package| !package.is_installed());
+            }
+            ctx.out.packages(&packages);
+        }
+
+        Command::Info {
+            specs,
+            match_substrings,
+            kind,
+        } => {
+            show_info(ctx.backend, ctx.out, &specs, kind, match_substrings)?;
+        }
+
+        Command::PatchInfo { specs } => {
+            show_info(ctx.backend, ctx.out, &specs, PackageKind::Patch, false)?;
+        }
+
+        Command::PatternInfo { specs } => {
+            show_info(ctx.backend, ctx.out, &specs, PackageKind::Pattern, false)?;
+        }
+
+        Command::ProductInfo { specs } => {
+            show_info(ctx.backend, ctx.out, &specs, PackageKind::Product, false)?;
+        }
+
+        Command::WhatProvides { capabilities, kind } => {
+            if let Some(raw) = ctx.backend.what_provides_json(&capabilities, kind)? {
+                ctx.out.packages_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let packages = ctx.backend.what_provides(&capabilities, kind)?;
+            ctx.out.packages(&packages);
+        }
+
+        Command::Packages {
+            installed,
+            available,
+            updates,
+            kind,
+        } => {
+            let filter = PackageFilter {
+                installed_only: installed,
+                available_only: available,
+                updates_only: updates,
+                all_updates: false,
+                kind,
+            };
+            show_packages(ctx.backend, ctx.out, &filter)?;
+        }
+
+        Command::ListUpdates { all, kind } => {
+            let filter = PackageFilter {
+                installed_only: false,
+                available_only: false,
+                updates_only: true,
+                all_updates: all,
+                kind,
+            };
+            if let Some(raw) = ctx.backend.packages_json(&filter)? {
+                ctx.out.list_updates_json(&raw)?;
+            } else {
+                let packages = ctx.backend.packages(&filter)?;
+                ctx.out.list_updates(&packages);
+            }
+        }
+
+        Command::Patterns {
+            installed_only,
+            not_installed_only,
+            repos,
+        } => {
+            apply_repo_filter(ctx.backend, &repos)?;
+            let filter = PackageFilter {
+                installed_only,
+                available_only: not_installed_only,
+                updates_only: false,
+                all_updates: false,
+                kind: PackageKind::Pattern,
+            };
+            show_packages(ctx.backend, ctx.out, &filter)?;
+        }
+
+        Command::Products {
+            installed_only,
+            not_installed_only,
+            repos,
+        } => {
+            apply_repo_filter(ctx.backend, &repos)?;
+            let filter = PackageFilter {
+                installed_only,
+                available_only: not_installed_only,
+                updates_only: false,
+                all_updates: false,
+                kind: PackageKind::Product,
+            };
+            show_packages(ctx.backend, ctx.out, &filter)?;
+        }
+
+        Command::Patches {
+            repos,
+            category,
+            bugzilla,
+        } => {
+            apply_repo_filter(ctx.backend, &repos)?;
+            if category.is_none()
+                && bugzilla.is_none()
+                && ctx.out.json_mode()
+                && let Some(raw) = ctx.backend.patches_json()?
+            {
+                ctx.out.emit_raw_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut patches = ctx.backend.patches()?;
+            filter_patches(&mut patches, category.as_deref(), bugzilla.as_deref());
+            ctx.out.patches(&patches);
+        }
+
+        Command::PatchCheck { with_optional, .. } => {
+            let patches = ctx.backend.patches()?;
+            let needed: Vec<_> = patches
+                .iter()
+                .filter(|patch| patch.needed && (with_optional || patch.category != "optional"))
+                .collect();
+            let security = needed
+                .iter()
+                .filter(|patch| patch.category == "security")
+                .count();
+            if ctx.out.json_mode() {
+                ctx.out.emit_json(&json!({
+                    "patch_check": {
+                        "needed": needed.len(),
+                        "security": security,
+                    }
+                }));
+            } else {
+                ctx.out.xml_patch_check(needed.len(), security);
+                ctx.out.line(format!(
+                    "{} patches needed ({} security patches)",
+                    needed.len(),
+                    security
+                ));
+            }
+            if security > 0 {
+                return Ok(ExitCode::from(101));
+            }
+            if !needed.is_empty() {
+                return Ok(ExitCode::from(100));
+            }
+        }
+
+        Command::ListPatches {
+            all,
+            category,
+            bugzilla,
+        } => {
+            if all
+                && category.is_none()
+                && bugzilla.is_none()
+                && ctx.out.json_mode()
+                && let Some(raw) = ctx.backend.patches_json()?
+            {
+                ctx.out.emit_raw_json(&raw)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut patches = ctx.backend.patches()?;
+            filter_patches(&mut patches, category.as_deref(), bugzilla.as_deref());
+            if !all {
+                patches.retain(|patch| patch.needed);
+            }
+            ctx.out.patches(&patches);
+        }
+
+        _ => unreachable!("query dispatch received unexpected command"),
+    }
+    Ok(ExitCode::SUCCESS)
+}

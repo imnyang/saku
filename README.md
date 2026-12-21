@@ -223,7 +223,10 @@ Real differences from zypper:
   install/remove/update/verify/dup/patch transactions). Query/list output follows zypper's
   `<repo-list>`, `<search-result>`, `<pattern-list>`, `<product-list>`, `<update-status>`,
   `<locks>` and `<service-list>` elements; transactions emit
-  `<install-summary>`/`<commit-summary>`. Commands without a zypper XML schema (for example
+  `<install-summary>`/`<commit-summary>`. Refresh XML emits zypper-style
+  `<progress id="raw-refresh">` entries for repositories whose metadata was updated, which
+  Ansible's `community.general.zypper` module uses to detect `update_cache` changes. Commands
+  without a zypper XML schema (for example
   `refresh`, `clean`, `licenses`, `locales`, `ps` and `needs-rebooting`) use structured saku
   elements, and mutation confirmations use `<message type="info">`. XML mode is non-interactive:
   colors, progress, prompts and prose notes are suppressed (diagnostics go to stderr), and
@@ -233,6 +236,13 @@ Real differences from zypper:
   when used on its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's
   interactive prompts (plan confirmation, dependency conflict resolution, license acceptance and
   signing-key trust).
+- `install` accepts zypper's `+`/`~` install modifiers (stripped before resolution) and
+  transaction commands accept the flags emitted by Ansible's `community.general.zypper` module:
+  `--recommends` (default behavior; conflicts with `--no-recommends`), `--force-resolution`
+  (forwarded to the solver), and `--oldpackage`/`--replacefiles`/`--allow-vendor-change`
+  (accepted; those three currently rely on libzypp's normal candidate and commit policy rather
+  than changing it). `update`, `dup` and `patch` also accept `--force` for the same module
+  compatibility. Negative `-`/`!` install modifiers remain unsupported.
 - `--config`/`-c` selects saku's zypp.conf used for settings such as `repo.refresh.delay`, not
   arbitrary libzypp internals. `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's
   standard global option position); the newer `--raw-cache-dir`, `--solv-cache-dir`,

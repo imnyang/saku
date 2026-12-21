@@ -914,8 +914,11 @@ impl Backend for MockBackend {
         ])
     }
 
-    fn locale_packages(&self, _locale: &str) -> Result<Vec<Package>> {
-        Ok(Vec::new())
+    fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>> {
+        Ok(locales
+            .iter()
+            .map(|locale| (locale.clone(), Vec::new()))
+            .collect())
     }
 
     fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize> {

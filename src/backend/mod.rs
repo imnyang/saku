@@ -5,6 +5,9 @@ pub mod refresh;
 #[cfg(feature = "zypp")]
 pub mod zypp;
 
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,8 +18,15 @@ use crate::error::{Error, Result};
 /// Read the requested locales file used by zypper/libzypp under `root`.
 pub fn read_requested_locales(root: &Path) -> Result<Vec<String>> {
     let path = root.join("var/lib/zypp/RequestedLocales");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return Ok(Vec::new());
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(Error::Backend(format!(
+                "cannot read {}: {err}",
+                path.display()
+            )));
+        }
     };
     let mut locales: Vec<String> = content
         .lines()
@@ -30,11 +40,16 @@ pub fn read_requested_locales(root: &Path) -> Result<Vec<String>> {
 }
 
 /// Replace the requested locales file under `root`.
+///
+/// The content is written to a temporary file in the same directory and
+/// renamed into place, so an interrupted write never truncates the existing
+/// locale list.
 pub fn write_requested_locales(root: &Path, locales: &[String]) -> Result<()> {
     let path = root.join("var/lib/zypp/RequestedLocales");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|err| Error::Backend(format!("cannot write {}: {err}", path.display())))?;
+
     let mut sorted: Vec<&str> = locales.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     sorted.dedup();
@@ -43,8 +58,23 @@ pub fn write_requested_locales(root: &Path, locales: &[String]) -> Result<()> {
         content.push_str(locale);
         content.push('\n');
     }
-    std::fs::write(&path, content)
-        .map_err(|err| Error::Backend(format!("cannot write {}: {err}", path.display())))
+
+    let write_error =
+        |err: io::Error| Error::Backend(format!("cannot write {}: {err}", path.display()));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".RequestedLocales.")
+        .tempfile_in(parent)
+        .map_err(write_error)?;
+    temp.write_all(content.as_bytes()).map_err(write_error)?;
+    let permissions = std::fs::metadata(&path)
+        .map(|metadata| metadata.permissions())
+        .unwrap_or_else(|_| std::fs::Permissions::from_mode(0o644));
+    temp.as_file()
+        .set_permissions(permissions)
+        .map_err(write_error)?;
+    temp.as_file().sync_all().map_err(write_error)?;
+    temp.persist(&path).map_err(|err| write_error(err.error))?;
+    Ok(())
 }
 
 /// Picks the real libzypp backend. The mock backend is only available in
@@ -261,8 +291,8 @@ pub trait Backend {
     fn set_requested_locales(&self, locales: &[String]) -> Result<()>;
     /// Locales supported by available packages.
     fn available_locales(&self) -> Result<Vec<String>>;
-    /// Packages supporting a locale.
-    fn locale_packages(&self, locale: &str) -> Result<Vec<Package>>;
+    /// Packages supporting each of the requested locales, keyed by locale.
+    fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>>;
     /// Remove duplicate and/or empty locks; returns how many were removed.
     fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize>;
     /// Configured repository index services.
@@ -770,5 +800,60 @@ pub trait EventSink {
     /// sinks reject by default.
     fn ask_key_trust(&mut self, _key: &SigningKey) -> KeyTrust {
         KeyTrust::Reject
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_requested_locales_file_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_requested_locales(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_requested_locales_file_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("var/lib/zypp/RequestedLocales");
+        std::fs::create_dir_all(&path).unwrap();
+        let err = read_requested_locales(root.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn writes_requested_locales_atomically_and_preserves_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("var/lib/zypp");
+        let path = dir.join("RequestedLocales");
+        write_requested_locales(root.path(), &["fr".into(), "de".into()]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_requested_locales(root.path(), &["ja".into(), "de".into(), "de".into()]).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "de\nja\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["RequestedLocales"]);
+    }
+
+    #[test]
+    fn write_failure_reports_the_requested_locales_path() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("var/lib")).unwrap();
+        std::fs::write(root.path().join("var/lib/zypp"), b"not a directory").unwrap();
+        let err = write_requested_locales(root.path(), &["de".into()]).unwrap_err();
+        assert!(
+            err.to_string().contains("RequestedLocales"),
+            "unexpected error: {err}"
+        );
     }
 }

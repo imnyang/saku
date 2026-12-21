@@ -138,6 +138,28 @@ fn locale_matches(pattern: &str, code: &str) -> bool {
     }
 }
 
+fn selected_locale_codes(
+    requested: &[String],
+    include_available: bool,
+    available: impl FnOnce() -> Result<Vec<String>>,
+    patterns: &[String],
+) -> Result<Vec<String>> {
+    let mut codes = requested.to_vec();
+    if include_available {
+        for code in available()? {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        if !patterns.is_empty() {
+            codes.retain(|code| patterns.iter().any(|pattern| locale_matches(pattern, code)));
+        }
+    }
+    codes.sort();
+    codes.dedup();
+    Ok(codes)
+}
+
 fn resolve_from_repos(backend: &dyn Backend, specs: &[String]) -> Result<Vec<String>> {
     if specs.is_empty() {
         return Ok(Vec::new());
@@ -1251,35 +1273,27 @@ pub fn dispatch(
             locales: patterns,
         } => {
             let requested = backend.requested_locales()?;
-            let available = backend.available_locales()?;
-            let mut codes: Vec<String> = if all || !patterns.is_empty() {
-                let mut union = requested.clone();
-                for code in available {
-                    if !union.contains(&code) {
-                        union.push(code);
-                    }
-                }
-                if !patterns.is_empty() {
-                    union.retain(|code| {
-                        patterns.iter().any(|pattern| locale_matches(pattern, code))
-                    });
-                }
-                union
+            let codes = selected_locale_codes(
+                &requested,
+                all || !patterns.is_empty(),
+                || backend.available_locales(),
+                &patterns,
+            )?;
+            let locale_packages = if packages && !codes.is_empty() {
+                backend.locale_packages(&codes)?
             } else {
-                requested.clone()
+                Default::default()
             };
-            codes.sort();
-            codes.dedup();
             let mut rows = Vec::with_capacity(codes.len());
             for code in codes {
-                let mut packages_for_locale = Vec::new();
-                if packages {
-                    for package in backend.locale_packages(&code)? {
-                        packages_for_locale.push(package.name);
-                    }
-                    packages_for_locale.sort();
-                    packages_for_locale.dedup();
-                }
+                let mut packages_for_locale: Vec<String> = locale_packages
+                    .get(&code)
+                    .into_iter()
+                    .flatten()
+                    .map(|package| package.name.clone())
+                    .collect();
+                packages_for_locale.sort();
+                packages_for_locale.dedup();
                 rows.push(LocaleRow {
                     requested: requested.contains(&code),
                     code,
@@ -1312,11 +1326,12 @@ pub fn dispatch(
                 .cloned()
                 .collect();
             if !no_packages && !added.is_empty() {
+                let locale_packages = backend.locale_packages(&added)?;
                 let mut specs = Vec::new();
                 for locale in &added {
-                    for package in backend.locale_packages(locale)? {
+                    for package in locale_packages.get(locale).into_iter().flatten() {
                         if !package.is_installed() && !specs.contains(&package.name) {
-                            specs.push(package.name);
+                            specs.push(package.name.clone());
                         }
                     }
                 }
@@ -1376,12 +1391,13 @@ pub fn dispatch(
                 .filter(|locale| !removed.contains(locale))
                 .collect();
             backend.set_requested_locales(&remaining)?;
-            if !no_packages {
+            if !no_packages && !removed.is_empty() {
+                let locale_packages = backend.locale_packages(&removed)?;
                 let mut affected = Vec::new();
                 for locale in &removed {
-                    for package in backend.locale_packages(locale)? {
+                    for package in locale_packages.get(locale).into_iter().flatten() {
                         if package.is_installed() {
-                            affected.push(package.name);
+                            affected.push(package.name.clone());
                         }
                     }
                 }
@@ -2055,5 +2071,42 @@ struct PromptResolver<'a> {
 impl ConflictResolver for PromptResolver<'_> {
     fn choose(&mut self, problem: &ResolverProblem) -> Result<Option<usize>> {
         self.out.choose_solution(problem, self.allowed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn plain_locale_listing_does_not_load_available_locales() {
+        let called = Cell::new(false);
+        let requested = vec!["de".to_string()];
+        let codes = selected_locale_codes(
+            &requested,
+            false,
+            || {
+                called.set(true);
+                Ok(vec!["en".to_string()])
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(codes, ["de"]);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn available_locale_patterns_filter_the_union() {
+        let requested = vec!["de".to_string(), "fr".to_string()];
+        let codes = selected_locale_codes(
+            &requested,
+            true,
+            || Ok(vec!["en".into(), "en_US".into(), "ja".into()]),
+            &["en*".into()],
+        )
+        .unwrap();
+        assert_eq!(codes, ["en", "en_US"]);
     }
 }

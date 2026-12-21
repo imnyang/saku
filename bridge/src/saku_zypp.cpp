@@ -4425,49 +4425,89 @@ char* saku_available_locales(saku_ctx* ctx, char** error_out) {
     });
 }
 
-char* saku_locale_packages(saku_ctx* ctx, const char* locale_text, char** error_out) {
+char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
+                           size_t locale_count, char** error_out) {
     return guarded(error_out, [&]() {
-        load_repository_pool(*ctx, true);
-        const std::string locale_name = locale_text != nullptr ? locale_text : "";
-        if (locale_name.empty()) {
-            throw zypp::Exception("locale must not be empty");
+        std::vector<std::string> names;
+        names.reserve(locale_count);
+        for (size_t i = 0; i < locale_count; ++i) {
+            const std::string name =
+                locale_texts != nullptr && locale_texts[i] != nullptr
+                    ? locale_texts[i]
+                    : "";
+            if (name.empty()) {
+                throw zypp::Exception("locale must not be empty");
+            }
+            if (std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(name);
+            }
         }
-        zypp::Locale requested(locale_name);
-        std::unordered_set<IdentId> idents;
+        std::string out = "{\"locales\":{";
+        if (names.empty()) {
+            out += "}}";
+            return out;
+        }
+
+        load_repository_pool(*ctx, true);
+        std::vector<zypp::Locale> requested;
+        requested.reserve(names.size());
+        for (const auto& name : names) {
+            requested.emplace_back(name);
+        }
+        std::vector<std::unordered_set<IdentId>> locale_idents(requested.size());
+        std::unordered_set<IdentId> all_idents;
         for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
             if (!solv || !solv.isKind(zypp::ResKind::package)) {
                 continue;
             }
-            try {
-                if (solv.supportsLocale(requested)) {
-                    idents.insert(solv.ident().id());
+            for (size_t i = 0; i < requested.size(); ++i) {
+                try {
+                    if (solv.supportsLocale(requested[i])) {
+                        const IdentId ident = solv.ident().id();
+                        locale_idents[i].insert(ident);
+                        all_idents.insert(ident);
+                    }
+                } catch (...) {
                 }
-            } catch (...) {
             }
         }
-        if (idents.empty()) {
-            return std::string("{\"packages\":[]}");
+        FastCatalog catalog;
+        if (!all_idents.empty()) {
+            catalog = build_catalog(zypp::ResKind::package, &all_idents, true);
         }
-        FastCatalog catalog =
-            build_catalog(zypp::ResKind::package, &idents, true);
         const std::set<std::string>* repos = repo_filter_for(*ctx);
-        std::vector<PackageEntry> entries;
-        for (auto& [ident, entry] : catalog) {
-            (void)ident;
-            const zypp::sat::Solvable selected =
-                entry.candidate ? entry.candidate : entry.installed;
-            if (!selected) {
-                continue;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i > 0) {
+                out.push_back(',');
             }
-            if (repos != nullptr
-                && repos->find(safe_repo_alias(selected)) == repos->end()) {
-                continue;
+            out += json_escape(names[i]);
+            out.push_back(':');
+            std::vector<PackageEntry> entries;
+            entries.reserve(locale_idents[i].size());
+            for (const IdentId ident : locale_idents[i]) {
+                const auto it = catalog.find(ident);
+                if (it == catalog.end()) {
+                    continue;
+                }
+                FastPackageEntry& entry = it->second;
+                const zypp::sat::Solvable selected =
+                    entry.candidate ? entry.candidate : entry.installed;
+                if (!selected) {
+                    continue;
+                }
+                if (repos != nullptr
+                    && repos->find(safe_repo_alias(selected)) == repos->end()) {
+                    continue;
+                }
+                std::string json = package_entry_json(entry.name,
+                                                      zypp::ResKind::package,
+                                                      selected, entry.installed);
+                entries.emplace_back(entry.name, std::move(json));
             }
-            std::string json = package_entry_json(entry.name, zypp::ResKind::package,
-                                                  selected, entry.installed);
-            entries.emplace_back(entry.name, std::move(json));
+            out += entries_json("packages", std::move(entries));
         }
-        return packages_json(std::move(entries));
+        out += "}}";
+        return out;
     });
 }
 

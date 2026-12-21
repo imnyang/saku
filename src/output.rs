@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use unicode_width::UnicodeWidthStr;
 
 use crate::backend::{
     CleanReport, CommitReport, Event, EventSink, KeyTrust, LicenseAgreement, LicensePackage,
@@ -214,8 +215,13 @@ fn display_cols(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.chars().count()
+        text.width()
     }
+}
+
+fn pad_to_width(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(display_cols(text));
+    format!("{text}{}", " ".repeat(padding))
 }
 
 impl Printer {
@@ -1265,7 +1271,7 @@ impl Printer {
             }
             None => 0,
         };
-        let alias = format!("{:<width$}", repo.alias);
+        let alias = pad_to_width(&repo.alias, width);
         let packages = match repo.packages {
             1 => "1 package".to_string(),
             count => format!("{count} packages"),
@@ -2644,6 +2650,16 @@ mod tests {
         assert_eq!(target.group, 0);
         assert_eq!(target.row_start, 7);
         assert!(click_target_at(&lines, 10, 8, 80).is_none());
+    }
+
+    #[test]
+    fn display_cols_uses_terminal_width_of_unicode_text() {
+        assert_eq!(display_cols("abc"), 3);
+        assert_eq!(display_cols("한글"), 4);
+        assert_eq!(display_cols("パッケージ"), 10);
+        assert_eq!(display_cols("e\u{301}"), 1);
+        assert_eq!(pad_to_width("한글", 6), "한글  ");
+        assert_eq!(pad_to_width("abc", 3), "abc");
     }
 
     #[test]

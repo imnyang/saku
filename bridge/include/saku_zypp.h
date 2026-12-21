@@ -227,8 +227,14 @@ char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char**
 char* saku_licenses(saku_ctx* ctx, char** error_out);
 /* Locales supported by available packages. */
 char* saku_available_locales(saku_ctx* ctx, char** error_out);
-/* Packages supporting one locale. */
-char* saku_locale_packages(saku_ctx* ctx, const char* locale, char** error_out);
+/*
+ * Packages supporting each of the given locales. Returns
+ * {"locales":{"de":{"packages":[...]},...}}.
+ */
+char* saku_locale_packages(saku_ctx* ctx,
+                           const char* const* locales,
+                           size_t locale_count,
+                           char** error_out);
 
 /* Remove duplicate and/or empty locks. Returns {"removed":N}. */
 char* saku_cleanlocks(saku_ctx* ctx,

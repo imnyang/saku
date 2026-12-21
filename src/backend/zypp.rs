@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -221,7 +222,8 @@ unsafe extern "C" {
     fn saku_available_locales(ctx: *mut SakuCtx, error_out: *mut *mut c_char) -> *mut c_char;
     fn saku_locale_packages(
         ctx: *mut SakuCtx,
-        locale: *const c_char,
+        locales: *const *const c_char,
+        locale_count: usize,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn saku_cleanlocks(
@@ -863,16 +865,27 @@ impl Backend for ZyppBackend {
         Ok(response.locales)
     }
 
-    fn locale_packages(&self, locale: &str) -> Result<Vec<Package>> {
+    fn locale_packages(&self, locales: &[String]) -> Result<HashMap<String, Vec<Package>>> {
         #[derive(serde::Deserialize)]
-        struct Packages {
+        struct LocalePackages {
             packages: Vec<Package>,
         }
-        let locale = cstring(locale)?;
+        #[derive(serde::Deserialize)]
+        struct Locales {
+            locales: HashMap<String, LocalePackages>,
+        }
+        let (owned, pointers) = cstring_vec(locales)?;
         let mut error = ptr::null_mut();
-        let output = unsafe { saku_locale_packages(self.ctx, locale.as_ptr(), &mut error) };
-        let response: Packages = parse_output(output, error)?;
-        Ok(response.packages)
+        let output = unsafe {
+            saku_locale_packages(self.ctx, pointers.as_ptr(), pointers.len(), &mut error)
+        };
+        drop(owned);
+        let response: Locales = parse_output(output, error)?;
+        Ok(response
+            .locales
+            .into_iter()
+            .map(|(locale, packages)| (locale, packages.packages))
+            .collect())
     }
 
     fn clean_locks(&self, only_duplicates: bool, only_empty: bool) -> Result<usize> {

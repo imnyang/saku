@@ -161,10 +161,14 @@ Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 accepted as a shortcut for `--root`; `-r`/`--repo` filters commands to repositories. Global output
 options include `-q`/`--quiet`, `--json`, `-x`/`--xmlout`, `--color`/`--no-color`, `--terse`,
 `-A`/`--no-abbrev`, `-v`/`--verbose`, `--details`, `--no-gpg-checks`, `--gpg-auto-import-keys`,
-`--no-refresh`,
-`--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`, `--userdata` and
-`--non-interactive-include-reboot-patches`. `?` is accepted as a help alias. See
-`saku help <command>` for the rest.
+`--no-refresh`, `--config`/`-c`, `--reposd-dir`/`-D`, `--cache-dir`/`-C`, `--userdata`,
+`--non-interactive-include-reboot-patches`, `--releasever VERSION` (sets `$releasever` in
+repository variables for this command, including `$releasever_major`/`$releasever_minor`) and
+`--plus-repo`/`-p URI` (repeatable temporary repository, aliased `~plus-repo-1`, `~plus-repo-2`, ...,
+named by its URI, enabled with autorefresh and removed when the command ends). `?` is accepted as
+a help alias. See `saku help <command>` for the rest. `-p` keeps its command-specific meaning after
+`modifyrepo`, `locales` and `services`; elsewhere it is accepted as the global `--plus-repo` short
+form.
 
 ## Differences from zypper
 
@@ -199,12 +203,17 @@ Real differences from zypper:
   implemented. `--terse` and `--ignore-unknown` have no short `-t`/`-i` forms because those shorts
   are command options.
 - The following zypper global options are not implemented: `--raw-cache-dir`, `--solv-cache-dir`,
-  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-repo`/`-p`, `--plus-content`,
-  `--disable-repositories`, `--no-cd`, `--no-remote`, `--releasever`,
+  `--pkg-cache-dir`, `--servicesd-dir`, `--plus-content`,
+  `--disable-repositories`, `--no-cd`, `--no-remote`,
   `--disable-system-resolvables`, and `--table-style`/`-s`. `--config`/`-c` selects saku's
   zypp.conf used for settings such as `repo.refresh.delay`, not arbitrary libzypp internals.
   `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's standard global option
   position).
+- `--releasever` overrides `$releasever` for repository variable expansion only (the same
+  `ZYPP_REPO_RELEASEVER` mechanism zypper uses); it does not change `targetos`, the target
+  distribution or the solver. `--plus-repo` repositories are temporary (`~plus-repo-N`), never
+  written to `repos.d`, and are also honored by `refresh` and automatic refreshes (zypper ignores
+  `--plus-repo` for repository-management commands such as `refresh` and `clean`).
 - The `source-download` command is not implemented.
 - `download` writes RPMs to `--directory DIR` (default `.`) rather than zypper's package cache.
   `--all-matches` downloads the best version per matched package and may include dependencies

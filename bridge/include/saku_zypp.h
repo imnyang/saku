@@ -43,7 +43,16 @@ typedef int (*saku_key_cb)(const char* key_json, void* userdata);
 
 const char* saku_bridge_version(void);
 
+/*
+ * Opens a libzypp context for `root`. `releasever`, when non-NULL, overrides
+ * libzypp's `$releasever` repository variable for this process (via
+ * ZYPP_REPO_RELEASEVER). `plus_repos` are temporary repository URIs used for
+ * this context only; they are never written to repos.d.
+ */
 saku_ctx* saku_open(const char* root,
+                    const char* releasever,
+                    const char* const* plus_repos,
+                    size_t plus_repo_count,
                     int gpg_auto_import_keys,
                     int no_gpg_checks,
                     char** error_out);

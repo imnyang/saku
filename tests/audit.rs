@@ -152,6 +152,21 @@ fn supported_global_options_parse() {
         vec!["--xmlout", "repos"],
         vec!["-x", "repos"],
         vec!["repos", "--xmlout"],
+        vec!["--releasever", "15.6", "--json", "repos"],
+        vec!["--json", "repos", "--releasever", "15.6"],
+        vec!["-p", "https://example.test/repo/", "--json", "repos"],
+        vec![
+            "--plus-repo",
+            "https://example.test/repo/",
+            "--json",
+            "repos",
+        ],
+        vec![
+            "--json",
+            "repos",
+            "--plus-repo",
+            "https://example.test/repo/",
+        ],
     ] {
         let output = run(&args);
         assert!(

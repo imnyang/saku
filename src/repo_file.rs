@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backend::Repo;
 use crate::download::{Fetcher, Settings, runtime};
@@ -75,6 +76,146 @@ pub fn load_source(source: &str) -> Result<Option<Vec<Repo>>> {
         )));
     }
     Ok(Some(repos))
+}
+
+/// Expands libzypp's built-in repository variables in repository URLs.
+///
+/// Only fields libzypp treats as variables (base URLs and GPG key URLs) are
+/// expanded. The mock backend uses this to mirror libzypp's `$releasever`
+/// resolution when `--releasever` is given.
+pub fn expand_repo_variables(repos: &mut [Repo], releasever: &str) {
+    let mut vars = HashMap::new();
+    vars.insert("releasever".to_string(), releasever.to_string());
+    let (major, minor) = releasever.split_once('.').unwrap_or((releasever, ""));
+    vars.insert("releasever_major".to_string(), major.to_string());
+    vars.insert("releasever_minor".to_string(), minor.to_string());
+    for repo in repos {
+        repo.url = expand_variables(&repo.url, &vars);
+        if let Some(gpgkey) = &mut repo.gpgkey {
+            *gpgkey = expand_variables(gpgkey, &vars);
+        }
+    }
+}
+
+fn expand_variables(input: &str, vars: &HashMap<String, String>) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '$' || index + 1 >= chars.len() {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if chars[index + 1] == '{' {
+            let start = index + 2;
+            let Some(relative_end) = chars[start..].iter().position(|ch| *ch == '}') else {
+                out.push(chars[index]);
+                index += 1;
+                continue;
+            };
+            let end = start + relative_end;
+            let inner: String = chars[start..end].iter().collect();
+            if let Some((name, default)) = inner.split_once(":-") {
+                let value = vars
+                    .get(name)
+                    .filter(|value| !value.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| expand_variables(default, vars));
+                out.push_str(&value);
+                index = end + 1;
+                continue;
+            }
+            if let Some((name, alternate)) = inner.split_once(":+") {
+                let value = if vars.get(name).is_some_and(|value| !value.is_empty()) {
+                    expand_variables(alternate, vars)
+                } else {
+                    String::new()
+                };
+                out.push_str(&value);
+                index = end + 1;
+                continue;
+            }
+            if let Some(value) = vars.get(&inner) {
+                out.push_str(value);
+            } else {
+                out.push_str("${");
+                out.push_str(&inner);
+                out.push('}');
+            }
+            index = end + 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
+        if end == start {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let name: String = chars[start..end].iter().collect();
+        if let Some(value) = vars.get(&name) {
+            out.push_str(value);
+            index = end;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Validates a `--plus-repo` URI like zypper's `make_url`: scheme URLs are
+/// kept (HTTP(S) URLs are parsed), bare local paths must exist and become
+/// `dir:` URLs.
+pub fn normalize_repo_uri(uri: &str) -> Result<String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Backend("empty repository URI".into()));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(Error::Backend(format!("invalid repository URI: {uri}")));
+    }
+    let scheme = trimmed.find(':').and_then(|end| {
+        let scheme = &trimmed[..end];
+        (!scheme.is_empty()
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
+        .then_some(scheme)
+    });
+    if let Some(scheme) = scheme {
+        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            && reqwest::Url::parse(trimmed).is_err()
+        {
+            return Err(Error::Backend(format!("invalid repository URI: {uri}")));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    let path = PathBuf::from(trimmed);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if !path.exists() {
+        return Err(Error::Backend(format!(
+            "specified local path does not exist or is not accessible: {trimmed}"
+        )));
+    }
+    let path = path.canonicalize().unwrap_or(path);
+    Ok(format!("dir:{}", path.display()))
 }
 
 /// Upper bound for a downloaded `.repo` file.
@@ -371,6 +512,54 @@ unknown=ignored
     #[test]
     fn load_source_ignores_regular_base_urls() {
         assert!(load_source("https://example.test/repo/").unwrap().is_none());
+    }
+
+    #[test]
+    fn expands_releasever_repo_variables() {
+        let mut repos = vec![Repo {
+            alias: "vars".into(),
+            name: "Raw $releasever".into(),
+            url: "http://example.test/$releasever/${releasever_major}.${releasever_minor}".into(),
+            enabled: true,
+            gpg_check: true,
+            gpgkey: Some("http://example.test/key/${releasever:-fallback}".into()),
+            priority: DEFAULT_PRIORITY,
+            autorefresh: false,
+            keeppackages: false,
+            service: None,
+        }];
+        expand_repo_variables(&mut repos, "15.6");
+        assert_eq!(repos[0].name, "Raw $releasever");
+        assert_eq!(repos[0].url, "http://example.test/15.6/15.6");
+        assert_eq!(
+            repos[0].gpgkey.as_deref(),
+            Some("http://example.test/key/15.6")
+        );
+
+        repos[0].url =
+            "http://example.test/$releasever/${releasever_major}.${releasever_minor}".into();
+        repos[0].gpgkey = Some("http://example.test/key/${releasever:-fallback}".into());
+        expand_repo_variables(&mut repos, "");
+        assert_eq!(repos[0].url, "http://example.test//.");
+        assert_eq!(
+            repos[0].gpgkey.as_deref(),
+            Some("http://example.test/key/fallback")
+        );
+    }
+
+    #[test]
+    fn normalizes_plus_repo_uris() {
+        assert_eq!(
+            normalize_repo_uri("https://example.test/repo/").unwrap(),
+            "https://example.test/repo/"
+        );
+        assert!(normalize_repo_uri("").is_err());
+        assert!(normalize_repo_uri("http://").is_err());
+        assert!(normalize_repo_uri("/definitely/not/here").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = normalize_repo_uri(dir.path().to_str().unwrap()).unwrap();
+        assert!(uri.starts_with("dir:/"));
     }
 
     #[test]

@@ -1123,6 +1123,209 @@ fn verify_inr_purge_and_removeptf_commit_paths() {
 }
 
 #[test]
+fn plus_repo_is_temporary_and_works_with_repo_selection() {
+    let url = "https://example.test/plus/";
+    let second = "https://example.test/second/";
+    let base = run_json(&["--json", "repos"], None);
+    assert_eq!(base["repos"].as_array().unwrap().len(), 2);
+
+    let value = run_json(&["--json", "-p", url, "--plus-repo", second, "repos"], None);
+    let repos = value["repos"].as_array().expect("repos array");
+    assert_eq!(repos.len(), 4);
+    let plus = repos
+        .iter()
+        .find(|repo| repo["alias"] == "~plus-repo-1")
+        .expect("first temporary repository");
+    assert_eq!(plus["name"], url);
+    assert_eq!(plus["url"], url);
+    assert_eq!(plus["enabled"], true);
+    assert_eq!(plus["gpg_check"], true);
+    assert_eq!(plus["priority"], 99);
+    assert_eq!(plus["autorefresh"], true);
+    assert_eq!(plus["keeppackages"], false);
+    let second_plus = repos
+        .iter()
+        .find(|repo| repo["alias"] == "~plus-repo-2")
+        .expect("second temporary repository");
+    assert_eq!(second_plus["name"], second);
+    assert_eq!(second_plus["url"], second);
+
+    for args in [
+        &["--json", "repos", "--plus-repo", url][..],
+        &["--json", "repos", "-p", url][..],
+        &["--json", "--plus-repo", url, "repos"][..],
+    ] {
+        let value = run_json(args, None);
+        assert!(
+            value["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|repo| repo["alias"] == "~plus-repo-1"),
+            "{args:?}"
+        );
+    }
+
+    let after = run_json(&["--json", "repos"], None);
+    assert_eq!(after["repos"].as_array().unwrap().len(), 2);
+
+    let filtered = run_json(
+        &[
+            "--json",
+            "--repo",
+            "~plus-repo-1",
+            "--plus-repo",
+            url,
+            "repos",
+        ],
+        None,
+    );
+    let repos = filtered["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "~plus-repo-1");
+    assert_eq!(repos[0]["url"], url);
+
+    let filtered_by_uri = run_json(
+        &["--json", "--repo", second, "--plus-repo", second, "repos"],
+        None,
+    );
+    assert_eq!(filtered_by_uri["repos"][0]["alias"], "~plus-repo-1");
+
+    let searched = run_json(
+        &[
+            "--json",
+            "--plus-repo",
+            url,
+            "--repo",
+            "~plus-repo-1",
+            "search",
+            "vim",
+        ],
+        None,
+    );
+    assert!(searched["packages"].as_array().unwrap().is_empty());
+
+    let refreshed = run_json(
+        &["--json", "--plus-repo", url, "refresh", "~plus-repo-1"],
+        None,
+    );
+    let repos = refreshed["refresh"]["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "~plus-repo-1");
+}
+
+#[test]
+fn plus_repo_does_not_shadow_subcommand_short_p() {
+    let value = run_json(&["--json", "modifyrepo", "repo-oss", "-p", "42"], None);
+    assert_eq!(value["repo"]["alias"], "repo-oss");
+    assert_eq!(value["repo"]["priority"], 42);
+
+    let value = run_json(&["--json", "locales", "-p"], None);
+    assert!(value["locales"].is_array());
+
+    let value = run_json(&["--json", "services", "-p"], None);
+    assert!(value["services"].is_array());
+}
+
+#[test]
+fn releasever_expands_repository_variables_and_keeps_targetos() {
+    let repos = temp_dir("releasever-repos");
+    std::fs::create_dir_all(&repos).unwrap();
+    std::fs::write(
+        repos.join("vars.repo"),
+        "[vars]\n\
+         name=Vars $releasever\n\
+         baseurl=http://example.test/$releasever/repo/${releasever_major}.${releasever_minor}\n\
+         gpgkey=http://example.test/key/$releasever\n\
+         enabled=1\n\
+         gpgcheck=0\n",
+    )
+    .unwrap();
+    let repos_str = repos.to_str().unwrap();
+    let output = run_saku_env(
+        &["--json", "--releasever", "15.6", "repos"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let repo = &value["repos"][0];
+    assert_eq!(repo["name"], "Vars $releasever");
+    assert_eq!(repo["url"], "http://example.test/15.6/repo/15.6");
+    assert_eq!(repo["gpgkey"], "http://example.test/key/15.6");
+
+    let output = run_saku_env(
+        &["--json", "repos", "--releasever", "16.0"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["repos"][0]["url"],
+        "http://example.test/16.0/repo/16.0"
+    );
+
+    let plain = run_saku_env(
+        &["--json", "targetos"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    let with_releasever = run_saku_env(
+        &["--json", "--releasever", "15.6", "targetos"],
+        None,
+        &[("SAKU_REPOS_DIR", repos_str)],
+    );
+    assert!(plain.status.success());
+    assert!(with_releasever.status.success());
+    let plain: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    let with_releasever: Value = serde_json::from_slice(&with_releasever.stdout).unwrap();
+    assert_eq!(plain["target_os"], with_releasever["target_os"]);
+
+    let root = temp_dir("releasever-root");
+    let root_repos = root.join("etc/zypp/repos.d");
+    std::fs::create_dir_all(&root_repos).unwrap();
+    std::fs::write(root.join("etc/os-release"), "VERSION_ID=\"42.1\"\n").unwrap();
+    std::fs::write(
+        root_repos.join("vars.repo"),
+        "[vars]\nbaseurl=http://example.test/$releasever/repo/\nenabled=1\n",
+    )
+    .unwrap();
+    let run_root = |extra: &[&str]| -> Value {
+        let mut args = vec!["--json", "--root", root.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.push("repos");
+        let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+            .args(args)
+            .env_remove("SAKU_REPOS_DIR")
+            .env_remove("SAKU_ZYPP_CONF")
+            .output()
+            .expect("failed to run saku");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        run_root(&[])["repos"][0]["url"],
+        "http://example.test/42.1/repo/"
+    );
+    assert_eq!(
+        run_root(&["--releasever", "15.6"])["repos"][0]["url"],
+        "http://example.test/15.6/repo/"
+    );
+
+    let _ = std::fs::remove_dir_all(&repos);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn download_aliases_installed_packages_and_all_matches() {
     let matched = run_json(
         &[

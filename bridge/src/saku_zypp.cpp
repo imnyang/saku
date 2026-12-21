@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -381,6 +382,91 @@ private:
     }
 };
 
+bool looks_like_url(const std::string& value) {
+    const std::string::size_type pos = value.find(':');
+    if (pos == std::string::npos) {
+        return false;
+    }
+    const std::string scheme = value.substr(0, pos);
+    return zypp::Url::isRegisteredScheme(scheme) || scheme == "obs";
+}
+
+zypp::Url make_repo_url(const std::string& value) {
+    if (value.empty()) {
+        throw zypp::Exception("repository URI is empty");
+    }
+    if (!looks_like_url(value)) {
+        zypp::Pathname path;
+        if (value[0] == '/') {
+            path = value;
+        } else {
+            char cwd[PATH_MAX];
+            if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
+                throw zypp::Exception("cannot resolve local repository path: " + value);
+            }
+            path = std::string(cwd) + "/" + value;
+        }
+        if (!zypp::PathInfo(path).isExist()) {
+            throw zypp::Exception(
+                "specified local path does not exist or is not accessible: " + value);
+        }
+        return path.absolutename().asDirUrl();
+    }
+    const zypp::Url url(value);
+    if (!url.isValid()) {
+        throw zypp::Exception("invalid repository URI: " + value);
+    }
+    return url;
+}
+
+/// Temporary `--plus-repo` repositories, modeled after zypper's
+/// RuntimeData::temporary_repos: they stay outside RepoManager (and therefore
+/// repos.d), use a private metadata cache directory, and are removed with the
+/// context.
+struct TemporaryRepoStore {
+    zypp::Pathname root;
+    std::vector<zypp::RepoInfo> repos;
+
+    ~TemporaryRepoStore() {
+        if (!root.asString().empty()) {
+            try {
+                zypp::filesystem::recursive_rmdir(root);
+            } catch (...) {
+            }
+        }
+    }
+
+    void ensure_root() {
+        if (!root.asString().empty()) {
+            return;
+        }
+        std::string tmpl = "/var/tmp/saku-plus-repo-XXXXXX";
+        std::vector<char> buffer(tmpl.begin(), tmpl.end());
+        buffer.push_back('\0');
+        char* created = ::mkdtemp(buffer.data());
+        if (created == nullptr) {
+            throw zypp::Exception("cannot create temporary directory for --plus-repo");
+        }
+        root = zypp::Pathname(created);
+    }
+
+    void add(const std::string& uri, const std::string& system_root) {
+        ensure_root();
+        const zypp::Url url = make_repo_url(uri);
+        const std::string alias = "~plus-repo-" + std::to_string(repos.size() + 1);
+        zypp::RepoInfo repo;
+        repo.addBaseUrl(url);
+        repo.setEnabled(true);
+        repo.setAutorefresh(true);
+        repo.setAlias(alias);
+        repo.setName(url.asString());
+        repo.setMetadataPath(root / alias / "%AUTO%");
+        const zypp::RepoManagerOptions options{zypp::Pathname(system_root)};
+        repo.setPackagesPath(options.repoPackagesCachePath / "@System");
+        repos.push_back(repo);
+    }
+};
+
 } // namespace saku_detail
 
 struct saku_ctx {
@@ -399,6 +485,7 @@ struct saku_ctx {
     bool has_repo_filter = false;
     std::set<std::string> active_repos;
     std::set<std::string> skipped_repos;
+    saku_detail::TemporaryRepoStore temporary_repos;
 
     /// Locks file inside the announced system root. `ZConfig::locksFile()`
     /// stays at the absolute default, so `--root` must be threaded through
@@ -1621,6 +1708,42 @@ zypp::RepoManager& repo_manager(saku_ctx& ctx) {
     return *ctx.repo_manager;
 }
 
+const zypp::RepoInfo* find_temporary_repo(const saku_ctx& ctx, const std::string& alias) {
+    for (const auto& repo : ctx.temporary_repos.repos) {
+        if (repo.alias() == alias) {
+            return &repo;
+        }
+    }
+    return nullptr;
+}
+
+bool find_repository(const saku_ctx& ctx, zypp::RepoManager& manager, const std::string& alias,
+                     zypp::RepoInfo* result = nullptr) {
+    if (const zypp::RepoInfo* temporary = find_temporary_repo(ctx, alias)) {
+        if (result != nullptr) {
+            *result = *temporary;
+        }
+        return true;
+    }
+    if (manager.hasRepo(alias)) {
+        if (result != nullptr) {
+            *result = manager.getRepo(alias);
+        }
+        return true;
+    }
+    return false;
+}
+
+std::vector<zypp::RepoInfo> all_repositories(const saku_ctx& ctx, zypp::RepoManager& manager) {
+    std::vector<zypp::RepoInfo> repos;
+    for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
+        repos.push_back(*it);
+    }
+    repos.insert(repos.end(), ctx.temporary_repos.repos.begin(),
+                 ctx.temporary_repos.repos.end());
+    return repos;
+}
+
 void ensure_target(saku_ctx& ctx) {
     if (ctx.target_initialized) {
         return;
@@ -1911,19 +2034,19 @@ void load_repository_pool(saku_ctx& ctx, bool read_only = false,
         }
         const auto repos_start = Clock::now();
         zypp::RepoManager& manager = repo_manager(ctx);
-        for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            if (!it->enabled() || !repo_selected(ctx, it->alias())) {
+        for (const auto& repo : all_repositories(ctx, manager)) {
+            if (!repo.enabled() || !repo_selected(ctx, repo.alias())) {
                 continue;
             }
 
             try {
-                if (!manager.isCached(*it)) {
-                    manager.buildCache(*it, zypp::RepoManager::BuildIfNeeded);
+                if (!manager.isCached(repo)) {
+                    manager.buildCache(repo, zypp::RepoManager::BuildIfNeeded);
                 }
-                manager.loadFromCache(*it);
+                manager.loadFromCache(repo);
             } catch (const zypp::Exception& e) {
-                throw zypp::Exception("repository '" + it->alias() + "': " + e.asUserString() +
-                                      " (run 'saku refresh' first)");
+                throw zypp::Exception("repository '" + repo.alias() + "': "
+                                      + e.asUserString() + " (run 'saku refresh' first)");
             }
         }
         timing("load_repo_caches", repos_start);
@@ -2088,22 +2211,23 @@ std::vector<zypp::RepoInfo> refresh_targets(saku_ctx& ctx, const char* const* al
     zypp::RepoManager& manager = repo_manager(ctx);
     std::vector<zypp::RepoInfo> targets;
     if (alias_count == 0) {
-        for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            if (it->enabled() && repo_selected(ctx, it->alias())) {
-                targets.push_back(*it);
+        for (const auto& repo : all_repositories(ctx, manager)) {
+            if (repo.enabled() && repo_selected(ctx, repo.alias())) {
+                targets.push_back(repo);
             }
         }
         return targets;
     }
     for (size_t i = 0; i < alias_count; ++i) {
         const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
-        if (!manager.hasRepo(alias)) {
+        zypp::RepoInfo repo;
+        if (!find_repository(ctx, manager, alias, &repo)) {
             throw zypp::Exception("repository not found: " + alias);
         }
         if (!repo_selected(ctx, alias)) {
             throw zypp::Exception("repository excluded by --repo: " + alias);
         }
-        targets.push_back(manager.getRepo(alias));
+        targets.push_back(std::move(repo));
     }
     return targets;
 }
@@ -3047,18 +3171,29 @@ const char* saku_bridge_version(void) {
     return "0.4.0";
 }
 
-saku_ctx* saku_open(const char* root, int gpg_auto_import_keys, int no_gpg_checks,
+saku_ctx* saku_open(const char* root, const char* releasever,
+                    const char* const* plus_repos, size_t plus_repo_count,
+                    int gpg_auto_import_keys, int no_gpg_checks,
                     char** error_out) {
     clear_error(error_out);
 
     try {
         auto ctx = std::make_unique<saku_ctx>();
         ctx->root = (root != nullptr && *root != '\0') ? root : "/";
+        if (releasever != nullptr
+            && ::setenv("ZYPP_REPO_RELEASEVER", releasever, 1) != 0) {
+            throw zypp::Exception("cannot set ZYPP_REPO_RELEASEVER");
+        }
         ctx->key_bridge.auto_import_keys = gpg_auto_import_keys != 0;
         const auto start = Clock::now();
         zypp::ZConfig::instance().announceSystemRoot(zypp::Pathname(ctx->root));
         if (no_gpg_checks != 0) {
             zypp::ZConfig::instance().setGpgCheck(false);
+        }
+        for (size_t i = 0; i < plus_repo_count; ++i) {
+            const std::string uri =
+                plus_repos != nullptr && plus_repos[i] != nullptr ? plus_repos[i] : "";
+            ctx->temporary_repos.add(uri, ctx->root);
         }
         ctx->key_receiver.bridge = &ctx->key_bridge;
         ctx->key_receiver.connect();
@@ -3088,9 +3223,9 @@ char* saku_repos(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
         zypp::RepoManager& manager = repo_manager(*ctx);
         std::vector<std::string> entries;
-        for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
-            if (repo_selected(*ctx, it->alias())) {
-                entries.push_back(repo_json(*it));
+        for (const auto& repo : all_repositories(*ctx, manager)) {
+            if (repo_selected(*ctx, repo.alias())) {
+                entries.push_back(repo_json(repo));
             }
         }
         std::sort(entries.begin(), entries.end());
@@ -3117,7 +3252,7 @@ char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t ali
         std::set<std::string> active;
         for (size_t i = 0; i < alias_count; ++i) {
             const std::string alias = aliases[i] != nullptr ? aliases[i] : "";
-            if (!manager.hasRepo(alias)) {
+            if (!find_repository(*ctx, manager, alias)) {
                 throw zypp::Exception("repository not found: " + alias);
             }
             active.insert(alias);

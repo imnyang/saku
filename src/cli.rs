@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, CommandFactory, Parser, Subcommand};
 
 use crate::backend::{DownloadMode, PackageKind};
 
@@ -100,6 +101,14 @@ pub struct Cli {
     )]
     pub repo: Vec<String>,
 
+    /// Set the value of $releasever in all .repo files for this command
+    #[arg(long = "releasever", global = true, value_name = "VERSION")]
+    pub releasever: Option<String>,
+
+    /// Use an additional temporary repository for this operation (repeatable; also -p)
+    #[arg(long = "plus-repo", global = true, value_name = "URI")]
+    pub plus_repo: Vec<String>,
+
     /// Do not refresh repositories automatically before install, update or dup
     #[arg(long = "no-refresh", global = true)]
     pub no_refresh: bool,
@@ -116,67 +125,137 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Rewrite the legacy `search -x` shorthand to `--match-exact` so the global
-/// `-x`/`--xmlout` short can be defined without clap conflicts.
-///
-/// Zypper accepts `-x` as a command-specific option after `search` and as the
-/// global XML flag before the command; preserve that behavior in argv
-/// normalization.
-pub fn normalize_argv(args: Vec<OsString>) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut index = 0;
-    let mut in_search = false;
-    while index < args.len() {
-        let arg = &args[index];
-        let text = arg.to_string_lossy();
-        if !in_search {
-            if matches!(text.as_ref(), "search" | "se") {
-                in_search = true;
-            } else if matches!(
-                text.as_ref(),
-                "-c" | "--config"
-                    | "-R"
-                    | "--root"
-                    | "--installroot"
-                    | "-r"
-                    | "--repo"
-                    | "-D"
-                    | "--reposd-dir"
-                    | "-C"
-                    | "--cache-dir"
-                    | "--userdata"
-            ) {
-                out.push(args[index].clone());
-                if index + 1 < args.len() {
-                    out.push(args[index + 1].clone());
-                    index += 2;
-                    continue;
-                }
+/// Rewrite accepted zypper shorthands before clap parses them:
+/// - global `-p` is translated to `--plus-repo`, except for subcommands that
+///   define their own `-p` option
+/// - `search -x` is translated to `--match-exact` so the global `-x`/`--xmlout`
+///   short can be defined without a clap conflict
+pub fn normalize_cli_args<I>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut local_p_commands = HashSet::new();
+    let command = <Cli as CommandFactory>::command();
+    for subcommand in command.get_subcommands() {
+        let has_local_p = subcommand
+            .get_arguments()
+            .any(|arg| arg.get_short() == Some('p'));
+        if has_local_p {
+            local_p_commands.insert(subcommand.get_name().to_string());
+            for alias in subcommand.get_all_aliases() {
+                local_p_commands.insert(alias.to_string());
             }
-            out.push(arg.clone());
-            index += 1;
+        }
+    }
+
+    let mut normalized = Vec::new();
+    let mut local_p_command: Option<bool> = None;
+    let mut in_search = false;
+    let mut skip_value = false;
+    let mut end_options = false;
+
+    for (index, arg) in args.into_iter().enumerate() {
+        if index == 0 {
+            normalized.push(arg);
+            continue;
+        }
+        if skip_value {
+            skip_value = false;
+            normalized.push(arg);
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            normalized.push(arg);
+            continue;
+        };
+        if end_options {
+            normalized.push(arg);
+            continue;
+        }
+        if text == "--" {
+            end_options = true;
+            normalized.push(arg);
             continue;
         }
 
-        if text == "--" {
-            out.extend(args[index..].iter().cloned());
-            break;
-        }
-        if text == "-x" {
-            out.push(OsString::from("--match-exact"));
-        } else if matches!(text.as_ref(), "-t" | "--type") {
-            out.push(arg.clone());
-            if index + 1 < args.len() {
-                out.push(args[index + 1].clone());
-                index += 2;
+        let local_p = match local_p_command {
+            None => {
+                if text == "-p" {
+                    normalized.push("--plus-repo".into());
+                    skip_value = true;
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix("-p")
+                    && !text.starts_with("--")
+                    && !rest.is_empty()
+                {
+                    let value = rest.strip_prefix('=').unwrap_or(rest);
+                    normalized.push(format!("--plus-repo={value}").into());
+                    continue;
+                }
+                if text.starts_with('-') {
+                    if takes_global_value(text) {
+                        skip_value = true;
+                    }
+                    normalized.push(arg);
+                    continue;
+                }
+                let local = local_p_commands.contains(text);
+                in_search = matches!(text, "search" | "se");
+                local_p_command = Some(local);
+                normalized.push(arg);
                 continue;
             }
-        } else {
-            out.push(arg.clone());
+            Some(local) => local,
+        };
+
+        if !local_p {
+            if text == "-p" {
+                normalized.push("--plus-repo".into());
+                skip_value = true;
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("-p")
+                && !text.starts_with("--")
+                && !rest.is_empty()
+            {
+                let value = rest.strip_prefix('=').unwrap_or(rest);
+                normalized.push(format!("--plus-repo={value}").into());
+                continue;
+            }
         }
-        index += 1;
+        if in_search && text == "-x" {
+            normalized.push("--match-exact".into());
+            continue;
+        }
+        if in_search && matches!(text, "-t" | "--type") {
+            normalized.push(arg);
+            skip_value = true;
+            continue;
+        }
+        normalized.push(arg);
     }
-    out
+
+    normalized
+}
+
+fn takes_global_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-R" | "--root"
+            | "--installroot"
+            | "-c"
+            | "--config"
+            | "-D"
+            | "--reposd-dir"
+            | "-C"
+            | "--cache-dir"
+            | "--userdata"
+            | "-r"
+            | "--repo"
+            | "--releasever"
+            | "--plus-repo"
+    )
 }
 
 #[derive(Debug, Subcommand)]

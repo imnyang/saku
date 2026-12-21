@@ -12,6 +12,7 @@ pub mod self_update;
 pub mod version;
 mod xmlout;
 
+use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -135,6 +136,8 @@ fn run_command(cli: Cli, printer: &mut Printer) -> Result<ExitCode> {
     if let Some(dir) = &cli.cache_dir {
         config.cache_dir = dir.clone();
     }
+    config.releasever = cli.releasever.clone();
+    config.plus_repos = cli.plus_repo.clone();
     let backend = backend::create(&config)?;
     if !cli.repo.is_empty() {
         let repos = backend.repos()?;
@@ -194,9 +197,9 @@ fn run_shell(outer: &Cli) -> Result<ExitCode> {
                 }
             })
             .collect();
-        let mut argv: Vec<std::ffi::OsString> = vec!["saku".into()];
-        argv.extend(words.into_iter().map(Into::into));
-        let argv = cli::normalize_argv(argv);
+        let mut argv = vec![OsString::from("saku")];
+        argv.extend(words.into_iter().map(OsString::from));
+        let argv = cli::normalize_cli_args(argv);
         let parsed = match Cli::try_parse_from(&argv) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -255,6 +258,12 @@ fn merge_shell_options(inner: &mut Cli, outer: &Cli) {
     inner.gpg_auto_import_keys |= outer.gpg_auto_import_keys;
     if inner.repo.is_empty() {
         inner.repo.clone_from(&outer.repo);
+    }
+    if inner.releasever.is_none() {
+        inner.releasever.clone_from(&outer.releasever);
+    }
+    if inner.plus_repo.is_empty() {
+        inner.plus_repo.clone_from(&outer.plus_repo);
     }
     inner.no_refresh |= outer.no_refresh;
     inner.auto_agree_with_licenses |= outer.auto_agree_with_licenses;

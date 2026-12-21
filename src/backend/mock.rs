@@ -57,7 +57,25 @@ struct PersistedState {
 impl MockBackend {
     pub fn new(config: &Config) -> Result<Self> {
         let (seed_repos, catalog, patches, mut installed) = seed();
-        let repos = repo_file::load_dir(&config.repos_dir)?.unwrap_or(seed_repos);
+        let mut repos = repo_file::load_dir(&config.repos_dir)?.unwrap_or(seed_repos);
+        let releasever = effective_releasever(config);
+        repo_file::expand_repo_variables(&mut repos, &releasever);
+        for (index, uri) in config.plus_repos.iter().enumerate() {
+            let alias = format!("~plus-repo-{}", index + 1);
+            let url = repo_file::normalize_repo_uri(uri)?;
+            repos.push(Repo {
+                name: url.clone(),
+                alias,
+                url,
+                enabled: true,
+                gpg_check: true,
+                gpgkey: None,
+                priority: crate::repo_file::DEFAULT_PRIORITY,
+                autorefresh: true,
+                keeppackages: false,
+                service: None,
+            });
+        }
         let state_file = std::env::var_os("SAKU_MOCK_STATE").map(PathBuf::from);
         let mut services = Vec::new();
         let mut locks = Vec::new();
@@ -1280,6 +1298,58 @@ fn alias_from_url(url: &str) -> String {
     } else {
         alias.to_string()
     }
+}
+
+fn effective_releasever(config: &Config) -> String {
+    if let Some(releasever) = &config.releasever {
+        if !releasever.is_empty() {
+            return releasever.clone();
+        }
+        return root_distribution_version(&config.root);
+    }
+    if let Ok(releasever) = std::env::var("ZYPP_REPO_RELEASEVER")
+        && !releasever.is_empty()
+    {
+        return releasever;
+    }
+    root_distribution_version(&config.root)
+}
+
+fn root_distribution_version(root: &Path) -> String {
+    let os_release = root.join("etc/os-release");
+    if let Ok(content) = fs::read_to_string(os_release) {
+        for line in content.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() != "VERSION_ID" {
+                continue;
+            }
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    value
+                        .strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+                .unwrap_or(value);
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    let product = root.join("etc/products.d/baseproduct");
+    if let Ok(content) = fs::read_to_string(product) {
+        if let Some(start) = content.find("<version>") {
+            let rest = &content[start + "<version>".len()..];
+            if let Some((version, _)) = rest.split_once("</version>") {
+                return version.trim().to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn repo(alias: &str, name: &str, url: &str) -> Repo {

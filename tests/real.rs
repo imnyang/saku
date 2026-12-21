@@ -163,6 +163,86 @@ fn real_needs_rebooting_chroot_reads_root_flag() {
 }
 
 #[test]
+fn real_releasever_and_plus_repo_chroot() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("releasever-plus");
+    std::fs::write(
+        root.join("etc/zypp/repos.d/vars.repo"),
+        "[vars]\nname=Vars\nbaseurl=http://example.test/$releasever/repo/\nenabled=1\n",
+    )
+    .unwrap();
+    let root_arg = root.to_str().unwrap();
+
+    let value = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--releasever",
+        "15.6",
+        "repos",
+    ]);
+    let repos = value["repos"].as_array().expect("repos array");
+    let vars = repos
+        .iter()
+        .find(|repo| repo["alias"] == "vars")
+        .expect("vars repository");
+    assert_eq!(vars["url"], "http://example.test/15.6/repo/");
+
+    let plus = "https://example.test/plus/";
+    let value = run_saku(&["--json", "--root", root_arg, "--plus-repo", plus, "repos"]);
+    let repos = value["repos"].as_array().expect("repos array");
+    let temporary = repos
+        .iter()
+        .find(|repo| repo["alias"] == "~plus-repo-1")
+        .expect("temporary plus repository");
+    assert_eq!(temporary["name"], plus);
+    assert_eq!(temporary["url"], plus);
+    assert_eq!(temporary["enabled"], true);
+    assert_eq!(temporary["autorefresh"], true);
+    assert!(
+        !root
+            .join("etc/zypp/repos.d")
+            .read_dir()
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("plus-repo")
+            })
+    );
+
+    let value = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--plus-repo",
+        plus,
+        "--repo",
+        "~plus-repo-1",
+        "repos",
+    ]);
+    let repos = value["repos"].as_array().expect("repos array");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["alias"], "~plus-repo-1");
+
+    let value = run_saku(&["--json", "--root", root_arg, "repos"]);
+    assert!(
+        !value["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["alias"] == "~plus-repo-1")
+    );
+
+    cleanup(&root);
+}
+
+#[test]
 fn real_unknown_from_repository_fails_early() {
     if !real_enabled() {
         return skip_real();

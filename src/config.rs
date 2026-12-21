@@ -22,6 +22,10 @@ pub struct Config {
     pub auto_refresh_delay: Duration,
     pub gpg_auto_import_keys: bool,
     pub no_gpg_checks: bool,
+    /// `--releasever`: overrides `$releasever` in repository variables.
+    pub releasever: Option<String>,
+    /// `--plus-repo`: temporary repositories for this invocation only.
+    pub plus_repos: Vec<String>,
 }
 
 impl Config {
@@ -53,6 +57,8 @@ impl Config {
             auto_refresh_delay,
             gpg_auto_import_keys,
             no_gpg_checks,
+            releasever: None,
+            plus_repos: Vec::new(),
         }
     }
 }

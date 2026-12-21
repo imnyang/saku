@@ -43,6 +43,9 @@ unsafe extern "C" {
 
     fn saku_open(
         root: *const c_char,
+        releasever: *const c_char,
+        plus_repos: *const *const c_char,
+        plus_repo_count: usize,
         gpg_auto_import_keys: c_int,
         no_gpg_checks: c_int,
         error_out: *mut *mut c_char,
@@ -285,6 +288,7 @@ pub struct ZyppBackend {
     root: PathBuf,
     cache_dir: PathBuf,
     auto_refresh_delay: Duration,
+    releasever: Option<String>,
 }
 
 // libzypp owns a single session per process; the CLI drives one command at a
@@ -295,15 +299,23 @@ unsafe impl Sync for ZyppBackend {}
 impl ZyppBackend {
     pub fn open(config: &Config) -> Result<Self> {
         let root = cstring(&config.root.to_string_lossy())?;
+        let releasever = config.releasever.as_deref().map(cstring).transpose()?;
+        let (plus_owned, plus_pointers) = cstring_vec(&config.plus_repos)?;
         let mut error = ptr::null_mut();
         let ctx = unsafe {
             saku_open(
                 root.as_ptr(),
+                releasever
+                    .as_ref()
+                    .map_or(ptr::null(), |value| value.as_ptr()),
+                plus_pointers.as_ptr(),
+                plus_pointers.len(),
                 config.gpg_auto_import_keys as c_int,
                 config.no_gpg_checks as c_int,
                 &mut error,
             )
         };
+        drop(plus_owned);
 
         if ctx.is_null() {
             return Err(unsafe { take_error(error) });
@@ -314,6 +326,7 @@ impl ZyppBackend {
             root: config.root.clone(),
             cache_dir: config.cache_dir.clone(),
             auto_refresh_delay: config.auto_refresh_delay,
+            releasever: config.releasever.clone(),
         })
     }
 
@@ -1081,11 +1094,19 @@ impl RepoImporter for ZyppImporter<'_> {
     }
 
     fn cache_builder(&self, alias: &str) -> Option<Command> {
+        // Temporary --plus-repo repositories are not stored in RepoManager;
+        // load() builds their cache in this process with their RepoInfo.
+        if alias.starts_with("~plus-repo-") {
+            return None;
+        }
         let mut command = Command::new(std::env::current_exe().ok()?);
         command
             .arg(BUILD_CACHE_COMMAND)
             .arg(&self.backend.root)
             .arg(alias);
+        if let Some(releasever) = &self.backend.releasever {
+            command.env("ZYPP_REPO_RELEASEVER", releasever);
+        }
         Some(command)
     }
 }

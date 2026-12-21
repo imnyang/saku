@@ -475,4 +475,74 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn corrupt_mirror_falls_back_to_next_mirror() {
+        let (bad, bad_requests) = serve(vec![("/pkg.rpm", 200, b"bad".to_vec())]);
+        let (good, good_requests) = serve(vec![("/pkg.rpm", 200, b"pkg".to_vec())]);
+        let dir = tempfile::tempdir().unwrap();
+        let checksum = sha256(b"pkg");
+        let set = PackageSet {
+            settings: settings(),
+            repos: HashMap::new(),
+            files: vec![PackageFile {
+                name: "pkg.rpm".into(),
+                urls: vec![
+                    bad.join("pkg.rpm").unwrap().to_string(),
+                    good.join("pkg.rpm").unwrap().to_string(),
+                ],
+                repo: None,
+                location: None,
+                cached: dir.path().join("pkg.rpm"),
+                target: dir.path().join(".preload/pkg.rpm"),
+                checksum_type: "sha256".into(),
+                checksum: checksum.hex.clone(),
+                size: 3,
+            }],
+        };
+
+        let mut events = Recorder(Vec::new());
+        prefetch(set, &mut events).unwrap();
+
+        let target = dir.path().join(".preload/pkg.rpm");
+        assert_eq!(std::fs::read(&target).unwrap(), b"pkg");
+        assert!(checksum.matches_file(&target));
+        assert_eq!(*bad_requests.lock().unwrap(), ["/pkg.rpm"]);
+        assert_eq!(*good_requests.lock().unwrap(), ["/pkg.rpm"]);
+    }
+
+    #[test]
+    fn failed_download_leaves_existing_target_and_cache_untouched() {
+        let (base, requests) = serve(vec![("/pkg.rpm", 200, b"bad".to_vec())]);
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join("pkg.rpm");
+        let preload = dir.path().join(".preload");
+        let target = preload.join("pkg.rpm");
+        std::fs::create_dir_all(&preload).unwrap();
+        std::fs::write(&cached, b"cached-old").unwrap();
+        std::fs::write(&target, b"target-old").unwrap();
+        let set = PackageSet {
+            settings: settings(),
+            repos: HashMap::new(),
+            files: vec![PackageFile {
+                name: "pkg.rpm".into(),
+                urls: vec![base.join("pkg.rpm").unwrap().to_string()],
+                repo: None,
+                location: None,
+                cached: cached.clone(),
+                target: target.clone(),
+                checksum_type: "sha256".into(),
+                checksum: sha256(b"pkg").hex,
+                size: 3,
+            }],
+        };
+
+        let mut events = Recorder(Vec::new());
+        prefetch(set, &mut events).unwrap();
+
+        assert_eq!(std::fs::read(&cached).unwrap(), b"cached-old");
+        assert_eq!(std::fs::read(&target).unwrap(), b"target-old");
+        assert_eq!(std::fs::read_dir(&preload).unwrap().count(), 1);
+        assert_eq!(*requests.lock().unwrap(), ["/pkg.rpm"]);
+    }
 }

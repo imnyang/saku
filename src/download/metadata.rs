@@ -635,6 +635,67 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_metadata_mirror_falls_back_to_working_base_url() {
+        let (bad, bad_requests) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"bad".to_vec()),
+        ]);
+        let (good, good_requests) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"primary")),
+            ("/repodata/p.gz", 200, b"primary".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let repo = source_with(
+            "repo",
+            vec![bad.to_string(), good.to_string()],
+            None,
+            cache.path(),
+        );
+
+        let staged = stage_repos(vec![repo], cache.path(), false);
+        let Staged::Ready(dir) = &staged[0] else {
+            panic!("expected staged metadata");
+        };
+        assert_eq!(
+            std::fs::read(dir.path().join("repodata/p.gz")).unwrap(),
+            b"primary"
+        );
+        assert!(
+            bad_requests
+                .lock()
+                .unwrap()
+                .contains(&"/repodata/p.gz".to_string())
+        );
+        assert!(
+            good_requests
+                .lock()
+                .unwrap()
+                .contains(&"/repodata/p.gz".to_string())
+        );
+    }
+
+    #[test]
+    fn failed_refresh_leaves_existing_metadata_cache_untouched() {
+        let (url, _) = serve(vec![
+            ("/repodata/repomd.xml", 200, index(b"new")),
+            ("/repodata/p.gz", 200, b"bad".to_vec()),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let raw = cache.path().join("raw/repodata");
+        std::fs::create_dir_all(&raw).unwrap();
+        let old_index = index(b"old");
+        std::fs::write(raw.join("repomd.xml"), &old_index).unwrap();
+        std::fs::write(raw.join("p.gz"), b"old").unwrap();
+
+        let staged = stage_one(&url, cache.path(), true);
+        assert!(matches!(staged, Staged::Skipped(Some(_))));
+        assert_eq!(std::fs::read(raw.join("repomd.xml")).unwrap(), old_index);
+        assert_eq!(std::fs::read(raw.join("p.gz")).unwrap(), b"old");
+        let staging = cache.path().join("staging");
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    }
+
+    #[test]
     fn mirrorlist_failure_falls_back_to_base_urls_or_libzypp() {
         let (good, _) = serve(vec![
             ("/repodata/repomd.xml", 200, index(b"primary")),

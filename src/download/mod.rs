@@ -295,17 +295,12 @@ impl Fetcher {
                 return Ok(response);
             }
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-                let next = response
+                let location = response
                     .headers()
                     .get(header::LOCATION)
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| url.join(value).ok())
                     .ok_or(FetchError::Redirect)?;
-                // Never downgrade an encrypted connection.
-                if next.scheme() != "https" && next.scheme() != url.scheme() {
-                    return Err(FetchError::Redirect);
-                }
-                url = next;
+                url = redirect_target(&url, location)?;
                 continue;
             }
             if matches!(status.as_u16(), 429 | 502 | 503 | 504)
@@ -696,6 +691,17 @@ fn reset_partial(
     Ok(())
 }
 
+/// Resolve a redirect `Location` against `url`. Downgrades from HTTPS and
+/// changes to any scheme other than HTTP(S) are rejected.
+fn redirect_target(url: &Url, location: &str) -> Result<Url, FetchError> {
+    let next = url.join(location).map_err(|_| FetchError::Redirect)?;
+    // Never downgrade an encrypted connection.
+    if next.scheme() != "https" && next.scheme() != url.scheme() {
+        return Err(FetchError::Redirect);
+    }
+    Ok(next)
+}
+
 fn partial_response_matches(response: &reqwest::Response, offset: u64) -> bool {
     response
         .headers()
@@ -841,6 +847,7 @@ pub(crate) mod testing {
         body: Vec<u8>,
         headers: Vec<(String, String)>,
         support_range: bool,
+        range_start_override: Option<usize>,
         not_modified_if_since: Option<String>,
         drop_after: Option<usize>,
         drop_remaining: usize,
@@ -853,6 +860,7 @@ pub(crate) mod testing {
                 body: body.into(),
                 headers: Vec::new(),
                 support_range: false,
+                range_start_override: None,
                 not_modified_if_since: None,
                 drop_after: None,
                 drop_remaining: 0,
@@ -866,6 +874,13 @@ pub(crate) mod testing {
 
         pub fn ranges(mut self) -> Self {
             self.support_range = true;
+            self
+        }
+
+        /// Answer range requests with a 206 that starts at `start` instead of
+        /// the requested offset.
+        pub fn wrong_range_start(mut self, start: usize) -> Self {
+            self.range_start_override = Some(start);
             self
         }
 
@@ -889,6 +904,7 @@ pub(crate) mod testing {
         body: Vec<u8>,
         headers: Vec<(String, String)>,
         support_range: bool,
+        range_start_override: Option<usize>,
         not_modified_if_since: Option<String>,
         drop_after: Option<usize>,
         drop_remaining: usize,
@@ -928,6 +944,7 @@ pub(crate) mod testing {
                         body: route.body,
                         headers: route.headers,
                         support_range: route.support_range,
+                        range_start_override: route.range_start_override,
                         not_modified_if_since: route.not_modified_if_since,
                         drop_after: route.drop_after,
                         drop_remaining: route.drop_remaining,
@@ -1001,6 +1018,7 @@ pub(crate) mod testing {
 
         let route = states.get(&path).map(|state| state.lock().unwrap());
         let support_range = route.as_ref().is_some_and(|state| state.support_range);
+        let range_start_override = route.as_ref().and_then(|state| state.range_start_override);
         let not_modified = route
             .as_ref()
             .and_then(|state| state.not_modified_if_since.clone());
@@ -1021,6 +1039,7 @@ pub(crate) mod testing {
             && let Some(range) = headers.get("range")
             && let Some(start) = range_start(range)
         {
+            let start = range_start_override.unwrap_or(start);
             if start < original_len {
                 let rest = body.split_off(start);
                 response_headers.push((
@@ -1259,6 +1278,134 @@ mod tests {
         assert!(fetch(&job).is_err());
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn redirect_policy_rejects_downgrades_and_non_http_schemes() {
+        let https = Url::parse("https://example.test/repo/a.rpm").unwrap();
+        let http = Url::parse("http://example.test/repo/a.rpm").unwrap();
+
+        assert!(matches!(
+            redirect_target(&https, "http://mirror.test/a.rpm"),
+            Err(FetchError::Redirect)
+        ));
+        assert!(matches!(
+            redirect_target(&https, "file:///etc/passwd"),
+            Err(FetchError::Redirect)
+        ));
+        assert!(matches!(
+            redirect_target(&https, "ftp://mirror.test/a.rpm"),
+            Err(FetchError::Redirect)
+        ));
+        assert!(matches!(
+            redirect_target(&http, "file:///etc/passwd"),
+            Err(FetchError::Redirect)
+        ));
+        assert!(matches!(
+            redirect_target(&http, "javascript:alert(1)"),
+            Err(FetchError::Redirect)
+        ));
+
+        assert_eq!(
+            redirect_target(&https, "/other/a.rpm").unwrap().as_str(),
+            "https://example.test/other/a.rpm"
+        );
+        assert_eq!(
+            redirect_target(&http, "https://mirror.test/a.rpm")
+                .unwrap()
+                .as_str(),
+            "https://mirror.test/a.rpm"
+        );
+        assert_eq!(
+            redirect_target(&http, "/other/a.rpm").unwrap().as_str(),
+            "http://example.test/other/a.rpm"
+        );
+    }
+
+    #[test]
+    fn rejects_http_redirect_to_file_scheme() {
+        let (base, requests) = serve(vec![("/a.rpm", 302, b"file:///etc/passwd".to_vec())]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+
+        let result = fetch(&job(vec![base.join("a.rpm").unwrap()], &target, b"payload"));
+        assert!(matches!(result, Err(FetchError::Redirect)));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(*requests.lock().unwrap(), ["/a.rpm"]);
+    }
+
+    #[test]
+    fn redirect_loop_is_bounded_by_limit() {
+        let (base, requests) = serve(vec![("/loop", 302, b"/loop".to_vec())]);
+        let url = base.join("loop").unwrap();
+        let result = runtime()
+            .unwrap()
+            .block_on(Fetcher::new(settings()).unwrap().bytes(&url, 1024));
+
+        assert!(matches!(result, Err(FetchError::Redirect)));
+        assert_eq!(requests.lock().unwrap().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn discards_resume_with_wrong_content_range_and_restarts() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let (base, requests) = serve_with(vec![(
+            "/a.rpm",
+            TestRoute::new(200, content.to_vec())
+                .ranges()
+                .wrong_range_start(0)
+                .drop_after(10, 1),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+        let job = job(vec![base.join("a.rpm").unwrap()], &target, content);
+
+        fetch(&job).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+        assert!(job.checksum.matches_file(&target));
+
+        let requests = requests.lock().unwrap();
+        let ranges: Vec<_> = requests.iter().map(|r| r.header("range")).collect();
+        assert_eq!(ranges, [None, Some("bytes=10-"), None]);
+    }
+
+    #[test]
+    fn checksum_failure_after_resume_falls_back_to_next_mirror() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut corrupt = content.to_vec();
+        corrupt[10..].fill(b'X');
+        let (bad, bad_requests) = serve_with(vec![(
+            "/a.rpm",
+            TestRoute::new(200, corrupt).ranges().drop_after(10, 1),
+        )]);
+        let (good, good_requests) =
+            serve_with(vec![("/a.rpm", TestRoute::new(200, content.to_vec()))]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.rpm");
+        let job = job(
+            vec![bad.join("a.rpm").unwrap(), good.join("a.rpm").unwrap()],
+            &target,
+            content,
+        );
+
+        fetch(&job).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+        assert!(job.checksum.matches_file(&target));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let requests = bad_requests.lock().unwrap();
+        let ranges: Vec<_> = requests.iter().map(|r| r.header("range")).collect();
+        assert_eq!(ranges, [None, Some("bytes=10-")]);
+        assert_eq!(
+            good_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/a.rpm"]
+        );
     }
 
     #[test]

@@ -350,7 +350,8 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
 
         Command::RenameRepo { repo, new_alias } => {
             let repos = ctx.backend.repos()?;
-            let old_alias = resolve_repo_specs(&repos, std::slice::from_ref(&repo))?[0].clone();
+            let old_alias =
+                resolve_repo_specs_impl(&repos, std::slice::from_ref(&repo), false)?[0].clone();
             if repos.iter().any(|known| known.alias == new_alias) {
                 return Err(Error::RepoAlreadyExists(new_alias));
             }

@@ -343,6 +343,29 @@ fn normalize_install_specs(specs: Vec<String>) -> Result<Vec<String>> {
         .collect()
 }
 
+fn reject_unsupported_solver_flags(
+    oldpackage: bool,
+    replace_files: bool,
+    allow_vendor_change: bool,
+) -> Result<()> {
+    if oldpackage {
+        return Err(Error::InvalidArgs(
+            "--oldpackage is not yet supported by the backend".into(),
+        ));
+    }
+    if replace_files {
+        return Err(Error::InvalidArgs(
+            "--replacefiles is not yet supported by the backend".into(),
+        ));
+    }
+    if allow_vendor_change {
+        return Err(Error::InvalidArgs(
+            "--allow-vendor-change is not yet supported by the backend".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> {
     match command {
         Command::Install {
@@ -354,10 +377,14 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             kind,
             no_recommends,
+            oldpackage,
             force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
             ..
         } => {
+            reject_unsupported_solver_flags(oldpackage, replace_files, allow_vendor_change)?;
             let specs = normalize_install_specs(specs)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
@@ -444,10 +471,14 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             kind,
             no_recommends,
+            oldpackage,
             force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
             ..
         } => {
+            reject_unsupported_solver_flags(oldpackage, replace_files, allow_vendor_change)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
                 ctx.backend,
@@ -488,10 +519,14 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             kind,
             no_recommends,
             force,
+            oldpackage,
             force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
             ..
         } => {
+            reject_unsupported_solver_flags(oldpackage, replace_files, allow_vendor_change)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
                 ctx.backend,
@@ -529,10 +564,14 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             no_recommends,
             force,
+            oldpackage,
             force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
             ..
         } => {
+            reject_unsupported_solver_flags(oldpackage, replace_files, allow_vendor_change)?;
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
@@ -570,10 +609,14 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             download_mode,
             no_recommends,
             force,
+            oldpackage,
             force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
             ..
         } => {
+            reject_unsupported_solver_flags(oldpackage, replace_files, allow_vendor_change)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
             return Ok(apply(
                 ctx.backend,

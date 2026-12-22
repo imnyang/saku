@@ -2,7 +2,9 @@
 #define SAKU_JSON_WRITER_H
 
 #include <cassert>
+#include <cmath>
 #include <cstddef>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -132,9 +134,14 @@ public:
                       "number() expects a non-bool arithmetic value");
         before_value();
         if constexpr (std::is_floating_point<T>::value) {
-            std::ostringstream formatted;
-            formatted << value;
-            out_.append(formatted.str());
+            if (!std::isfinite(value)) {
+                out_.append("null");
+            } else {
+                std::ostringstream formatted;
+                formatted.imbue(std::locale::classic());
+                formatted << value;
+                out_.append(formatted.str());
+            }
         } else {
             out_.append(std::to_string(value));
         }

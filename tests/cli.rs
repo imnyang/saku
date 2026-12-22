@@ -1598,6 +1598,7 @@ fn modifyservice_supports_ris_repository_lists() {
             "https://example.test/repo/repoindex.xml",
             "mycap",
             "-t",
+            "ris",
         ],
         Some(&state),
     );

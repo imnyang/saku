@@ -1631,9 +1631,9 @@ pub enum Command {
         #[arg(short = 'F', long = "no-refresh")]
         no_refresh: bool,
 
-        /// Service type (always auto-detected; option is ignored)
-        #[arg(short = 't', long = "type")]
-        service_type: bool,
+        /// Service type (always auto-detected; value is accepted for zypper compatibility and ignored)
+        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        service_type: Option<String>,
     },
 
     /// Modify a repository index service

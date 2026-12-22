@@ -588,7 +588,10 @@ struct saku_ctx {
         zypp::Pathname dir;
         ~LocalRpmStaging() {
             if (!dir.empty()) {
-                zypp::filesystem::recursive_rmdir(dir);
+                try {
+                    zypp::filesystem::recursive_rmdir(dir);
+                } catch (...) {
+                }
             }
         }
     } local_rpm;
@@ -2660,7 +2663,10 @@ void cleanup_local_rpm_staging(saku_ctx& ctx) {
         zypp::sat::Pool::instance().reposErase(ctx.local_rpm.alias);
     } catch (...) {
     }
-    zypp::filesystem::recursive_rmdir(ctx.local_rpm.dir);
+    try {
+        zypp::filesystem::recursive_rmdir(ctx.local_rpm.dir);
+    } catch (...) {
+    }
     ctx.local_rpm.alias.clear();
     ctx.local_rpm.dir = zypp::Pathname();
 }

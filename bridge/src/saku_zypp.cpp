@@ -677,6 +677,22 @@ char* dup_string(const std::string& value) {
     return buffer;
 }
 
+saku_ctx& require_ctx(saku_ctx* ctx) {
+    if (ctx == nullptr) {
+        throw SakuException(SakuErrorKind::InvalidArgs,
+                            "context must not be null");
+    }
+    return *ctx;
+}
+
+void require_array_not_null(const char* const* items, size_t count,
+                            const char* name) {
+    if (count > 0 && items == nullptr) {
+        throw SakuException(SakuErrorKind::InvalidArgs,
+                            std::string(name) + " must not be null");
+    }
+}
+
 template <typename Fn>
 char* guarded(char** error_out, Fn&& fn) {
     clear_error(error_out);
@@ -2801,6 +2817,7 @@ bool disabled_repo_needs_content_scan(const zypp::RepoInfo& repo,
 /// is included as a probe candidate so the refresh can discover its keywords.
 std::vector<RefreshTarget> refresh_targets(saku_ctx& ctx, const char* const* aliases,
                                            size_t alias_count, bool automatic) {
+    require_array_not_null(aliases, alias_count, "aliases");
     zypp::RepoManager& manager = repo_manager(ctx);
     apply_plus_content(ctx);
     const PlusContentSelection selection = plus_content_selection(ctx);
@@ -4032,7 +4049,9 @@ saku_ctx* saku_open(const char* root, const saku_options* options,
             options != nullptr && options->disable_system_resolvables != 0;
         ctx->ignore_unknown =
             options != nullptr && options->ignore_unknown != 0;
-        if (options != nullptr && options->plus_content != nullptr) {
+        if (options != nullptr) {
+            require_array_not_null(options->plus_content, options->plus_content_count,
+                                   "plus_content");
             for (size_t i = 0; i < options->plus_content_count; ++i) {
                 if (options->plus_content[i] != nullptr
                     && *options->plus_content[i] != '\0') {
@@ -4093,6 +4112,7 @@ saku_ctx* saku_open(const char* root, const saku_options* options,
             options != nullptr ? options->plus_repos : nullptr;
         const size_t plus_repo_count =
             options != nullptr ? options->plus_repo_count : 0;
+        require_array_not_null(plus_repos, plus_repo_count, "plus_repos");
         for (size_t i = 0; i < plus_repo_count; ++i) {
             const std::string uri =
                 plus_repos != nullptr && plus_repos[i] != nullptr ? plus_repos[i] : "";
@@ -4127,6 +4147,7 @@ void saku_close(saku_ctx* ctx) {
 
 char* saku_repos(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         apply_plus_content(*ctx);
         std::vector<std::string> entries;
@@ -4155,6 +4176,8 @@ char* saku_repos(saku_ctx* ctx, char** error_out) {
 char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
                            char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(aliases, alias_count, "aliases");
         zypp::RepoManager& manager = repo_manager(*ctx);
         std::set<std::string> active;
         for (size_t i = 0; i < alias_count; ++i) {
@@ -4175,6 +4198,8 @@ char* saku_set_repo_filter(saku_ctx* ctx, const char* const* aliases, size_t ali
 char* saku_skip_repos(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
                       char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(aliases, alias_count, "aliases");
         for (size_t i = 0; i < alias_count; ++i) {
             if (aliases[i] != nullptr && *aliases[i] != '\0') {
                 ctx->skipped_repos.insert(aliases[i]);
@@ -4189,6 +4214,7 @@ char* saku_add_repo(saku_ctx* ctx, const char* alias, const char* name, const ch
                     const char* gpgkey, int enabled, int gpg_check, int priority,
                     int autorefresh, int keeppackages, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (repo_alias.empty()) {
@@ -4222,6 +4248,7 @@ char* saku_modify_repo(saku_ctx* ctx, const char* alias, const char* name, int e
                        int gpg_check, int priority, int autorefresh, int keeppackages,
                        char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (!manager.hasRepo(repo_alias)) {
@@ -4260,6 +4287,7 @@ char* saku_modify_repo(saku_ctx* ctx, const char* alias, const char* name, int e
 
 char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string repo_alias = alias != nullptr ? alias : "";
         if (!manager.hasRepo(repo_alias)) {
@@ -4276,6 +4304,7 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
 char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
                            char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const auto targets = refresh_targets(*ctx, aliases, alias_count, false);
         return refresh_sources_json(*ctx, targets);
     });
@@ -4284,6 +4313,7 @@ char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t ali
 char* saku_auto_refresh_sources(saku_ctx* ctx, const char* const* aliases,
                                 size_t alias_count, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const auto targets = refresh_targets(*ctx, aliases, alias_count, true);
         return refresh_sources_json(*ctx, targets);
     });
@@ -4293,6 +4323,7 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
                             saku_key_cb key_callback, void* key_userdata,
                             char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const auto start = Clock::now();
         // Initialize the target first so trusted keys already in the rpm
         // database are loaded into libzypp's trusted keyring before signature
@@ -4321,6 +4352,7 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
 char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
                      void* key_userdata, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const auto start = Clock::now();
         ScopedKeyCallback key_guard(ctx->key_bridge, key_callback, key_userdata);
         zypp::RepoManager& manager = repo_manager(*ctx);
@@ -4412,6 +4444,7 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
                   int match_exact, int case_sensitive, int file_list,
                   int installed_only, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const bool system_only = installed_only != 0 && !ctx->has_repo_filter;
         if (system_only) {
             load_system_only(*ctx);
@@ -4506,6 +4539,8 @@ char* saku_search(saku_ctx* ctx, const char* query, int search_descriptions,
 char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                 int match_substrings, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(specs, spec_count, "specs");
         load_repository_pool(*ctx, true);
 
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
@@ -4670,6 +4705,8 @@ char* saku_info(saku_ctx* ctx, const char* const* specs, size_t spec_count,
 char* saku_what_provides(saku_ctx* ctx, const char* const* specs, size_t spec_count,
                          const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(specs, spec_count, "specs");
         load_repository_pool(*ctx, true);
 
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
@@ -4715,6 +4752,7 @@ char* saku_what_provides(saku_ctx* ctx, const char* const* specs, size_t spec_co
 char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int updates_only,
                     int all_updates, const char* kind, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const zypp::ResKind res_kind = parse_kind(kind != nullptr ? kind : "package");
         const bool allow_vendor_change =
             zypp::ZConfig::instance().solver_allowVendorChange();
@@ -4812,6 +4850,7 @@ char* saku_packages(saku_ctx* ctx, int installed_only, int available_only, int u
 
 char* saku_patches(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         load_repository_pool(*ctx, false, true);
 
         std::unordered_map<IdentId, Selection> selections;
@@ -4923,6 +4962,9 @@ char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
                    int no_build_deps, saku_problem_cb problem_callback,
                    void* problem_userdata, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(specs, spec_count, "specs");
+        require_array_not_null(from_repos, from_repo_count, "from_repos");
         std::vector<std::string> spec_list;
         spec_list.reserve(spec_count);
         for (size_t i = 0; i < spec_count; ++i) {
@@ -4944,6 +4986,7 @@ char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
 
 char* saku_downloads(saku_ctx* ctx, const char* plan_id, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const std::string requested = plan_id != nullptr ? plan_id : "";
         if (requested.empty() || requested != ctx->pending_plan_id) {
             throw SakuException(SakuErrorKind::Generic,
@@ -5072,6 +5115,7 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
     (void)userdata;
 
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const std::string requested = plan_id != nullptr ? plan_id : "";
         if (requested.empty() || requested != ctx->pending_plan_id) {
             throw SakuException(SakuErrorKind::Generic,
@@ -5232,6 +5276,8 @@ bool path_exists(const zypp::Pathname& path) {
 char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, int packages,
                  int metadata, int raw_metadata, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(aliases, alias_count, "aliases");
         zypp::RepoManager& manager = repo_manager(*ctx);
         const zypp::RepoManagerOptions& options = *ctx->repo_options;
         const bool system_root = zypp::Pathname(ctx->root).emptyOrRoot();
@@ -5390,8 +5436,8 @@ char* saku_target_os(const char* root, char** error_out) {
 }
 
 char* saku_locks(saku_ctx* ctx, char** error_out) {
-    (void)ctx;
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::Locks& locks = zypp::Locks::instance();
         locks.read(ctx->locks_file());
         Writer out;
@@ -5450,8 +5496,8 @@ char* saku_locks(saku_ctx* ctx, char** error_out) {
 }
 
 char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out) {
-    (void)ctx;
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const std::string name = spec != nullptr ? spec : "";
         zypp::PoolQuery query;
         query.setMatchGlob();
@@ -5467,8 +5513,8 @@ char* saku_add_lock(saku_ctx* ctx, const char* spec, const char* kind, char** er
 }
 
 char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char** error_out) {
-    (void)ctx;
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const std::string name = spec != nullptr ? spec : "";
         zypp::PoolQuery query;
         query.setMatchGlob();
@@ -5485,6 +5531,7 @@ char* saku_remove_lock(saku_ctx* ctx, const char* spec, const char* kind, char**
 
 char* saku_source_packages(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         load_system_only(*ctx);
         struct Entry {
             std::string name;
@@ -5555,6 +5602,7 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
                            const char* source_version, const char* source_type,
                            const char* destination, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         const std::string name = source_name != nullptr ? source_name : "";
         const std::string version =
             source_version != nullptr ? source_version : "";
@@ -5610,6 +5658,7 @@ char* saku_source_download(saku_ctx* ctx, const char* source_name,
 
 char* saku_licenses(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         load_system_only(*ctx);
         struct Entry {
             std::string sort_key;
@@ -5670,6 +5719,7 @@ char* saku_licenses(saku_ctx* ctx, char** error_out) {
 
 char* saku_available_locales(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         load_repository_pool(*ctx, true);
         std::set<std::string> codes;
         for (const auto& solv : zypp::sat::Pool::instance().solvables()) {
@@ -5702,6 +5752,8 @@ char* saku_available_locales(saku_ctx* ctx, char** error_out) {
 char* saku_locale_packages(saku_ctx* ctx, const char* const* locale_texts,
                            size_t locale_count, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(locale_texts, locale_count, "locales");
         std::vector<std::string> names;
         names.reserve(locale_count);
         for (size_t i = 0; i < locale_count; ++i) {
@@ -5816,6 +5868,9 @@ char* saku_locale_removal_packages(saku_ctx* ctx, const char* const* removed,
                                    const char* const* remaining,
                                    size_t remaining_count, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(removed, removed_count, "removed");
+        require_array_not_null(remaining, remaining_count, "remaining");
         ensure_zypp(*ctx);
         load_system_only(*ctx);
 
@@ -5894,6 +5949,7 @@ char* saku_locale_removal_packages(saku_ctx* ctx, const char* const* removed,
 char* saku_cleanlocks(saku_ctx* ctx, int only_duplicates, int only_empty,
                       char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::Locks& locks = zypp::Locks::instance();
         locks.read(ctx->locks_file());
         const size_t before = locks.size();
@@ -5923,6 +5979,7 @@ char* saku_cleanlocks(saku_ctx* ctx, int only_duplicates, int only_empty,
 
 char* saku_services(saku_ctx* ctx, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         std::vector<std::string> entries;
         zypp::RepoManager& manager = repo_manager(*ctx);
         for (auto it = manager.serviceBegin(); it != manager.serviceEnd(); ++it) {
@@ -5945,6 +6002,7 @@ char* saku_services(saku_ctx* ctx, char** error_out) {
 char* saku_add_service(saku_ctx* ctx, const char* alias, const char* name,
                        const char* url, int enabled, int autorefresh, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
         const std::string service_url = url != nullptr ? url : "";
@@ -5986,6 +6044,11 @@ char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
                           const char* const* rr_to_disable, size_t rr_to_disable_count,
                           int cl_to_enable, int cl_to_disable, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        require_array_not_null(ar_to_enable, ar_to_enable_count, "ar_to_enable");
+        require_array_not_null(ar_to_disable, ar_to_disable_count, "ar_to_disable");
+        require_array_not_null(rr_to_enable, rr_to_enable_count, "rr_to_enable");
+        require_array_not_null(rr_to_disable, rr_to_disable_count, "rr_to_disable");
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
         if (!manager.hasService(service_alias)) {
@@ -6036,6 +6099,7 @@ char* saku_modify_service(saku_ctx* ctx, const char* alias, const char* name,
 
 char* saku_remove_service(saku_ctx* ctx, const char* alias, char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         const std::string service_alias = alias != nullptr ? alias : "";
         if (!manager.hasService(service_alias)) {
@@ -6050,6 +6114,7 @@ char* saku_remove_service(saku_ctx* ctx, const char* alias, char** error_out) {
 char* saku_refresh_services(saku_ctx* ctx, int force, int restore_status,
                             char** error_out) {
     return guarded(error_out, [&]() {
+        require_ctx(ctx);
         zypp::RepoManager& manager = repo_manager(*ctx);
         zypp::RepoManager::RefreshServiceOptions options;
         if (force != 0) {

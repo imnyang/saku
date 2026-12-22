@@ -463,10 +463,9 @@ pub struct ZyppBackend {
     config: Config,
 }
 
-// libzypp owns a single session per process; the CLI drives one command at a
-// time.
+// libzypp owns a single session per process and is not thread-safe;
+// keep `Send` for single-owner moves without claiming `Sync`.
 unsafe impl Send for ZyppBackend {}
-unsafe impl Sync for ZyppBackend {}
 
 impl ZyppBackend {
     pub fn open(config: &Config) -> Result<Self> {

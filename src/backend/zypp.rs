@@ -1391,44 +1391,50 @@ struct ConflictForwarder<'a> {
 
 /// Trampoline from the C++ resolver into Rust's interactive conflict handler.
 unsafe extern "C" fn conflict_callback(json: *const c_char, userdata: *mut c_void) -> c_int {
-    if json.is_null() || userdata.is_null() {
-        return -1;
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if json.is_null() || userdata.is_null() {
+            return -1;
+        }
 
-    let forwarder = unsafe { &mut *(userdata as *mut ConflictForwarder<'static>) };
-    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
-    let Ok(problem) = serde_json::from_str::<ResolverProblem>(&text) else {
-        return -1;
-    };
+        let forwarder = unsafe { &mut *(userdata as *mut ConflictForwarder<'static>) };
+        let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+        let Ok(problem) = serde_json::from_str::<ResolverProblem>(&text) else {
+            return -1;
+        };
 
-    match forwarder.conflicts.choose(&problem) {
-        Ok(Some(index)) if index < problem.solutions.len() => index as c_int,
-        _ => -1,
-    }
+        match forwarder.conflicts.choose(&problem) {
+            Ok(Some(index)) if index < problem.solutions.len() => index as c_int,
+            _ => -1,
+        }
+    }))
+    .unwrap_or(-1)
 }
 
 /// Trampoline from the C++ bridge for signing-key decisions.
 unsafe extern "C" fn key_callback(json: *const c_char, userdata: *mut c_void) -> c_int {
-    if json.is_null() || userdata.is_null() {
-        return 0;
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if json.is_null() || userdata.is_null() {
+            return 0;
+        }
 
-    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
-    let Ok(key) = serde_json::from_str::<SigningKey>(&text) else {
-        return 0;
-    };
+        let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+        let Ok(key) = serde_json::from_str::<SigningKey>(&text) else {
+            return 0;
+        };
 
-    let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
-    let _guard = forwarder
-        .lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sink = unsafe { &mut *forwarder.sink };
-    match sink.ask_key_trust(&key) {
-        KeyTrust::Reject => 0,
-        KeyTrust::Temporarily => 1,
-        KeyTrust::Always => 2,
-    }
+        let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
+        let _guard = forwarder
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sink = unsafe { &mut *forwarder.sink };
+        match sink.ask_key_trust(&key) {
+            KeyTrust::Reject => 0,
+            KeyTrust::Temporarily => 1,
+            KeyTrust::Always => 2,
+        }
+    }))
+    .unwrap_or(0)
 }
 
 /// Trampoline from the C++ bridge into the Rust `EventSink`.
@@ -1438,75 +1444,77 @@ unsafe extern "C" fn key_callback(json: *const c_char, userdata: *mut c_void) ->
 /// Progress and key callbacks may arrive from different threads; the shared
 /// lock keeps access to the sink exclusive.
 unsafe extern "C" fn progress_callback(kind: c_int, json: *const c_char, userdata: *mut c_void) {
-    if json.is_null() || userdata.is_null() {
-        return;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if json.is_null() || userdata.is_null() {
+            return;
+        }
 
-    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
-    let Ok(value) = serde_json::from_str::<ProgressPayload<'_>>(&text) else {
-        return;
-    };
+        let text = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+        let Ok(value) = serde_json::from_str::<ProgressPayload<'_>>(&text) else {
+            return;
+        };
 
-    let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
-    let _guard = forwarder
-        .lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sink = unsafe { &mut *forwarder.sink };
+        let forwarder = unsafe { &*(userdata as *const SinkForwarder<'_>) };
+        let _guard = forwarder
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sink = unsafe { &mut *forwarder.sink };
 
-    match kind {
-        2 => {
-            let percent = value.percent.unwrap_or(0).min(100) as u8;
-            let received = value.received.unwrap_or(0);
-            let total = value.total.unwrap_or(0);
-            if total > 0 || received > 0 {
-                sink.emit(&Event::DownloadProgress {
+        match kind {
+            2 => {
+                let percent = value.percent.unwrap_or(0).min(100) as u8;
+                let received = value.received.unwrap_or(0);
+                let total = value.total.unwrap_or(0);
+                if total > 0 || received > 0 {
+                    sink.emit(&Event::DownloadProgress {
+                        percent,
+                        received,
+                        total,
+                    });
+                }
+            }
+            5 => {
+                if let Some(file) = &value.file {
+                    sink.emit(&Event::DownloadFileStarted {
+                        name: file.to_string(),
+                    });
+                }
+            }
+            6 => {
+                if let Some(file) = &value.file {
+                    sink.emit(&Event::DownloadFileFinished {
+                        name: file.to_string(),
+                    });
+                }
+            }
+            3 => {
+                let percent = value.percent.unwrap_or(0).min(100) as u8;
+                let current = value.current.unwrap_or(0) as usize;
+                let total = value.total.unwrap_or(0) as usize;
+                let name = value.name.as_deref().unwrap_or("").to_string();
+                sink.emit(&Event::InstallProgress {
                     percent,
-                    received,
+                    current,
                     total,
+                    name,
                 });
             }
-        }
-        5 => {
-            if let Some(file) = &value.file {
-                sink.emit(&Event::DownloadFileStarted {
-                    name: file.to_string(),
+            4 => {
+                let percent = value.percent.unwrap_or(0).min(100) as u8;
+                let current = value.current.unwrap_or(0) as usize;
+                let total = value.total.unwrap_or(0) as usize;
+                let name = value.name.as_deref().unwrap_or("").to_string();
+                sink.emit(&Event::RemoveProgress {
+                    percent,
+                    current,
+                    total,
+                    name,
                 });
             }
+            _ => {}
         }
-        6 => {
-            if let Some(file) = &value.file {
-                sink.emit(&Event::DownloadFileFinished {
-                    name: file.to_string(),
-                });
-            }
-        }
-        3 => {
-            let percent = value.percent.unwrap_or(0).min(100) as u8;
-            let current = value.current.unwrap_or(0) as usize;
-            let total = value.total.unwrap_or(0) as usize;
-            let name = value.name.as_deref().unwrap_or("").to_string();
-            sink.emit(&Event::InstallProgress {
-                percent,
-                current,
-                total,
-                name,
-            });
-        }
-        4 => {
-            let percent = value.percent.unwrap_or(0).min(100) as u8;
-            let current = value.current.unwrap_or(0) as usize;
-            let total = value.total.unwrap_or(0) as usize;
-            let name = value.name.as_deref().unwrap_or("").to_string();
-            sink.emit(&Event::RemoveProgress {
-                percent,
-                current,
-                total,
-                name,
-            });
-        }
-        _ => {}
-    }
+    }));
 }
 
 #[derive(serde::Deserialize)]

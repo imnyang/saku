@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.5.0
+Version:        0.5.1
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later
@@ -59,6 +59,8 @@ install -d %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/saku.1*
 
 %changelog
+* Wed Dec 23 2026 imnyang <imnyang@pm.me> - 0.5.1-0
+- Add openSUSE Build Service packaging and automated release publishing
 * Mon Dec 21 2026 imnyang <imnyang@pm.me> - 0.5.0-0
 - Add XML output, table styles, promptids, source-download, subcommand helpers,
   releasever/plus-repo and remaining global options, exit-code alignment,

@@ -1,6 +1,12 @@
 <services>
-  <service name="cargo_vendor" mode="manual">
-    <param name="src">saku-*.tar.gz</param>
+  <service name="download_url">
+    <param name="protocol">https</param>
+    <param name="host">github.com</param>
+    <param name="path">/imnyang/saku/archive/refs/tags/v0.5.1.tar.gz</param>
+    <param name="filename">saku-0.5.1.tar.gz</param>
+  </service>
+  <service name="cargo_vendor">
+    <param name="src">saku-0.5.1.tar.gz</param>
     <param name="compression">gz</param>
     <param name="update">false</param>
     <param name="respect-lockfile">true</param>

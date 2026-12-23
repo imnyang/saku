@@ -3223,7 +3223,7 @@ struct ScopedKeyCallback {
 extern "C" {
 
 const char* saku_bridge_version(void) {
-    return "0.5.0";
+    return "0.5.1";
 }
 
 namespace {

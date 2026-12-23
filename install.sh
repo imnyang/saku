@@ -10,8 +10,32 @@
 set -eu
 
 REPO_ALIAS=${REPO_ALIAS:-saku}
-REPO_URL=${REPO_URL:-https://rpm.imnya.ng/saku/tumbleweed}
+REPO_URL=${REPO_URL:-}
 ASSUME_YES=0
+
+detect_repo_url() {
+    if [ -n "$REPO_URL" ]; then
+        return
+    fi
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        case "${ID:-}:${VERSION_ID:-}" in
+            opensuse-tumbleweed:*|opensuse-microos:*|opensuse-slowroll:*)
+                REPO_URL="https://rpm.imnya.ng/saku/tumbleweed"
+                return
+                ;;
+            opensuse-leap:16.0*)
+                REPO_URL="https://rpm.imnya.ng/saku/leap/16.0"
+                return
+                ;;
+            opensuse-leap:*)
+                die "unsupported openSUSE Leap version: ${VERSION_ID:-unknown} (supported: 16.0)"
+                ;;
+        esac
+    fi
+    REPO_URL="https://rpm.imnya.ng/saku/tumbleweed"
+}
 
 die() {
     echo "install.sh: $*" >&2
@@ -64,6 +88,7 @@ main() {
     done
 
     command -v zypper >/dev/null || die "saku needs openSUSE (zypper was not found)"
+    detect_repo_url
     if [ "$action" = uninstall ]; then
         uninstall
         return

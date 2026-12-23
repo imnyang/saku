@@ -15,17 +15,38 @@ env:
 
 jobs:
   build:
+    name: ${{ matrix.distro }} (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
+          - distro: tumbleweed
+            container: registry.opensuse.org/opensuse/tumbleweed:latest
+            r2_prefix: saku/tumbleweed
+            arch: x86_64
             runner: ubuntu-latest
-          - arch: aarch64
+            tarball: true
+          - distro: tumbleweed
+            container: registry.opensuse.org/opensuse/tumbleweed:latest
+            r2_prefix: saku/tumbleweed
+            arch: aarch64
             runner: ubuntu-24.04-arm
+            tarball: true
+          - distro: leap-16.0
+            container: registry.opensuse.org/opensuse/leap:16.0
+            r2_prefix: saku/leap/16.0
+            arch: x86_64
+            runner: ubuntu-latest
+            tarball: false
+          - distro: leap-16.0
+            container: registry.opensuse.org/opensuse/leap:16.0
+            r2_prefix: saku/leap/16.0
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            tarball: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    container: registry.opensuse.org/opensuse/tumbleweed:latest
+    container: ${{ matrix.container }}
     steps:
       - name: Install build dependencies
         run: |
@@ -39,7 +60,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.arch }}
+          key: ${{ matrix.distro }}-${{ matrix.arch }}
       - name: Check that the tag matches Cargo.toml and the RPM spec
         run: |
           grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
@@ -54,6 +75,7 @@ jobs:
           rpmbuild -bb packaging/saku.spec --define "_topdir $PWD/rpmbuild"
           cp rpmbuild/RPMS/*/saku-*.rpm dist/release/
       - name: Create the archive
+        if: matrix.tarball
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -69,7 +91,7 @@ jobs:
           (cd dist/release && sha256sum "saku-$ARCH.tar.gz" > "saku-$ARCH.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.arch }}
+          name: release-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
 
@@ -81,7 +103,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: release-*
+          pattern: release-tumbleweed-*
           merge-multiple: true
           path: release
       - name: Publish GitHub release
@@ -98,13 +120,21 @@ jobs:
 
   r2:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: tumbleweed
+            r2_prefix: saku/tumbleweed
+          - distro: leap-16.0
+            r2_prefix: saku/leap/16.0
     runs-on: ubuntu-latest
     container: registry.opensuse.org/opensuse/tumbleweed:latest
     permissions:
       contents: read
     env:
-      R2_PREFIX: saku/tumbleweed
-      RPM_BASE_URL: https://rpm.imnya.ng/saku/tumbleweed
+      R2_PREFIX: ${{ matrix.r2_prefix }}
+      RPM_BASE_URL: https://rpm.imnya.ng/${{ matrix.r2_prefix }}
     steps:
       - name: Install repository and upload tools
         run: |
@@ -112,7 +142,7 @@ jobs:
           zypper -n install --no-recommends createrepo_c gpg2 rpm aws-cli
       - uses: actions/download-artifact@v8
         with:
-          pattern: release-*
+          pattern: release-${{ matrix.distro }}-*
           merge-multiple: true
           path: release
       - name: Build, sign, and publish RPM repository to Cloudflare R2

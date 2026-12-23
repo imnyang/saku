@@ -1,0 +1,9 @@
+ARG BASE_IMAGE=registry.opensuse.org/opensuse/tumbleweed:latest
+FROM ${BASE_IMAGE}
+
+RUN zypper -n --gpg-auto-import-keys refresh \
+    && zypper -n dup --no-recommends \
+    && zypper -n install --no-recommends \
+        rust cargo gcc-c++ cmake pkg-config libzypp-devel \
+        git-core tar gzip rpm-build createrepo_c gpg2 rpm aws-cli \
+    && zypper -n clean --all

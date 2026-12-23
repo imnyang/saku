@@ -335,6 +335,12 @@ fn clicolor_disabled() -> bool {
     std::env::var_os("CLICOLOR").is_some_and(|value| value == "0")
 }
 
+impl Drop for Printer {
+    fn drop(&mut self) {
+        self.finish_xml();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,11 +353,5 @@ mod tests {
         for name in ["C", "POSIX", "en_US", "de_DE.ISO-8859-1"] {
             assert!(!locale_name_is_utf8(name), "{name}");
         }
-    }
-}
-
-impl Drop for Printer {
-    fn drop(&mut self) {
-        self.finish_xml();
     }
 }

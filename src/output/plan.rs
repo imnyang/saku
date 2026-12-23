@@ -503,9 +503,7 @@ impl Printer {
                     }
                     if input.is_empty() && ch == 'a' {
                         let expand = !state.show_all.iter().all(|expanded| *expanded);
-                        for expanded in &mut state.show_all {
-                            *expanded = expand;
-                        }
+                        state.show_all.fill(expand);
                         lines =
                             self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
                         Self::redraw_inline_lines(&lines)?;

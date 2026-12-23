@@ -65,14 +65,13 @@ pub(super) fn resolve_from_repos(backend: &dyn Backend, specs: &[String]) -> Res
     resolve_repo_specs(&backend.repos()?, specs)
 }
 
-fn normalize_priority(priority: Option<i32>) -> Option<i32> {
-    priority.map(|value| {
-        if value >= 1 {
-            value
-        } else {
-            crate::repo_file::DEFAULT_PRIORITY
-        }
-    })
+fn normalize_priority(priority: Option<i32>) -> Result<Option<i32>> {
+    match priority {
+        Some(value) if value < 1 => Err(Error::InvalidArgs(format!(
+            "invalid repository priority {value}: must be 1 or greater"
+        ))),
+        other => Ok(other),
+    }
 }
 
 pub(super) fn apply_repo_filter(backend: &dyn Backend, specs: &[String]) -> Result<()> {
@@ -95,7 +94,7 @@ fn add_repo_requests(
     refresh: bool,
     keeppackages: bool,
 ) -> Result<Vec<AddRepoRequest>> {
-    let priority = normalize_priority(priority);
+    let priority = normalize_priority(priority)?;
     let Some(entries) = crate::repo_file::load_source(&url)? else {
         return Ok(vec![AddRepoRequest {
             url,
@@ -287,7 +286,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             } else {
                 None
             };
-            let priority = normalize_priority(priority);
+            let priority = normalize_priority(priority)?;
 
             if name.is_none()
                 && enabled.is_none()

@@ -157,6 +157,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                             plan_only: false,
                             build_deps_only: false,
                             no_build_deps: false,
+                            oldpackage: false,
+                            replace_files: false,
+                            allow_vendor_change: false,
                         },
                         ApplyOptions {
                             dry_run: false,
@@ -262,6 +265,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                         plan_only: false,
                         build_deps_only: false,
                         no_build_deps: false,
+                        oldpackage: false,
+                        replace_files: false,
+                        allow_vendor_change: false,
                     },
                     ApplyOptions {
                         dry_run,

@@ -324,7 +324,7 @@ impl Printer {
                     row.push(service.url.clone());
                 }
                 if show_priority {
-                    row.push("99".to_string());
+                    row.push(service.priority.to_string());
                 }
                 row
             })

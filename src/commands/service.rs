@@ -74,7 +74,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             } else if sort_by_name {
                 services.sort_by(|a, b| a.name.cmp(&b.name));
             } else if sort_by_priority {
-                services.sort_by(|a, b| a.alias.cmp(&b.alias));
+                services.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.alias.cmp(&b.alias)));
             } else {
                 services.sort_by(|a, b| a.alias.cmp(&b.alias));
             }

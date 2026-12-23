@@ -584,6 +584,8 @@ struct saku_ctx {
     }
 
     std::string pending_plan_id;
+    bool pending_oldpackage = false;
+    bool pending_replace_files = false;
     zypp::sat::Transaction pending_transaction;
     /// Source packages requested without build dependencies; libzypp's
     /// resolver deliberately skips source packages there, so they are
@@ -852,7 +854,8 @@ std::string repo_json(const zypp::RepoInfo& info, bool enabled_override = false)
     return out.take();
 }
 
-std::string service_json(const zypp::ServiceInfo& info) {
+std::string service_json(const zypp::ServiceInfo& info,
+                         unsigned priority = zypp::RepoInfo::defaultPriority()) {
     std::string url;
     try {
         url = info.url().asString();
@@ -871,6 +874,7 @@ std::string service_json(const zypp::ServiceInfo& info) {
     out.boolean_field("enabled", info.enabled());
     out.boolean_field("autorefresh", info.autorefresh());
     out.string_field("type", type);
+    out.number_field("priority", priority);
     out.key("repos_to_enable");
     out.begin_array();
     for (auto it = info.reposToEnableBegin(); it != info.reposToEnableEnd(); ++it) {
@@ -3440,11 +3444,15 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
                             const zypp::ResKind& kind, bool no_recommends,
                             bool clean_deps, int force_resolution, bool plan_only,
                             bool build_deps_only, bool no_build_deps,
+                            bool oldpackage, bool replace_files,
+                            bool allow_vendor_change,
                             saku_problem_cb problem_callback,
                             void* problem_userdata) {
     const auto start = Clock::now();
     const bool ignore_unknown = ctx.ignore_unknown;
     ctx.pending_source_packages.clear();
+    ctx.pending_oldpackage = oldpackage;
+    ctx.pending_replace_files = replace_files;
     cleanup_local_rpm_staging(ctx);
     // Removal only needs the installed packages, like zypper: loading every
     // repository cache adds no solvables the solver could use for a removal.
@@ -3477,6 +3485,12 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
     resolver->setDefaultSolverFlags(true);
     if (no_recommends) {
         resolver->setOnlyRequires(true);
+    }
+    if (oldpackage) {
+        resolver->setAllowDowngrade(true);
+    }
+    if (allow_vendor_change) {
+        resolver->setAllowVendorChange(true);
     }
     if (action == "remove") {
         resolver->setCleandepsOnRemove(clean_deps);
@@ -4315,6 +4329,35 @@ char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out) {
     });
 }
 
+char* saku_rename_repo(saku_ctx* ctx, const char* old_alias, const char* new_alias,
+                       char** error_out) {
+    return guarded(error_out, [&]() {
+        require_ctx(ctx);
+        zypp::RepoManager& manager = repo_manager(*ctx);
+        const std::string from = old_alias != nullptr ? old_alias : "";
+        const std::string to = new_alias != nullptr ? new_alias : "";
+        if (to.empty()) {
+            throw SakuException(SakuErrorKind::InvalidArgs,
+                                "new repository alias must not be empty");
+        }
+        if (!manager.hasRepo(from)) {
+            throw SakuException(SakuErrorKind::RepoNotFound,
+                                "repository not found: " + from);
+        }
+        if (from != to && manager.hasRepo(to)) {
+            throw SakuException(SakuErrorKind::AlreadyExists,
+                                "repository already exists: " + to);
+        }
+        zypp::RepoInfo info = manager.getRepo(from);
+        info.setAlias(to);
+        manager.modifyRepository(from, info);
+        const zypp::RepoInfo stored = manager.getRepo(to);
+        ctx->pool_loaded = false;
+        ctx->plus_content_applied = false;
+        return json_object_with_raw("repo", repo_json(stored));
+    });
+}
+
 char* saku_refresh_sources(saku_ctx* ctx, const char* const* aliases, size_t alias_count,
                            char** error_out) {
     return guarded(error_out, [&]() {
@@ -4973,7 +5016,8 @@ char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
                    size_t spec_count, const char* const* from_repos, size_t from_repo_count,
                    int force, const char* kind, int no_recommends, int clean_deps,
                    int force_resolution, int plan_only, int build_deps_only,
-                   int no_build_deps, saku_problem_cb problem_callback,
+                   int no_build_deps, int oldpackage, int replace_files,
+                   int allow_vendor_change, saku_problem_cb problem_callback,
                    void* problem_userdata, char** error_out) {
     return guarded(error_out, [&]() {
         require_ctx(ctx);
@@ -4994,6 +5038,8 @@ char* saku_resolve(saku_ctx* ctx, const char* action, const char* const* specs,
                                force != 0, parse_kind(kind != nullptr ? kind : "package"),
                                no_recommends != 0, clean_deps != 0, force_resolution,
                                plan_only != 0, build_deps_only != 0, no_build_deps != 0,
+                               oldpackage != 0, replace_files != 0,
+                               allow_vendor_change != 0,
                                problem_callback, problem_userdata);
     });
 }
@@ -5207,6 +5253,15 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         policy.dryRun(dry);
         policy.downloadMode(mode);
         policy.syncPoolAfterCommit(false);
+        zypp::target::rpm::RpmInstFlags inst_flags = policy.rpmInstFlags();
+        if (ctx->pending_oldpackage) {
+            policy.allowDowngrade(true);
+            inst_flags.setFlag(zypp::target::rpm::RPMINST_ALLOWDOWNGRADE);
+        }
+        if (ctx->pending_replace_files) {
+            inst_flags.setFlag(zypp::target::rpm::RPMINST_REPLACEFILES);
+        }
+        policy.rpmInstFlags(inst_flags);
 
         ensure_zypp(*ctx);
         ensure_target(*ctx);
@@ -5243,6 +5298,8 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         // succeeds so a failure during source package installation does not
         // leave the committed plan marked pending.
         ctx->pending_plan_id.clear();
+        ctx->pending_oldpackage = false;
+        ctx->pending_replace_files = false;
         ctx->pool_loaded = false;
         // The staged local rpms are now either installed or copied into the
         // packages cache; the temporary repository is no longer needed.
@@ -6025,8 +6082,24 @@ char* saku_services(saku_ctx* ctx, char** error_out) {
         require_ctx(ctx);
         std::vector<std::string> entries;
         zypp::RepoManager& manager = repo_manager(*ctx);
+        std::map<std::string, unsigned> service_priorities;
+        for (auto it = manager.repoBegin(); it != manager.repoEnd(); ++it) {
+            const std::string& svc = it->service();
+            if (svc.empty()) {
+                continue;
+            }
+            const unsigned prio = it->priority();
+            auto found = service_priorities.find(svc);
+            if (found == service_priorities.end() || prio < found->second) {
+                service_priorities[svc] = prio;
+            }
+        }
         for (auto it = manager.serviceBegin(); it != manager.serviceEnd(); ++it) {
-            entries.push_back(service_json(*it));
+            auto found = service_priorities.find(it->alias());
+            const unsigned prio = found != service_priorities.end()
+                ? found->second
+                : zypp::RepoInfo::defaultPriority();
+            entries.push_back(service_json(*it, prio));
         }
         std::sort(entries.begin(), entries.end());
         Writer out;

@@ -513,6 +513,18 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    fn rename_repo(&self, old_alias: &str, new_alias: &str) -> Result<Repo> {
+        let mut state = self.state.lock().unwrap();
+        if old_alias != new_alias && state.repos.iter().any(|repo| repo.alias == new_alias) {
+            return Err(Error::RepoAlreadyExists(new_alias.to_string()));
+        }
+        let Some(repo) = state.repos.iter_mut().find(|repo| repo.alias == old_alias) else {
+            return Err(Error::RepoNotFound(old_alias.to_string()));
+        };
+        repo.alias = new_alias.to_string();
+        Ok(repo.clone())
+    }
+
     fn refresh(
         &self,
         aliases: &[String],
@@ -1243,6 +1255,7 @@ impl Backend for MockBackend {
             enabled: request.enabled,
             autorefresh: request.autorefresh,
             service_type: "RIS".to_string(),
+            priority: 99,
             repos_to_enable: Vec::new(),
             repos_to_disable: Vec::new(),
         };
@@ -1623,6 +1636,7 @@ fn load_services_dir(dir: &Path) -> Vec<Service> {
             enabled,
             autorefresh,
             service_type,
+            priority: 99,
             repos_to_enable,
             repos_to_disable,
         });

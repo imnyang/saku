@@ -130,6 +130,15 @@ char* saku_modify_repo(saku_ctx* ctx,
 char* saku_remove_repo(saku_ctx* ctx, const char* alias, char** error_out);
 
 /*
+ * Renames an existing repository while preserving all RepoInfo attributes
+ * (service, type, content keywords, gpgcheck, packages path, etc.).
+ */
+char* saku_rename_repo(saku_ctx* ctx,
+                       const char* old_alias,
+                       const char* new_alias,
+                       char** error_out);
+
+/*
  * Describes where the metadata of the given (default: all enabled) repositories
  * comes from, so that the caller can download it ahead of
  * saku_refresh_metadata(). Repositories with multiple plain HTTP(S) base URLs
@@ -228,6 +237,9 @@ char* saku_resolve(saku_ctx* ctx,
                    int plan_only,
                    int build_deps_only,
                    int no_build_deps,
+                   int oldpackage,
+                   int replace_files,
+                   int allow_vendor_change,
                    saku_problem_cb problem_callback,
                    void* problem_userdata,
                    char** error_out);

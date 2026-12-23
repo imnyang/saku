@@ -736,7 +736,7 @@ pub enum Command {
         #[arg(long = "recommends", conflicts_with = "no_recommends")]
         recommends: bool,
 
-        /// Allow replacing a newer package with an older one (not yet supported)
+        /// Allow replacing a newer package with an older one
         #[arg(long = "oldpackage")]
         oldpackage: bool,
 
@@ -744,11 +744,11 @@ pub enum Command {
         #[arg(long = "force-resolution")]
         force_resolution: bool,
 
-        /// Allow installing packages that replace files from other packages (not yet supported)
+        /// Allow installing packages that replace files from other packages
         #[arg(long = "replacefiles")]
         replace_files: bool,
 
-        /// Allow changing the vendor of installed packages (not yet supported)
+        /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
 
@@ -796,7 +796,7 @@ pub enum Command {
         #[arg(long = "recommends", conflicts_with = "no_recommends")]
         recommends: bool,
 
-        /// Allow replacing a newer package with an older one (not yet supported)
+        /// Allow replacing a newer package with an older one
         #[arg(long = "oldpackage")]
         oldpackage: bool,
 
@@ -804,11 +804,11 @@ pub enum Command {
         #[arg(long = "force-resolution")]
         force_resolution: bool,
 
-        /// Allow installing packages that replace files from other packages (not yet supported)
+        /// Allow installing packages that replace files from other packages
         #[arg(long = "replacefiles")]
         replace_files: bool,
 
-        /// Allow changing the vendor of installed packages (not yet supported)
+        /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
 
@@ -892,7 +892,7 @@ pub enum Command {
         #[arg(long = "recommends", conflicts_with = "no_recommends")]
         recommends: bool,
 
-        /// Allow replacing a newer package with an older one (not yet supported)
+        /// Allow replacing a newer package with an older one
         #[arg(long = "oldpackage")]
         oldpackage: bool,
 
@@ -900,11 +900,11 @@ pub enum Command {
         #[arg(long = "force-resolution")]
         force_resolution: bool,
 
-        /// Allow installing packages that replace files from other packages (not yet supported)
+        /// Allow installing packages that replace files from other packages
         #[arg(long = "replacefiles")]
         replace_files: bool,
 
-        /// Allow changing the vendor of installed packages (not yet supported)
+        /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
 
@@ -945,7 +945,7 @@ pub enum Command {
         #[arg(long = "recommends", conflicts_with = "no_recommends")]
         recommends: bool,
 
-        /// Allow replacing a newer package with an older one (not yet supported)
+        /// Allow replacing a newer package with an older one
         #[arg(long = "oldpackage")]
         oldpackage: bool,
 
@@ -953,11 +953,11 @@ pub enum Command {
         #[arg(long = "force-resolution")]
         force_resolution: bool,
 
-        /// Allow installing packages that replace files from other packages (not yet supported)
+        /// Allow installing packages that replace files from other packages
         #[arg(long = "replacefiles")]
         replace_files: bool,
 
-        /// Allow changing the vendor of installed packages (not yet supported)
+        /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
 
@@ -1155,7 +1155,7 @@ pub enum Command {
         #[arg(long = "recommends", conflicts_with = "no_recommends")]
         recommends: bool,
 
-        /// Allow replacing a newer package with an older one (not yet supported)
+        /// Allow replacing a newer package with an older one
         #[arg(long = "oldpackage")]
         oldpackage: bool,
 
@@ -1163,11 +1163,11 @@ pub enum Command {
         #[arg(long = "force-resolution")]
         force_resolution: bool,
 
-        /// Allow installing packages that replace files from other packages (not yet supported)
+        /// Allow installing packages that replace files from other packages
         #[arg(long = "replacefiles")]
         replace_files: bool,
 
-        /// Allow changing the vendor of installed packages (not yet supported)
+        /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
 

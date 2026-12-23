@@ -354,25 +354,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             if repos.iter().any(|known| known.alias == new_alias) {
                 return Err(Error::RepoAlreadyExists(new_alias));
             }
-            let Some(old) = repos.into_iter().find(|known| known.alias == old_alias) else {
-                return Err(Error::RepoNotFound(old_alias));
-            };
-            let request = AddRepoRequest {
-                url: old.url,
-                alias: Some(new_alias.clone()),
-                name: Some(old.name),
-                enabled: old.enabled,
-                gpg_check: old.gpg_check,
-                gpgkey: old.gpgkey,
-                priority: Some(old.priority),
-                autorefresh: old.autorefresh,
-                keeppackages: old.keeppackages,
-            };
-            ctx.backend.add_repo(&request)?;
-            if let Err(err) = ctx.backend.remove_repo(&old_alias) {
-                let _ = ctx.backend.remove_repo(&new_alias);
-                return Err(err);
-            }
+            ctx.backend.rename_repo(&old_alias, &new_alias)?;
             if ctx.out.json_mode() {
                 ctx.out.emit_json(&json!({
                     "renamed": { "from": old_alias, "to": new_alias }

@@ -148,8 +148,8 @@ fn install_accepts_zypper_install_modifiers() {
         String::from_utf8_lossy(&invalid.stderr)
     );
 
-    // Supported solver/recommendation flags from Ansible's community.general.zypper
-    // module work on install/update/dup/patch.
+    // Flags emitted by Ansible's community.general.zypper module for its
+    // transaction options work on install/update/dup/patch.
     let install = run_json(
         &[
             "--json",
@@ -157,8 +157,11 @@ fn install_accepts_zypper_install_modifiers() {
             "+htop",
             "--dry-run",
             "--no-refresh",
+            "--oldpackage",
             "--force-resolution",
+            "--replacefiles",
             "--recommends",
+            "--allow-vendor-change",
         ],
         None,
     );
@@ -178,26 +181,15 @@ fn install_accepts_zypper_install_modifiers() {
                 "--dry-run",
                 "--no-refresh",
                 "--force",
+                "--oldpackage",
                 "--force-resolution",
+                "--replacefiles",
                 "--recommends",
+                "--allow-vendor-change",
             ],
             None,
         );
         assert!(value["plan"].is_object(), "{command}: {value}");
-    }
-    // Unsupported solver flags fail explicitly with exit code 3 instead of
-    // being silently ignored.
-    for flag in ["--oldpackage", "--replacefiles", "--allow-vendor-change"] {
-        let rejected = run_saku(
-            &["install", "htop", "--dry-run", "--no-refresh", flag],
-            None,
-        );
-        assert_eq!(rejected.status.code(), Some(3), "{flag}");
-        let stderr = String::from_utf8_lossy(&rejected.stderr);
-        assert!(
-            stderr.contains(flag) && stderr.contains("not yet supported"),
-            "{flag}: {stderr}"
-        );
     }
 }
 

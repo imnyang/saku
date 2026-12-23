@@ -244,6 +244,7 @@ pub trait Backend {
     fn add_repo(&self, request: &AddRepoRequest) -> Result<Repo>;
     fn modify_repo(&self, request: &ModifyRepoRequest) -> Result<Repo>;
     fn remove_repo(&self, alias: &str) -> Result<()>;
+    fn rename_repo(&self, old_alias: &str, new_alias: &str) -> Result<Repo>;
     fn refresh(
         &self,
         aliases: &[String],
@@ -648,6 +649,15 @@ pub struct PlanRequest {
     /// source-install: do not install build dependencies.
     #[serde(default)]
     pub no_build_deps: bool,
+    /// Allow replacing a newer installed package with an older one.
+    #[serde(default)]
+    pub oldpackage: bool,
+    /// Allow replacing files owned by other packages during commit.
+    #[serde(default)]
+    pub replace_files: bool,
+    /// Allow the solver to change the vendor of installed packages.
+    #[serde(default)]
+    pub allow_vendor_change: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, Default)]
@@ -766,6 +776,10 @@ pub struct PackageLicense {
     pub eula: String,
 }
 
+fn default_service_priority() -> u32 {
+    99
+}
+
 /// A repository index service (zypper `services`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Service {
@@ -779,6 +793,8 @@ pub struct Service {
     pub autorefresh: bool,
     #[serde(rename = "type", default)]
     pub service_type: String,
+    #[serde(default = "default_service_priority")]
+    pub priority: u32,
     #[serde(default)]
     pub repos_to_enable: Vec<String>,
     #[serde(default)]

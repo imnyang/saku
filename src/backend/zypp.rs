@@ -112,6 +112,12 @@ unsafe extern "C" {
         alias: *const c_char,
         error_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn saku_rename_repo(
+        ctx: *mut SakuCtx,
+        old_alias: *const c_char,
+        new_alias: *const c_char,
+        error_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn saku_refresh_sources(
         ctx: *mut SakuCtx,
         aliases: *const *const c_char,
@@ -199,6 +205,9 @@ unsafe extern "C" {
         plan_only: c_int,
         build_deps_only: c_int,
         no_build_deps: c_int,
+        oldpackage: c_int,
+        replace_files: c_int,
+        allow_vendor_change: c_int,
         problem_callback: ProblemCallback,
         problem_userdata: *mut c_void,
         error_out: *mut *mut c_char,
@@ -695,6 +704,21 @@ impl Backend for ZyppBackend {
         Ok(())
     }
 
+    fn rename_repo(&self, old_alias: &str, new_alias: &str) -> Result<Repo> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            repo: Repo,
+        }
+        let old_alias = cstring(old_alias)?;
+        let new_alias = cstring(new_alias)?;
+        let mut error = ptr::null_mut();
+        let output = unsafe {
+            saku_rename_repo(self.ctx, old_alias.as_ptr(), new_alias.as_ptr(), &mut error)
+        };
+        let envelope: Envelope = parse_output(output, error)?;
+        Ok(envelope.repo)
+    }
+
     fn refresh(
         &self,
         aliases: &[String],
@@ -898,6 +922,9 @@ impl Backend for ZyppBackend {
                 request.plan_only as c_int,
                 request.build_deps_only as c_int,
                 request.no_build_deps as c_int,
+                request.oldpackage as c_int,
+                request.replace_files as c_int,
+                request.allow_vendor_change as c_int,
                 Some(conflict_callback),
                 &mut forwarder as *mut _ as *mut c_void,
                 &mut error,

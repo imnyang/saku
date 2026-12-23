@@ -919,9 +919,10 @@ impl Backend for ZyppBackend {
         if download_mode != DownloadMode::AsNeeded {
             let mut error = ptr::null_mut();
             let output = unsafe { saku_downloads(self.ctx, plan_id.as_ptr(), &mut error) };
-            let packages: PackageSet = parse_output(output, error)?;
             // Best effort: libzypp downloads whatever is still missing.
-            let _ = package::prefetch(packages, sink);
+            if let Ok(packages) = parse_output::<PackageSet>(output, error) {
+                let _ = package::prefetch(packages, sink);
+            }
         }
         let download_mode = cstring(download_mode.as_str())?;
         let mut error = ptr::null_mut();

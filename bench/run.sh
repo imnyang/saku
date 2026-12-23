@@ -78,18 +78,18 @@ bench 'refresh (unchanged)'           current  :  'refresh'                     
 bench 'refresh --force'               current  :  'refresh --force'                 'refresh --force'
 bench 'refresh (no cache)'            current  "$wipe" 'refresh'                    'refresh'
 
-bench 'install --dry-run git'         current  :  "$z install --dry-run git"        'install --dry-run git'
-bench 'update --dry-run'              outdated :  "$z update --dry-run"             'update --dry-run'
-bench 'dup --dry-run'                 outdated :  "$z dup --dry-run"                'dup --dry-run'
+bench 'install --dry-run git'         current  :  "$z install --dry-run git"        "$z install --dry-run git"
+bench 'update --dry-run'              outdated :  "$z update --dry-run"             "$z update --dry-run"
+bench 'dup --dry-run'                 outdated :  "$z dup --dry-run"                "$z dup --dry-run"
 
-bench 'install sl'                    current  :  "$z install sl"                   'install --yes sl'
-bench 'install (3 packages)'          current  :  "$z install $many"                "install --yes $many"
-bench 'install --download-only (3 packages)' current : "$z install --download-only $many" "install --yes --download-only $many"
-bench 'install (3 packages, already downloaded)' current "zypper -n install --download-only $many" "$z install $many" "install --yes $many"
+bench 'install sl'                    current  :  "$z install sl"                   "$z install --yes sl"
+bench 'install (3 packages)'          current  :  "$z install $many"                "$z install --yes $many"
+bench 'install --download-only (3 packages)' current : "$z install --download-only $many" "$z install --yes --download-only $many"
+bench 'install (3 packages, already downloaded)' current "zypper -n install --download-only $many" "$z install $many" "$z install --yes $many"
 bench 'reinstall sl'                  current  'zypper -n install sl' "$z install --force sl" 'reinstall --yes sl'
 bench 'remove git'                    current  'zypper -n install git' "$z remove git" 'remove --yes git'
-bench 'update'                        outdated :  "$z update"                       'update --yes'
-bench 'dup'                           outdated :  "$z dup"                          'dup --yes'
+bench 'update'                        outdated :  "$z update"                       "$z update --yes"
+bench 'dup'                           outdated :  "$z dup"                          "$z dup --yes"
 
 python3 -I - "$raw" <<'PY'
 import statistics, sys

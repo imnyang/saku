@@ -200,8 +200,10 @@ impl Printer {
             }
 
             if self.json || self.xml {
-                eprint!("{text}");
-            } else {
+                if !self.quiet {
+                    eprint!("{text}");
+                }
+            } else if !self.quiet || (!pending.is_empty() && interactive) {
                 println!();
                 print!("{text}");
             }

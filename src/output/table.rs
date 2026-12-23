@@ -101,7 +101,7 @@ pub(super) fn pad_to_width(text: &str, width: usize) -> String {
 impl Printer {
     /// Print a table using the configured `--table-style`.
     pub fn table(&self, headers: &[&str], rows: &[Vec<String>]) {
-        if self.json || self.quiet {
+        if self.json || self.quiet || self.xml {
             return;
         }
         self.print_table(headers, rows);

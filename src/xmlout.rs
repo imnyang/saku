@@ -722,9 +722,13 @@ fn write_plan_action(x: &mut Xml, action: &PlanAction) {
     x.empty();
 }
 
-pub fn commit_summary(_report: &CommitReport) -> String {
+pub fn commit_summary(report: &CommitReport) -> String {
     let mut x = Xml::new();
     x.open("commit-summary");
+    x.attr_number("actions", report.actions);
+    x.attr_number("download-size", report.download_bytes);
+    x.attr_number("space-usage-diff", report.install_bytes);
+    x.attr_bool("need-reboot", report.reboot_required);
     x.empty();
     x.into_string()
 }

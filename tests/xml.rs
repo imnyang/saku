@@ -227,7 +227,11 @@ fn transaction_commands_emit_install_summary_without_human_prose() {
     let xml = parse_xml(&output);
     assert!(xml.contains("<install-summary"));
     assert!(xml.contains("<to-install>"));
-    assert!(xml.contains("<commit-summary/>"));
+    assert!(xml.contains("<commit-summary "));
+    assert!(xml.contains("actions=\""));
+    assert!(xml.contains("download-size=\""));
+    assert!(xml.contains("space-usage-diff=\""));
+    assert!(xml.contains("need-reboot=\""));
     assert!(!xml.contains("Committed"));
     assert!(!xml.contains("Transaction plan"));
 

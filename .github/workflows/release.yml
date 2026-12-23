@@ -271,7 +271,9 @@ jobs:
             ssh-keygen -Y sign -f "${key_file}" -n "${realm}" -q "${signed_data}"
             sig=$(sed '1d;$d' "${signed_data}.sig" | tr -d '\n')
             auth="Signature keyId=\"${OBS_USER}\",algorithm=\"ssh\",headers=\"(created)\",created=${created},signature=\"${sig}\""
-            curl -fsS --retry 3 -H "Authorization: ${auth}" -X PUT \
+            curl --fail-with-body -sS --retry 3 \
+              -H "Content-Type: application/octet-stream" \
+              -H "Authorization: ${auth}" -X PUT \
               --data-binary "@${file}" \
               "${base}/${target}?comment=release%20${version}&force=1"
           }

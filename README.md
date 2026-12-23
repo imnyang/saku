@@ -76,16 +76,31 @@ start from the Tumbleweed `20261216` snapshot; everything else uses the current 
 
 ## Installation
 
-On openSUSE Tumbleweed, x86_64 or aarch64:
+On openSUSE Tumbleweed or Leap 16.0, x86_64 or aarch64:
 
 ```sh
 curl -fsSL https://imnya.ng/saku.sh | sh
 ```
 
-This adds the signed `saku` RPM repository (`https://rpm.imnya.ng/saku/tumbleweed`) and installs
-`saku` with `zypper` (including the man page and completions for bash, zsh and fish). From then on,
-update `saku` like any other package (`sudo saku up saku` or `sudo zypper up saku`).
+This adds the signed `saku` RPM repository (`https://rpm.imnya.ng/saku/tumbleweed` or
+`https://rpm.imnya.ng/saku/leap/16.0`) and installs `saku` with `zypper` (including the man page
+and completions for bash, zsh and fish). From then on, update `saku` like any other package
+(`sudo saku up saku` or `sudo zypper up saku`).
 To remove saku and its repository, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
+
+saku is also packaged on the [openSUSE Build Service (`home:imnyang/saku`)](https://build.opensuse.org/package/show/home:imnyang/saku):
+
+```sh
+# openSUSE Tumbleweed
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/imnyang/openSUSE_Tumbleweed/home:imnyang.repo
+sudo zypper refresh
+sudo zypper install saku
+
+# openSUSE Leap 16.0
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/imnyang/16.0/home:imnyang.repo
+sudo zypper refresh
+sudo zypper install saku
+```
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 

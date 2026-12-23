@@ -19,12 +19,19 @@ use crate::download::metadata::{self, Message, RepoSet, Staged};
 use crate::download::{Meter, runtime};
 use crate::error::{Error, Result};
 
+/// Package counts reported after loading a refreshed repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepoLoad {
+    pub packages: usize,
+    pub updated_packages: usize,
+}
+
 /// The libzypp operations a refresh needs, one repository at a time.
 pub trait RepoImporter {
     /// Verify and import new metadata, from `staged` or else from the network.
     fn import(&self, alias: &str, staged: Option<&Path>, sink: &mut dyn EventSink) -> Result<()>;
-    /// Load the repository, returning its number of packages.
-    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<usize>;
+    /// Load the repository, returning its package counts.
+    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<RepoLoad>;
     /// A process that builds the solv cache ahead of `load`. If it fails,
     /// `load` builds the cache and reports the problem.
     fn cache_builder(&self, alias: &str) -> Option<Command>;
@@ -219,17 +226,19 @@ fn finish(
     slot: &mut Option<RepoRefresh>,
     alias: &str,
     updated: bool,
-    loaded: Result<usize>,
+    loaded: Result<RepoLoad>,
     sink: &mut dyn EventSink,
 ) {
-    let (packages, error) = match loaded {
-        Ok(packages) => (packages, None),
-        Err(err) => (0, Some(describe(&err))),
+    let (packages, updated_packages, error) = match loaded {
+        Ok(load) => (load.packages, load.updated_packages, None),
+        Err(err) => (0, 0, Some(describe(&err))),
     };
+    let updated = updated && error.is_none();
     let report = RepoRefresh {
         alias: alias.to_string(),
         packages,
-        updated: updated && error.is_none(),
+        updated_packages: if updated { updated_packages } else { 0 },
+        updated,
         error,
     };
     sink.emit(&Event::Refreshed(report.clone()));
@@ -266,8 +275,11 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn load(&self, _alias: &str, _sink: &mut dyn EventSink) -> Result<usize> {
-            Ok(7)
+        fn load(&self, _alias: &str, _sink: &mut dyn EventSink) -> Result<RepoLoad> {
+            Ok(RepoLoad {
+                packages: 7,
+                updated_packages: 3,
+            })
         }
         fn cache_builder(&self, alias: &str) -> Option<Command> {
             let mut command = Command::new("sleep");
@@ -411,8 +423,12 @@ mod tests {
         assert_eq!(order, ["slow", "broken", "zypp-only"]);
         assert_eq!(report.repos[1].error.as_deref(), Some("no metadata"));
         assert_eq!(
-            (report.repos[0].packages, report.repos[0].updated),
-            (7, true)
+            (
+                report.repos[0].packages,
+                report.repos[0].updated_packages,
+                report.repos[0].updated
+            ),
+            (7, 3, true)
         );
     }
 }

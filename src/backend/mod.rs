@@ -859,6 +859,9 @@ pub struct RefreshReport {
 pub struct RepoRefresh {
     pub alias: String,
     pub packages: usize,
+    /// Packages whose identity was added or changed by this refresh.
+    #[serde(default)]
+    pub updated_packages: usize,
     /// New metadata was imported, as opposed to the cache being current.
     pub updated: bool,
     /// Why the repository could not be refreshed.

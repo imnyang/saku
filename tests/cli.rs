@@ -653,6 +653,7 @@ fn refresh_json_reports_package_counts() {
             .iter()
             .all(|repo| repo["packages"].as_u64().unwrap_or(0) > 0)
     );
+    assert!(repos.iter().all(|repo| repo["updated_packages"] == 0));
 }
 
 #[test]

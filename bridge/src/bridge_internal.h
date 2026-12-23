@@ -538,6 +538,13 @@ struct TemporaryRepoStore {
     }
 };
 
+/// Solvables of a repository before its metadata was refreshed, used to count
+/// which packages changed in the new metadata.
+struct RefreshBaseline {
+    bool had_cache = false;
+    std::set<std::string> solvables;
+};
+
 } // namespace saku_detail
 
 struct saku_ctx {
@@ -566,6 +573,7 @@ struct saku_ctx {
     std::set<std::string> plus_content_enabled;
     std::unique_ptr<zypp::RepoManagerOptions> repo_options;
     saku_detail::TemporaryRepoStore temporary_repos;
+    std::map<std::string, saku_detail::RefreshBaseline> refresh_baselines;
 
     /// Locks file inside the announced system root. `ZConfig::locksFile()`
     /// stays at the absolute default, so `--root` must be threaded through

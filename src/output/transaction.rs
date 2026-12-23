@@ -8,7 +8,8 @@ use super::helpers::{capitalize, human_bytes, human_signed_bytes};
 use super::printer::Printer;
 use super::table::{display_cols, pad_to_width};
 use crate::backend::{
-    CommitReport, Event, EventSink, KeyTrust, RefreshReport, RepoRefresh, SigningKey,
+    CommitReport, Event, EventSink, KeyTrust, PlanActionKind, RefreshReport, RepoRefresh,
+    SigningKey,
 };
 use crate::xmlout;
 
@@ -56,11 +57,22 @@ struct RefreshOut<'a> {
     refresh: &'a RefreshReport,
 }
 
+fn action_progress_label(kind: PlanActionKind) -> (&'static str, &'static str) {
+    match kind {
+        PlanActionKind::Install => ("Installing", "36"),
+        PlanActionKind::Upgrade => ("Upgrading", "36"),
+        PlanActionKind::Downgrade => ("Downgrading", "33"),
+        PlanActionKind::Reinstall => ("Reinstalling", "36"),
+        PlanActionKind::Remove => ("Removing", "31"),
+    }
+}
+
 impl Printer {
     pub fn commit(&mut self, report: &CommitReport) {
         let elapsed = self.commit_started.take().map(|start| start.elapsed());
         self.finish_progress();
         self.active_downloads.clear();
+        self.reset_commit_progress();
 
         if self.xml {
             self.push_xml(xmlout::commit_summary(report));
@@ -84,12 +96,48 @@ impl Printer {
         }
     }
 
-    /// Set up the install progress bar before a real zypp commit.
-    pub fn commit_started(&mut self, _total: usize) {
+    /// Set up the install progress bar before a commit.
+    pub fn commit_started(&mut self, total: usize) {
         if !self.quiet && !self.xml {
             self.commit_started = Some(Instant::now());
         }
         self.active_downloads.clear();
+        self.reset_commit_progress();
+        self.commit_total = total;
+    }
+
+    fn reset_commit_progress(&mut self) {
+        self.commit_total = 0;
+        self.commit_action_current = 0;
+        self.commit_install_last = None;
+        self.commit_remove_last = None;
+    }
+
+    fn print_above_progress(&self, line: &str) {
+        if let Some(multi) = &self.download_multi {
+            multi.suspend(|| eprintln!("{line}"));
+        } else if let Some(bar) = &self.progress_bar {
+            bar.suspend(|| eprintln!("{line}"));
+        } else {
+            eprintln!("{line}");
+        }
+    }
+
+    fn commit_action_line(
+        &self,
+        action: &str,
+        detail: &str,
+        current: usize,
+        total: usize,
+        color: &str,
+    ) {
+        let progress = if total > 0 {
+            format!(" ({current}/{total})")
+        } else {
+            String::new()
+        };
+        let line = format!("{}: {detail}{progress}", self.paint(color, action));
+        self.print_above_progress(&line);
     }
 
     fn finish_progress(&mut self) {
@@ -240,6 +288,10 @@ impl Printer {
             1 => "1 package".to_string(),
             count => format!("{count} packages"),
         };
+        let packages = match repo.updated_packages {
+            1 => format!("{packages} (1 updated)"),
+            count => format!("{packages} ({count} updated)"),
+        };
         let line = match &repo.error {
             Some(error) => format!(
                 "{} {alias}  {}\n    {}",
@@ -307,17 +359,20 @@ impl EventSink for Printer {
                 self.add_download_row(name);
             }
             Event::DownloadFileFinished { name } => {
-                if !self.color {
-                    return;
+                if self.color {
+                    if let Some(index) = self
+                        .active_downloads
+                        .iter()
+                        .rposition(|active| active == name)
+                    {
+                        self.active_downloads.remove(index);
+                    }
+                    self.remove_download_row(name);
                 }
-                if let Some(index) = self
-                    .active_downloads
-                    .iter()
-                    .rposition(|active| active == name)
-                {
-                    self.active_downloads.remove(index);
+                if self.commit_started.is_some() {
+                    let line = format!("{}: {name}", self.paint("32", "Downloaded"));
+                    self.print_above_progress(&line);
                 }
-                self.remove_download_row(name);
             }
             Event::DownloadProgress {
                 received, total, ..
@@ -361,11 +416,22 @@ impl EventSink for Printer {
                 total,
                 name,
             } => {
+                let new_action =
+                    self.commit_install_last.as_ref() != Some(&(*current, name.clone()));
+                if new_action {
+                    self.commit_install_last = Some((*current, name.clone()));
+                }
+                if self.progress_kind != Some(ProgressKind::Install) {
+                    self.finish_progress();
+                }
+                if new_action {
+                    let detail = if name.is_empty() { "package" } else { name };
+                    self.commit_action_line("Installing", detail, *current, *total, "36");
+                }
                 if !self.color {
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Install) {
-                    self.finish_progress();
                     let bar = ProgressBar::new((*total).max(1) as u64);
                     bar.set_style(
                         ProgressStyle::with_template(
@@ -402,11 +468,22 @@ impl EventSink for Printer {
                 total,
                 name,
             } => {
+                let new_action =
+                    self.commit_remove_last.as_ref() != Some(&(*current, name.clone()));
+                if new_action {
+                    self.commit_remove_last = Some((*current, name.clone()));
+                }
+                if self.progress_kind != Some(ProgressKind::Remove) {
+                    self.finish_progress();
+                }
+                if new_action {
+                    let detail = if name.is_empty() { "package" } else { name };
+                    self.commit_action_line("Removing", detail, *current, *total, "31");
+                }
                 if !self.color {
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Remove) {
-                    self.finish_progress();
                     let bar = ProgressBar::new((*total).max(1) as u64);
                     bar.set_style(
                         ProgressStyle::with_template(
@@ -437,26 +514,28 @@ impl EventSink for Printer {
                     bar.set_position(position);
                 }
             }
-            _ => {
-                if self.verbose == 0 {
-                    return;
+            Event::Committing {
+                kind,
+                name,
+                version,
+            } => {
+                self.commit_action_current += 1;
+                let current = self.commit_action_current;
+                let total = self.commit_total;
+                let (action, color) = action_progress_label(*kind);
+                let detail = if version.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} {version}")
+                };
+                self.commit_action_line(action, &detail, current, total, color);
+                if self.verbose > 0 {
+                    eprintln!("{} {name} {version}...", capitalize(kind.verb()));
                 }
-                match event {
-                    Event::Committing {
-                        kind,
-                        name,
-                        version,
-                    } => eprintln!("{} {name} {version}...", capitalize(kind.verb())),
-                    Event::Committed { kind, name } => {
-                        eprintln!("{} {name} done.", capitalize(kind.verb()))
-                    }
-                    Event::RefreshStarted { .. }
-                    | Event::Refreshed(_)
-                    | Event::DownloadFileStarted { .. }
-                    | Event::DownloadFileFinished { .. }
-                    | Event::DownloadProgress { .. }
-                    | Event::InstallProgress { .. }
-                    | Event::RemoveProgress { .. } => {}
+            }
+            Event::Committed { kind, name } => {
+                if self.verbose > 0 {
+                    eprintln!("{} {name} done.", capitalize(kind.verb()));
                 }
             }
         }

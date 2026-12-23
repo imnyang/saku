@@ -174,7 +174,9 @@ char* saku_refresh_metadata(saku_ctx* ctx,
                             void* key_userdata,
                             char** error_out);
 
-/* Builds the solv cache if needed, loads the repository, counts its packages. */
+/* Builds the solv cache if needed, loads the repository and reports its
+ * package counts: `packages` in total and `updated_packages` added or changed
+ * since the previous cache. */
 char* saku_load_repo(saku_ctx* ctx,
                      const char* alias,
                      saku_key_cb key_callback,

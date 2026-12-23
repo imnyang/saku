@@ -232,9 +232,7 @@ pub(super) fn apply(
         } else {
             out.note(format!("Committing {} action(s)...", plan.actions.len()));
         }
-        if backend.name() == "zypp" {
-            out.commit_started(plan.actions.len());
-        }
+        out.commit_started(plan.actions.len());
         let report = backend.commit(&plan.id, download_only, download_mode, out)?;
         out.commit(&report);
         return Ok(ApplyOutcome::new(ApplyStatus::Committed, refresh_skipped));
@@ -299,9 +297,7 @@ pub(super) fn apply(
     } else {
         out.note(format!("Committing {} action(s)...", plan.actions.len()));
     }
-    if backend.name() == "zypp" {
-        out.commit_started(plan.actions.len());
-    }
+    out.commit_started(plan.actions.len());
     let report = backend.commit(&plan.id, download_only, download_mode, out)?;
     out.commit(&report);
     if download_only {

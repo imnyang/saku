@@ -243,6 +243,32 @@ fn quiet_short_flag_suppresses_output_but_not_side_effects_or_errors() {
 }
 
 #[test]
+fn commit_prints_persistent_action_lines() {
+    let state = temp_state("commit-action-lines");
+    let output = run_saku(
+        &["--no-color", "install", "htop", "--yes", "--no-refresh"],
+        Some(&state),
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Committing 1 action(s)..."), "{stderr}");
+    assert!(
+        stderr.contains("Installing: htop 3.3.0-1.1 (1/1)"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Committed 1 action(s): downloaded 512.0 KiB"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_file(&state);
+}
+
+#[test]
 fn color_and_no_color_are_global_and_mutually_exclusive() {
     let conflict = run_saku(&["--color", "--no-color", "repos"], None);
     assert!(!conflict.status.success());

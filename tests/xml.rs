@@ -151,7 +151,9 @@ fn query_and_list_commands_emit_well_formed_xml() {
 
     let refresh = run_xml(&["-x", "refresh"]);
     assert!(refresh.contains("<refresh-report>"));
-    assert!(refresh.contains("<repo alias=\"repo-oss\" packages=\"8\" updated=\"0\"/>"));
+    assert!(refresh.contains(
+        "<repo alias=\"repo-oss\" packages=\"8\" updated-packages=\"0\" updated=\"0\"/>"
+    ));
 
     let clean = run_xml(&["-x", "clean"]);
     assert!(clean.contains("<clean freed-bytes=\"0\"/>"));
@@ -167,6 +169,28 @@ fn query_and_list_commands_emit_well_formed_xml() {
     assert_eq!(versioncmp.status.code(), Some(11));
     let versioncmp = parse_xml(&versioncmp);
     assert!(versioncmp.contains("result=\"newer\""));
+}
+
+#[test]
+fn refresh_reports_updated_package_count() {
+    let output = run_saku_env(&["refresh"], None, &[("SAKU_MOCK_REFRESH_UPDATED", "3")]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("8 packages (3 updated)"), "{stdout}");
+
+    let output = run_saku_env(
+        &["-x", "refresh"],
+        None,
+        &[("SAKU_MOCK_REFRESH_UPDATED", "3")],
+    );
+    assert!(output.status.success());
+    let xml = parse_xml(&output);
+    assert!(
+        xml.contains(
+            "<repo alias=\"repo-oss\" packages=\"8\" updated-packages=\"3\" updated=\"1\"/>"
+        ),
+        "{xml}"
+    );
 }
 
 #[test]

@@ -50,6 +50,10 @@ pub struct Printer {
     pub(super) download_rows: Vec<(String, ProgressBar)>,
     pub(super) inline_plan: Option<InlinePlanState>,
     pub(super) commit_started: Option<Instant>,
+    pub(super) commit_total: usize,
+    pub(super) commit_action_current: usize,
+    pub(super) commit_install_last: Option<(usize, String)>,
+    pub(super) commit_remove_last: Option<(usize, String)>,
     pub(super) refresh: Option<RefreshView>,
 }
 
@@ -90,6 +94,10 @@ impl Printer {
             download_rows: Vec::new(),
             inline_plan: None,
             commit_started: None,
+            commit_total: 0,
+            commit_action_current: 0,
+            commit_install_last: None,
+            commit_remove_last: None,
             refresh: None,
         }
     }

@@ -384,6 +384,7 @@ pub fn refresh_report(report: &RefreshReport) -> String {
         x.open("repo");
         x.attr("alias", &repo.alias);
         x.attr_number("packages", repo.packages);
+        x.attr_number("updated-packages", repo.updated_packages);
         x.attr_bool("updated", repo.updated);
         if let Some(error) = &repo.error {
             x.attr("error", error);
@@ -770,12 +771,14 @@ mod tests {
                 RepoRefresh {
                     alias: "repo-oss".into(),
                     packages: 8,
+                    updated_packages: 2,
                     updated: true,
                     error: None,
                 },
                 RepoRefresh {
                     alias: "repo-update".into(),
                     packages: 0,
+                    updated_packages: 0,
                     updated: false,
                     error: None,
                 },
@@ -794,7 +797,12 @@ mod tests {
         assert_eq!(xml.matches("id=\"raw-refresh\"").count(), 2);
         assert!(!xml.contains("Retrieving repository &apos;repo-update&apos;"));
         assert!(xml.contains("<refresh-report>"));
-        assert!(xml.contains("<repo alias=\"repo-update\" packages=\"0\" updated=\"0\"/>"));
+        assert!(xml.contains(
+            "<repo alias=\"repo-oss\" packages=\"8\" updated-packages=\"2\" updated=\"1\"/>"
+        ));
+        assert!(xml.contains(
+            "<repo alias=\"repo-update\" packages=\"0\" updated-packages=\"0\" updated=\"0\"/>"
+        ));
     }
 
     #[test]

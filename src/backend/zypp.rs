@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::backend::procfs;
-use crate::backend::refresh::{self, RepoImporter};
+use crate::backend::refresh::{self, RepoImporter, RepoLoad};
 use crate::backend::{
     AddRepoRequest, AddServiceRequest, Backend, CleanReport, CleanRequest, CommitReport,
     ConflictResolver, DownloadMode, Event, EventSink, KeyTrust, ModifyRepoRequest,
@@ -1334,10 +1334,12 @@ impl RepoImporter for ZyppImporter<'_> {
         Ok(())
     }
 
-    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<usize> {
+    fn load(&self, alias: &str, sink: &mut dyn EventSink) -> Result<RepoLoad> {
         #[derive(serde::Deserialize)]
         struct Loaded {
             packages: usize,
+            #[serde(default)]
+            updated_packages: usize,
         }
         let alias = cstring(alias)?;
         let mut error = ptr::null_mut();
@@ -1352,7 +1354,10 @@ impl RepoImporter for ZyppImporter<'_> {
             )
         };
         let loaded: Loaded = parse_output(output, error)?;
-        Ok(loaded.packages)
+        Ok(RepoLoad {
+            packages: loaded.packages,
+            updated_packages: loaded.updated_packages,
+        })
     }
 
     fn cache_builder(&self, alias: &str) -> Option<Command> {

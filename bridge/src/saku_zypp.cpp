@@ -3560,6 +3560,59 @@ char* saku_auto_refresh_sources(saku_ctx* ctx, const char* const* aliases,
     });
 }
 
+std::string refresh_solvable_key(const zypp::sat::Solvable& solv) {
+    std::string key;
+    key.reserve(64);
+    key += solv.ident().asString();
+    key += '\n';
+    key += solv.edition().asString();
+    key += '\n';
+    key += solv.arch().asString();
+    return key;
+}
+
+saku_detail::RefreshBaseline capture_refresh_baseline(zypp::RepoManager& manager,
+                                                     const zypp::RepoInfo& repo) {
+    saku_detail::RefreshBaseline baseline;
+    zypp::sat::Pool pool = zypp::sat::Pool::instance();
+    if (!manager.isCached(repo) || pool.reposFind(repo.alias())) {
+        return baseline;
+    }
+    try {
+        manager.loadFromCache(repo);
+        zypp::Repository old = pool.reposFind(repo.alias());
+        if (!old) {
+            return baseline;
+        }
+        for (const auto& solv : old.solvables()) {
+            if (solv) {
+                baseline.solvables.insert(refresh_solvable_key(solv));
+            }
+        }
+        baseline.had_cache = true;
+        old.eraseFromPool();
+    } catch (const zypp::Exception&) {
+        baseline = saku_detail::RefreshBaseline{};
+        try {
+            zypp::Repository loaded = pool.reposFind(repo.alias());
+            if (loaded) {
+                loaded.eraseFromPool();
+            }
+        } catch (...) {
+        }
+    }
+    return baseline;
+}
+
+std::string refresh_load_json(size_t packages, size_t updated_packages) {
+    Writer out;
+    out.begin_object();
+    out.number_field("packages", packages);
+    out.number_field("updated_packages", updated_packages);
+    out.end_object();
+    return out.take();
+}
+
 char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged, int force,
                             saku_key_cb key_callback, void* key_userdata,
                             char** error_out) {
@@ -3579,11 +3632,14 @@ char* saku_refresh_metadata(saku_ctx* ctx, const char* alias, const char* staged
                                     + std::string(alias != nullptr ? alias : ""));
         }
         const zypp::RepoInfo repo = targets.front().repo;
+        ctx->refresh_baselines.erase(repo.alias());
+        auto baseline = capture_refresh_baseline(manager, repo);
         if (staged == nullptr || !refresh_from_staging(*ctx, manager, repo, staged)) {
             manager.refreshMetadata(repo, force != 0
                                               ? zypp::RepoManager::RefreshForced
                                               : zypp::RepoManager::RefreshIfNeededIgnoreDelay);
         }
+        ctx->refresh_baselines.emplace(repo.alias(), std::move(baseline));
         ctx->plus_content_applied = false;
         timing(("metadata." + repo.alias()).c_str(), start);
         return std::string("{}");
@@ -3614,15 +3670,32 @@ char* saku_load_repo(saku_ctx* ctx, const char* alias, saku_key_cb key_callback,
                 || ctx->plus_content_enabled.count(repo.alias()) != 0;
         if (!active) {
             ctx->plus_content_applied = false;
-            return json_object_with_number("packages", static_cast<size_t>(0));
+            ctx->refresh_baselines.erase(repo.alias());
+            return refresh_load_json(0, 0);
         }
         manager.buildCache(repo, zypp::RepoManager::BuildIfNeeded);
         manager.loadFromCache(repo);
         ctx->plus_content_applied = false;
-        const size_t packages =
-            zypp::sat::Pool::instance().reposFind(repo.alias()).solvablesSize();
+        const zypp::Repository loaded =
+            zypp::sat::Pool::instance().reposFind(repo.alias());
+        const size_t packages = loaded.solvablesSize();
+        size_t updated_packages = packages;
+        const auto baseline = ctx->refresh_baselines.find(repo.alias());
+        if (baseline != ctx->refresh_baselines.end()) {
+            if (baseline->second.had_cache) {
+                updated_packages = 0;
+                for (const auto& solv : loaded.solvables()) {
+                    if (solv
+                        && baseline->second.solvables.count(refresh_solvable_key(solv))
+                            == 0) {
+                        ++updated_packages;
+                    }
+                }
+            }
+            ctx->refresh_baselines.erase(baseline);
+        }
         timing(("load." + repo.alias()).c_str(), start);
-        return json_object_with_number("packages", packages);
+        return refresh_load_json(packages, updated_packages);
     });
 }
 

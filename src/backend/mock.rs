@@ -383,10 +383,20 @@ impl MockBackend {
                 .count();
             let fail = std::env::var("SAKU_MOCK_REFRESH_FAIL")
                 .is_ok_and(|value| value == "1" || value == "*" || value == repo.alias);
+            let updated_packages = if fail {
+                0
+            } else {
+                std::env::var("SAKU_MOCK_REFRESH_UPDATED")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(packages)
+            };
             reports.push(RepoRefresh {
                 alias: repo.alias.clone(),
                 packages,
-                updated: false,
+                updated_packages,
+                updated: updated_packages > 0,
                 error: fail.then(|| format!("mock refresh failure: {}", repo.alias)),
             });
         }

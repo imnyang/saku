@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 struct Edition<'a> {
-    epoch: u64,
+    epoch: &'a [u8],
     version: &'a str,
     release: Option<&'a str>,
 }
@@ -11,9 +11,9 @@ struct Edition<'a> {
 fn parse(value: &str) -> Edition<'_> {
     let (epoch, rest) = match value.split_once(':') {
         Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
-            (epoch.parse().unwrap_or(0), rest)
+            (trim_zeros(epoch.as_bytes()), rest)
         }
-        _ => (0, value),
+        _ => (&b""[..], value),
     };
     let (version, release) = match rest.rsplit_once('-') {
         Some((version, release)) if !version.is_empty() && !release.is_empty() => {
@@ -35,7 +35,12 @@ fn parse(value: &str) -> Edition<'_> {
 pub fn compare(lhs: &str, rhs: &str, match_release: bool) -> Ordering {
     let lhs = parse(lhs);
     let rhs = parse(rhs);
-    match lhs.epoch.cmp(&rhs.epoch) {
+    match lhs
+        .epoch
+        .len()
+        .cmp(&rhs.epoch.len())
+        .then_with(|| lhs.epoch.cmp(rhs.epoch))
+    {
         Ordering::Equal => {}
         order => return order,
     }

@@ -101,7 +101,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 } else {
                     ctx.out.services(&services, uri, priority, show_details);
                     if !repos.is_empty() {
-                        println!();
+                        ctx.out.line("");
                         ctx.out.repos(&repos);
                     }
                 }
@@ -220,11 +220,20 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 true
             };
             let aliases: Vec<String> = if all || local || remote || medium_type.is_some() {
-                all_services
+                let candidates: Vec<String> = all_services
                     .iter()
                     .filter(|service| filter(service))
                     .map(|service| service.alias.clone())
-                    .collect()
+                    .collect();
+                if specs.is_empty() {
+                    candidates
+                } else {
+                    let selected = resolve_service_specs(&all_services, &specs)?;
+                    selected
+                        .into_iter()
+                        .filter(|alias| candidates.contains(alias))
+                        .collect()
+                }
             } else {
                 if specs.is_empty() {
                     return Err(Error::InvalidArgs("no service specified".into()));
@@ -307,6 +316,17 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     ctx.out.refresh(&report);
                     ctx.out.xml_message("info", "Services refreshed.");
                     ctx.out.line("Services refreshed.");
+                }
+                let failed = report
+                    .repos
+                    .iter()
+                    .filter(|repo| repo.error.is_some())
+                    .count();
+                if failed > 0 {
+                    return Err(Error::Zypp(format!(
+                        "{failed} of {} repositories could not be refreshed",
+                        report.repos.len()
+                    )));
                 }
             } else if ctx.out.json_mode() {
                 ctx.out.emit_json(&json!({ "refreshed": true }));

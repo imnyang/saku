@@ -74,6 +74,20 @@ jobs:
             -o "rpmbuild/SOURCES/saku-$version.tar.gz" HEAD
           rpmbuild -bb packaging/saku.spec --define "_topdir $PWD/rpmbuild"
           cp rpmbuild/RPMS/*/saku-*.rpm dist/release/
+      - name: Prepare OBS sources
+        if: matrix.distro == 'tumbleweed' && matrix.arch == 'x86_64'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/obs .cargo
+          cp "rpmbuild/SOURCES/saku-${version}.tar.gz" dist/obs/
+          cargo vendor --locked vendor > .cargo/config
+          tar -czf dist/obs/vendor.tar.gz .cargo Cargo.lock vendor
+      - uses: actions/upload-artifact@v7
+        if: matrix.distro == 'tumbleweed' && matrix.arch == 'x86_64'
+        with:
+          name: obs-sources
+          path: dist/obs/*
+          if-no-files-found: error
       - name: Create the archive
         if: matrix.tarball
         env:
@@ -224,6 +238,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: obs-sources
+          path: obs-sources
       - name: Sync package to openSUSE Build Service
         env:
           OBS_API: https://api.opensuse.org
@@ -261,17 +279,23 @@ jobs:
             exit 1
           fi
 
-          upload() {
-            local file="$1"
-            local target="$2"
-            local created sig auth signed_data
+          sign_auth() {
+            local created sig signed_data
             created=$(date +%s)
             signed_data="${RUNNER_TEMP:-/tmp}/obs_signed_data"
             printf '(created): %s' "${created}" > "${signed_data}"
             rm -f "${signed_data}.sig"
             ssh-keygen -Y sign -f "${key_file}" -n "${realm}" -q "${signed_data}"
             sig=$(sed '1d;$d' "${signed_data}.sig" | tr -d '\n')
-            auth="Signature keyId=\"${OBS_USER}\",algorithm=\"ssh\",headers=\"(created)\",created=${created},signature=\"${sig}\""
+            printf 'Signature keyId="%s",algorithm="ssh",headers="(created)",created=%s,signature="%s"' \
+              "${OBS_USER}" "${created}" "${sig}"
+          }
+
+          upload() {
+            local file="$1"
+            local target="$2"
+            local auth
+            auth=$(sign_auth)
             curl --fail-with-body -sS --retry 3 \
               -H "Content-Type: application/octet-stream" \
               -H "Authorization: ${auth}" -X PUT \
@@ -279,24 +303,26 @@ jobs:
               "${base}/${target}?comment=release%20${version}&force=1"
           }
 
-          cat > /tmp/_service <<EOF
-          <services>
-            <service name="download_url">
-              <param name="protocol">https</param>
-              <param name="host">github.com</param>
-              <param name="path">/imnyang/saku/archive/refs/tags/v${version}.tar.gz</param>
-              <param name="filename">saku-${version}.tar.gz</param>
-            </service>
-            <service name="cargo_vendor">
-              <param name="src">saku-${version}.tar.gz</param>
-              <param name="compression">gz</param>
-              <param name="update">false</param>
-              <param name="respect-lockfile">true</param>
-            </service>
-          </services>
-          EOF
+          delete_file() {
+            local target="$1"
+            local auth code
+            auth=$(sign_auth)
+            code=$(curl -sS --retry 3 -o /tmp/obs_delete_response -w '%{http_code}' \
+              -H "Authorization: ${auth}" -X DELETE \
+              "${base}/${target}?comment=release%20${version}&force=1")
+            case "${code}" in
+              200|201|204|404) ;;
+              *)
+                echo "error: DELETE ${target} failed with HTTP ${code}" >&2
+                cat /tmp/obs_delete_response >&2
+                return 1
+                ;;
+            esac
+          }
 
+          # OBS has no cargo_vendor service installed. Remove the old service
+          # definition and upload the CI-generated source and vendor tarballs.
+          delete_file _service
           upload packaging/saku.spec saku.spec
-          # Uploading _service last triggers the server-side source service
-          # run, which downloads the tag tarball and vendors the crates.
-          upload /tmp/_service _service
+          upload "obs-sources/saku-${version}.tar.gz" "saku-${version}.tar.gz"
+          upload obs-sources/vendor.tar.gz vendor.tar.gz

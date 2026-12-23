@@ -223,6 +223,17 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 if ctx.out.json_mode() {
                     ctx.out
                         .emit_json(&json!({ "removed": removed, "locales": remaining }));
+                } else if ctx.out.xml_mode() {
+                    if dry_run {
+                        ctx.out.xml_message("info", "Dry run: no changes made.");
+                    } else if removed.is_empty() {
+                        ctx.out.xml_message("info", "No locales removed.");
+                    } else {
+                        ctx.out.xml_message(
+                            "info",
+                            format!("Removed locale(s): {}", removed.join(", ")),
+                        );
+                    }
                 } else if !removed.is_empty() && !dry_run {
                     ctx.out
                         .line(format!("Removed locale(s): {}", removed.join(", ")));

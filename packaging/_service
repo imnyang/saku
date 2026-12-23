@@ -1,0 +1,8 @@
+<services>
+  <service name="cargo_vendor" mode="manual">
+    <param name="src">saku-*.tar.gz</param>
+    <param name="compression">gz</param>
+    <param name="update">false</param>
+    <param name="respect-lockfile">true</param>
+  </service>
+</services>

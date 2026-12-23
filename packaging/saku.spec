@@ -6,6 +6,12 @@ License:        GPL-3.0-or-later
 Group:          System/Packages
 URL:            https://github.com/imnyang/saku
 Source0:        %{name}-%{version}.tar.gz
+# OBS builds have no network access, so they use the vendored crates generated
+# by the cargo_vendor source service (see _service). Other builds (e.g. GitHub
+# Actions) fetch crates normally.
+%if 0%{?_project:1}
+Source1:        vendor.tar.gz
+%endif
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc-c++
@@ -19,10 +25,18 @@ It provides a modern CLI with grouped transaction plans, progress bars,
 JSON output, capability resolution, locks, and real libzypp transactions.
 
 %prep
+%if 0%{?_project:1}
+%autosetup -a1
+%else
 %setup -q
+%endif
 
 %build
+%if 0%{?_project:1}
+cargo build --release --locked --offline
+%else
 cargo build --release --locked
+%endif
 
 %install
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/saku" %{buildroot}%{_bindir}/saku

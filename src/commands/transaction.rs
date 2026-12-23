@@ -343,6 +343,44 @@ fn normalize_install_specs(specs: Vec<String>) -> Result<Vec<String>> {
         .collect()
 }
 
+fn base_plan(action: PlanActionGroup, specs: Vec<String>) -> PlanRequest {
+    PlanRequest {
+        action,
+        specs,
+        force: false,
+        kind: PackageKind::Package,
+        no_recommends: false,
+        clean_deps: false,
+        force_resolution: None,
+        from_repos: Vec::new(),
+        plan_only: false,
+        build_deps_only: false,
+        no_build_deps: false,
+        oldpackage: false,
+        replace_files: false,
+        allow_vendor_change: false,
+    }
+}
+
+fn apply_options(
+    ctx: &Ctx<'_>,
+    dry_run: bool,
+    download_only: bool,
+    download_mode: DownloadMode,
+    yes: bool,
+) -> ApplyOptions {
+    ApplyOptions {
+        dry_run,
+        download_only,
+        download_mode,
+        yes,
+        non_interactive: ctx.non_interactive,
+        no_refresh: ctx.no_refresh,
+        auto_agree_with_licenses: ctx.auto_agree_with_licenses,
+        auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
+    }
+}
+
 pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> {
     match command {
         Command::Install {
@@ -363,35 +401,22 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
         } => {
             let specs = normalize_install_specs(specs)?;
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Install,
-                    specs,
                     force,
                     kind,
                     no_recommends,
-                    clean_deps: false,
                     force_resolution: force_resolution.then_some(true),
                     from_repos,
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
                     oldpackage,
                     replace_files,
                     allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Install, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -412,35 +437,17 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             } else {
                 None
             };
+            let options = apply_options(ctx, dry_run, false, DownloadMode::Default, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Remove,
-                    specs,
-                    force: false,
                     kind,
-                    no_recommends: false,
                     clean_deps,
                     force_resolution,
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
+                    ..base_plan(PlanActionGroup::Remove, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only: false,
-                    download_mode: DownloadMode::Default,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -461,35 +468,22 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Install,
-                    specs,
                     force: true,
                     kind,
                     no_recommends,
-                    clean_deps: false,
                     force_resolution: force_resolution.then_some(true),
                     from_repos,
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
                     oldpackage,
                     replace_files,
                     allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Install, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -511,35 +505,22 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Update,
-                    specs,
                     force,
                     kind,
                     no_recommends,
-                    clean_deps: false,
                     force_resolution: force_resolution.then_some(true),
                     from_repos,
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
                     oldpackage,
                     replace_files,
                     allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Update, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -557,35 +538,21 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
             ..
         } => {
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Patch,
-                    specs: Vec::new(),
                     force,
                     kind: PackageKind::Patch,
                     no_recommends,
-                    clean_deps: false,
                     force_resolution: force_resolution.then_some(true),
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
                     oldpackage,
                     replace_files,
                     allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Patch, Vec::new())
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -605,35 +572,21 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             ..
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Dup,
-                    specs: Vec::new(),
                     force,
-                    kind: PackageKind::Package,
                     no_recommends,
-                    clean_deps: false,
                     force_resolution: force_resolution.then_some(true),
                     from_repos,
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
                     oldpackage,
                     replace_files,
                     allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Dup, Vec::new())
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -645,35 +598,15 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::Verify,
-                    specs: Vec::new(),
-                    force: false,
-                    kind: PackageKind::Package,
                     no_recommends,
-                    clean_deps: false,
-                    force_resolution: None,
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
+                    ..base_plan(PlanActionGroup::Verify, Vec::new())
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -688,35 +621,17 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::SourceInstall,
-                    specs,
-                    force: false,
-                    kind: PackageKind::Package,
                     no_recommends,
-                    clean_deps: false,
-                    force_resolution: None,
-                    from_repos: Vec::new(),
-                    plan_only: false,
                     build_deps_only,
                     no_build_deps,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
+                    ..base_plan(PlanActionGroup::SourceInstall, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -728,35 +643,15 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::InstallNewRecommends,
-                    specs: Vec::new(),
-                    force: false,
-                    kind: PackageKind::Package,
                     no_recommends,
-                    clean_deps: false,
-                    force_resolution: None,
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
+                    ..base_plan(PlanActionGroup::InstallNewRecommends, Vec::new())
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
@@ -770,69 +665,27 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             no_recommends,
             yes,
         } => {
+            let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
-                    action: PlanActionGroup::RemovePtf,
-                    specs,
-                    force: false,
                     kind,
                     no_recommends,
-                    clean_deps: false,
-                    force_resolution: None,
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
+                    ..base_plan(PlanActionGroup::RemovePtf, specs)
                 },
-                ApplyOptions {
-                    dry_run,
-                    download_only,
-                    download_mode,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                options,
             )?
             .exit_code());
         }
 
         Command::PurgeKernels { dry_run, yes } => {
+            let options = apply_options(ctx, dry_run, false, DownloadMode::Default, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
-                PlanRequest {
-                    action: PlanActionGroup::PurgeKernels,
-                    specs: Vec::new(),
-                    force: false,
-                    kind: PackageKind::Package,
-                    no_recommends: false,
-                    clean_deps: false,
-                    force_resolution: None,
-                    from_repos: Vec::new(),
-                    plan_only: false,
-                    build_deps_only: false,
-                    no_build_deps: false,
-                    oldpackage: false,
-                    replace_files: false,
-                    allow_vendor_change: false,
-                },
-                ApplyOptions {
-                    dry_run,
-                    download_only: false,
-                    download_mode: DownloadMode::Default,
-                    yes,
-                    non_interactive: ctx.non_interactive,
-                    no_refresh: ctx.no_refresh,
-                    auto_agree_with_licenses: ctx.auto_agree_with_licenses,
-                    auto_agree_with_product_licenses: ctx.auto_agree_with_product_licenses,
-                },
+                base_plan(PlanActionGroup::PurgeKernels, Vec::new()),
+                options,
             )?
             .exit_code());
         }
@@ -859,21 +712,12 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 specs
             };
             let request = PlanRequest {
-                action: PlanActionGroup::Install,
-                specs,
                 // Downloading an installed package should still fetch its rpm.
                 force: true,
                 kind,
                 no_recommends,
-                clean_deps: false,
-                force_resolution: None,
                 from_repos,
-                plan_only: false,
-                build_deps_only: false,
-                no_build_deps: false,
-                oldpackage: false,
-                replace_files: false,
-                allow_vendor_change: false,
+                ..base_plan(PlanActionGroup::Install, specs)
             };
             let allow_prompt = !ctx.out.json_mode()
                 && !ctx.out.xml_mode()

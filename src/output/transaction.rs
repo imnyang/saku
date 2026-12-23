@@ -32,7 +32,7 @@ pub(super) struct RefreshView {
 
 impl RefreshView {
     /// What is still being worked on, for the status line.
-    fn message(&self) -> String {
+    fn message(&self, dot: &str) -> String {
         const SHOWN: usize = 2;
         let mut names = self.pending.iter().take(SHOWN).cloned().collect::<Vec<_>>();
         if self.pending.len() > SHOWN {
@@ -43,7 +43,7 @@ impl RefreshView {
             && received < total
         {
             message.push_str(&format!(
-                " · {} / {}",
+                " {dot} {} / {}",
                 human_bytes(received),
                 human_bytes(total)
             ));
@@ -159,6 +159,18 @@ impl Printer {
         self.progress_position = 0;
     }
 
+    fn download_row_style(&self, with_bar: bool) -> ProgressStyle {
+        let template = match (with_bar, self.color) {
+            (true, true) => "{spinner:.green}   {msg} [{bar:20.green/blue}] {bytes}/{total_bytes}",
+            (true, false) => "{spinner}   {msg} [{bar:20}] {bytes}/{total_bytes}",
+            (false, true) => "{spinner:.green}   {msg}",
+            (false, false) => "{spinner}   {msg}",
+        };
+        ProgressStyle::with_template(template)
+            .expect("valid progress row template")
+            .progress_chars("=>-")
+    }
+
     fn add_download_row(&mut self, name: &str) {
         let Some(multi) = &self.download_multi else {
             return;
@@ -166,11 +178,11 @@ impl Printer {
         if self.progress_kind != Some(ProgressKind::Download) {
             return;
         }
+        if self.download_rows.iter().any(|(active, _)| active == name) {
+            return;
+        }
         let row = ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden());
-        row.set_style(
-            ProgressStyle::with_template("{spinner:.green}   {msg}")
-                .expect("valid progress row template"),
-        );
+        row.set_style(self.download_row_style(false));
         row.set_message(name.to_string());
         let row = multi.add(row);
         row.enable_steady_tick(Duration::from_millis(100));
@@ -261,13 +273,15 @@ impl Printer {
                 .unwrap_or(0),
             downloaded: None,
         };
-        if self.color {
+        if self.progress {
             let bar = ProgressBar::new(view.total as u64);
-            bar.set_style(
-                ProgressStyle::with_template("{spinner:.cyan} {pos}/{len} {wide_msg:.dim}")
-                    .expect("valid progress template"),
-            );
-            bar.set_message(view.message());
+            let template = if self.color {
+                "{spinner:.cyan} {pos}/{len} {wide_msg:.dim}"
+            } else {
+                "{spinner} {pos}/{len} {wide_msg}"
+            };
+            bar.set_style(ProgressStyle::with_template(template).expect("valid progress template"));
+            bar.set_message(view.message(self.dot()));
             bar.enable_steady_tick(Duration::from_millis(100));
             self.progress_bar = Some(bar);
             self.progress_kind = Some(ProgressKind::Refresh);
@@ -276,47 +290,70 @@ impl Printer {
     }
 
     fn refreshed(&mut self, repo: &RepoRefresh) {
-        let width = match &mut self.refresh {
+        let (width, total, pending_len) = match &mut self.refresh {
             Some(view) => {
                 view.pending.retain(|alias| *alias != repo.alias);
-                view.alias_width
+                (view.alias_width, view.total, view.pending.len())
             }
-            None => 0,
+            None => (0, 0, 0),
         };
         let alias = pad_to_width(&repo.alias, width);
+
         let packages = match repo.packages {
             1 => "1 package".to_string(),
             count => format!("{count} packages"),
         };
-        let packages = match repo.updated_packages {
-            1 => format!("{packages} (1 updated)"),
-            count => format!("{packages} ({count} updated)"),
+        let delta = match repo.updated_packages {
+            1 => "(1 updated)".to_string(),
+            count => format!("({count} updated)"),
         };
-        let line = match &repo.error {
-            Some(error) => format!(
-                "{} {alias}  {}\n    {}",
-                self.paint("31", "✗"),
-                self.paint("31", "failed"),
-                error.trim().replace('\n', "\n    ")
+
+        let marker_width =
+            display_cols(self.success_marker()).max(display_cols(self.failure_marker()));
+        let status_width = 10; // width of "up to date"
+        let (marker, status, detail, color) = match &repo.error {
+            Some(_) => (self.failure_marker(), "failed", String::new(), Some("31")),
+            None if repo.updated => (
+                self.success_marker(),
+                "updated",
+                format!("{packages} {}", self.green(&delta)),
+                Some("32"),
             ),
-            None if repo.updated => format!(
-                "{} {alias}  {}     {}",
-                self.paint("32", "✓"),
-                self.paint("32", "updated"),
-                self.dim(&packages)
-            ),
-            None => format!(
-                "{} {alias}  {}  {}",
-                self.dim("✓"),
-                self.dim("up to date"),
-                self.dim(&packages)
+            None => (
+                self.success_marker(),
+                "up to date",
+                self.dim(&format!("{packages} {delta}")),
+                None,
             ),
         };
+        let marker_padded = format!(
+            "{marker}{}",
+            " ".repeat(marker_width.saturating_sub(display_cols(marker)))
+        );
+        let marker = match color {
+            Some(code) => self.paint(code, &marker_padded),
+            None => self.dim(&marker_padded),
+        };
+        let status_padded = pad_to_width(status, status_width);
+        let status = match color {
+            Some(code) => self.paint(code, &status_padded),
+            None => self.dim(&status_padded),
+        };
+        let mut line = if repo.error.is_some() {
+            format!("{marker} {alias}  {status}")
+        } else {
+            format!("{marker} {alias}  {status}  {detail}")
+        };
+        if let Some(error) = &repo.error {
+            let indent = " ".repeat(marker_width + 1 + width + 2 + status_width + 2);
+            let error = error.trim().replace('\n', &format!("\n{indent}"));
+            line.push_str(&format!("\n{indent}{}", self.paint("31", &error)));
+        }
         match (&self.progress_bar, &self.refresh) {
             (Some(bar), Some(view)) => {
                 bar.suspend(|| println!("{line}"));
-                bar.set_position((view.total - view.pending.len()) as u64);
-                bar.set_message(view.message());
+                bar.set_position((total - pending_len) as u64);
+                bar.set_message(view.message(self.dot()));
             }
             _ => println!("{line}"),
         }
@@ -334,16 +371,19 @@ impl EventSink for Printer {
         }
 
         // A refresh shows its downloads in its own status line.
+        let dot = self.dot();
         if let (Some(bar), Some(view)) = (&self.progress_bar, &mut self.refresh) {
             match event {
                 Event::DownloadProgress {
                     received, total, ..
                 } => {
                     view.downloaded = Some((*received, *total));
-                    bar.set_message(view.message());
+                    bar.set_message(view.message(dot));
                     return;
                 }
-                Event::DownloadFileStarted { .. } | Event::DownloadFileFinished { .. } => return,
+                Event::DownloadFileStarted { .. }
+                | Event::DownloadFileFinished { .. }
+                | Event::DownloadFileProgress { .. } => return,
                 _ => {}
             }
         }
@@ -352,14 +392,40 @@ impl EventSink for Printer {
             Event::RefreshStarted { aliases } => self.refresh_started(aliases),
             Event::Refreshed(repo) => self.refreshed(repo),
             Event::DownloadFileStarted { name } => {
-                if !self.color {
+                if !self.progress {
                     return;
                 }
                 self.active_downloads.push(name.clone());
                 self.add_download_row(name);
             }
+            Event::DownloadFileProgress {
+                name,
+                received,
+                total,
+            } => {
+                if !self.progress {
+                    return;
+                }
+                let Some(index) = self
+                    .download_rows
+                    .iter()
+                    .rposition(|(active, _)| active == name)
+                else {
+                    return;
+                };
+                let row = &self.download_rows[index].1;
+                if *total > 0 {
+                    if row.length().is_none() {
+                        row.set_style(self.download_row_style(true));
+                    }
+                    row.set_length(*total);
+                    row.set_position((*received).min(*total));
+                } else {
+                    row.set_message(format!("{name} ({})", human_bytes(*received)));
+                }
+            }
             Event::DownloadFileFinished { name } => {
-                if self.color {
+                if self.progress {
                     if let Some(index) = self
                         .active_downloads
                         .iter()
@@ -377,7 +443,7 @@ impl EventSink for Printer {
             Event::DownloadProgress {
                 received, total, ..
             } => {
-                if !self.color || *total == 0 {
+                if !self.progress || *total == 0 {
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Download) {
@@ -385,13 +451,17 @@ impl EventSink for Printer {
                     let multi = MultiProgress::new();
                     let bar =
                         ProgressBar::with_draw_target(Some(*total), ProgressDrawTarget::hidden());
+                    let template = if self.color {
+                        "{spinner:.green} downloading [{bar:30.green/blue}] \
+                         {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})"
+                    } else {
+                        "{spinner} downloading [{bar:30}] \
+                         {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})"
+                    };
                     bar.set_style(
-                        ProgressStyle::with_template(
-                            "{spinner:.green} downloading [{bar:30.green/blue}] \
-                             {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
-                        )
-                        .expect("valid progress template")
-                        .progress_chars("=>-"),
+                        ProgressStyle::with_template(template)
+                            .expect("valid progress template")
+                            .progress_chars("=>-"),
                     );
                     let bar = multi.add(bar);
                     bar.enable_steady_tick(Duration::from_millis(100));
@@ -428,17 +498,20 @@ impl EventSink for Printer {
                     let detail = if name.is_empty() { "package" } else { name };
                     self.commit_action_line("Installing", detail, *current, *total, "36");
                 }
-                if !self.color {
+                if !self.progress {
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Install) {
                     let bar = ProgressBar::new((*total).max(1) as u64);
+                    let template = if self.color {
+                        "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} packages"
+                    } else {
+                        "{spinner} installing{msg} [{bar:30}] {pos}/{len} packages"
+                    };
                     bar.set_style(
-                        ProgressStyle::with_template(
-                            "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} packages",
-                        )
-                        .expect("valid progress template")
-                        .progress_chars("=>-"),
+                        ProgressStyle::with_template(template)
+                            .expect("valid progress template")
+                            .progress_chars("=>-"),
                     );
                     bar.enable_steady_tick(Duration::from_millis(100));
                     if !name.is_empty() {
@@ -480,17 +553,20 @@ impl EventSink for Printer {
                     let detail = if name.is_empty() { "package" } else { name };
                     self.commit_action_line("Removing", detail, *current, *total, "31");
                 }
-                if !self.color {
+                if !self.progress {
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Remove) {
                     let bar = ProgressBar::new((*total).max(1) as u64);
+                    let template = if self.color {
+                        "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} packages"
+                    } else {
+                        "{spinner} removing{msg} [{bar:30}] {pos}/{len} packages"
+                    };
                     bar.set_style(
-                        ProgressStyle::with_template(
-                            "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} packages",
-                        )
-                        .expect("valid progress template")
-                        .progress_chars("=>-"),
+                        ProgressStyle::with_template(template)
+                            .expect("valid progress template")
+                            .progress_chars("=>-"),
                     );
                     bar.enable_steady_tick(Duration::from_millis(100));
                     if !name.is_empty() {

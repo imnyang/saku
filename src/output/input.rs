@@ -18,11 +18,12 @@ pub(super) fn terminal_size() -> (usize, usize) {
     (width, height)
 }
 
-pub(super) struct PromptSession {
+/// Raw keyboard mode without mouse reporting.
+pub(super) struct RawMode {
     original: libc::termios,
 }
 
-impl PromptSession {
+impl RawMode {
     pub(super) fn enter() -> io::Result<Self> {
         let fd = libc::STDIN_FILENO;
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
@@ -38,11 +39,28 @@ impl PromptSession {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(Self { original })
+    }
+}
 
-        let session = Self { original };
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+pub(super) struct PromptSession {
+    _raw: RawMode,
+}
+
+impl PromptSession {
+    pub(super) fn enter() -> io::Result<Self> {
+        let raw = RawMode::enter()?;
         print!("\x1b[?1000h\x1b[?1006h");
         io::stdout().flush()?;
-        Ok(session)
+        Ok(Self { _raw: raw })
     }
 }
 
@@ -50,9 +68,6 @@ impl Drop for PromptSession {
     fn drop(&mut self) {
         print!("\x1b[?1006l\x1b[?1000l");
         let _ = io::stdout().flush();
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-        }
     }
 }
 
@@ -60,6 +75,8 @@ pub(super) enum InputEvent {
     Char(char),
     Enter,
     Backspace,
+    Up,
+    Down,
     Interrupt,
     CursorPosition { row: usize },
     MousePress { button: u8, y: usize },
@@ -278,14 +295,19 @@ fn parse_csi(bytes: &[u8]) -> ParseResult {
         return ParseResult::Event(event, used);
     }
 
-    if final_byte == b'R'
-        && let Ok(text) = std::str::from_utf8(sequence)
-        && let Some(row) = text
-            .split(';')
-            .next()
-            .and_then(|part| part.parse::<usize>().ok())
-    {
-        return ParseResult::Event(InputEvent::CursorPosition { row }, used);
+    match final_byte {
+        b'A' => return ParseResult::Event(InputEvent::Up, used),
+        b'B' => return ParseResult::Event(InputEvent::Down, used),
+        b'R' if let Ok(text) = std::str::from_utf8(sequence) => {
+            if let Some(row) = text
+                .split(';')
+                .next()
+                .and_then(|part| part.parse::<usize>().ok())
+            {
+                return ParseResult::Event(InputEvent::CursorPosition { row }, used);
+            }
+        }
+        _ => {}
     }
 
     ParseResult::Event(InputEvent::Other, used)
@@ -313,5 +335,14 @@ mod tests {
         };
         assert_eq!(row, 12);
         assert_eq!(used, b"\x1b[12;1R".len());
+
+        assert!(matches!(
+            parse_event(b"\x1b[A"),
+            ParseResult::Event(InputEvent::Up, 3)
+        ));
+        assert!(matches!(
+            parse_event(b"\x1b[B"),
+            ParseResult::Event(InputEvent::Down, 3)
+        ));
     }
 }

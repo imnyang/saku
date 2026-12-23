@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 
+use super::input::{InputEvent, InputReader, RawMode};
 use super::printer::Printer;
 use crate::backend::{
     KeyTrust, LicenseAgreement, LicensePackage, PackageKind, ResolverProblem, SigningKey,
@@ -71,6 +72,136 @@ impl Printer {
     }
 }
 
+struct MenuOption {
+    label: String,
+    shortcuts: Vec<char>,
+    details: Vec<String>,
+}
+
+fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        let pointer = if index == selected {
+            printer.pointer()
+        } else {
+            " "
+        };
+        let label = format!("{pointer} {}", option.label);
+        lines.push(if index == selected {
+            printer.bold_cyan(&label)
+        } else {
+            label
+        });
+        for detail in &option.details {
+            lines.push(format!("    {}", printer.dim(detail)));
+        }
+    }
+    let controls = if printer.unicode() {
+        format!(
+            "↑/↓ select {} Enter confirm {} q cancel",
+            printer.dot(),
+            printer.dot()
+        )
+    } else {
+        format!(
+            "Up/Down select {} Enter confirm {} q cancel",
+            printer.dot(),
+            printer.dot()
+        )
+    };
+    lines.push(format!("  {}", printer.dim(&controls)));
+    lines
+}
+
+fn menu_line_count(options: &[MenuOption]) -> usize {
+    options
+        .iter()
+        .map(|option| 1 + option.details.len())
+        .sum::<usize>()
+        + 1
+}
+
+fn run_menu(
+    printer: &Printer,
+    intro: &[String],
+    options: &[MenuOption],
+) -> io::Result<Option<usize>> {
+    if options.is_empty() {
+        return Ok(None);
+    }
+    let _raw = RawMode::enter()?;
+    let mut reader = InputReader::new();
+    let mut err = io::stderr();
+    for line in intro {
+        writeln!(err, "{line}")?;
+    }
+    let line_count = menu_line_count(options);
+    let mut selected = 0usize;
+    let mut lines = render_menu_options(printer, options, selected);
+    for line in &lines {
+        writeln!(err, "{line}")?;
+    }
+    err.flush()?;
+
+    loop {
+        match reader.next_event()? {
+            InputEvent::Up => {
+                selected = (selected + options.len().saturating_sub(1)) % options.len();
+            }
+            InputEvent::Down => {
+                selected = (selected + 1) % options.len();
+            }
+            InputEvent::Char(ch) => {
+                let lower = ch.to_ascii_lowercase();
+                if lower == 'q' {
+                    return Ok(None);
+                }
+                if let Some(index) = options
+                    .iter()
+                    .position(|option| option.shortcuts.contains(&lower))
+                {
+                    selected = index;
+                } else if let Some(digit) = lower.to_digit(10) {
+                    let index = digit as usize;
+                    if index > 0 && index <= options.len() {
+                        selected = index - 1;
+                    }
+                }
+            }
+            InputEvent::Enter => {
+                err.flush()?;
+                return Ok(Some(selected));
+            }
+            InputEvent::Interrupt => {
+                err.flush()?;
+                return Ok(None);
+            }
+            _ => continue,
+        }
+        write!(err, "\x1b[{line_count}A")?;
+        lines = render_menu_options(printer, options, selected);
+        for line in &lines {
+            write!(err, "\r\x1b[K{line}\n")?;
+        }
+        err.flush()?;
+    }
+}
+
+fn dependency_intro(printer: &Printer, problem: &ResolverProblem) -> Vec<String> {
+    let mut lines = vec![
+        printer.red("Dependency problem:"),
+        format!("  {}", printer.bold(&problem.description)),
+    ];
+    for line in problem
+        .details
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+    {
+        lines.push(format!("  {line}"));
+    }
+    lines
+}
+
 impl Printer {
     /// Interactive dependency-conflict prompt. Problems/solutions are printed
     /// to stderr so JSON stdout stays clean.
@@ -79,31 +210,24 @@ impl Printer {
         problem: &ResolverProblem,
         allowed: bool,
     ) -> Result<Option<usize>> {
-        eprintln!("Dependency problem:");
-        eprintln!("  {}", problem.description);
-        for line in problem
-            .details
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-        {
-            eprintln!("  {line}");
-        }
-        if !problem.solutions.is_empty() {
-            eprintln!("Solutions:");
-            for (index, solution) in problem.solutions.iter().enumerate() {
-                eprintln!("  {}) {}", index + 1, solution.description);
-                for line in solution
-                    .details
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                {
-                    eprintln!("     {line}");
-                }
-            }
-            eprintln!("  c) cancel");
-        }
-
         if !allowed || problem.solutions.is_empty() {
+            for line in dependency_intro(self, problem) {
+                eprintln!("{line}");
+            }
+            if !problem.solutions.is_empty() {
+                eprintln!("{}", self.bold("Solutions:"));
+                for (index, solution) in problem.solutions.iter().enumerate() {
+                    eprintln!("  {}) {}", index + 1, solution.description);
+                    for line in solution
+                        .details
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                    {
+                        eprintln!("     {line}");
+                    }
+                }
+                eprintln!("  c) cancel");
+            }
             eprintln!(
                 "Dependency resolution aborted. Use --force-resolution, adjust locks, \
                  or run interactively to choose a solution."
@@ -111,6 +235,42 @@ impl Printer {
             return Ok(None);
         }
 
+        let intro = dependency_intro(self, problem);
+        if io::stdin().is_terminal() {
+            for line in &intro {
+                eprintln!("{line}");
+            }
+            eprintln!("{}", self.bold("Solutions:"));
+            let mut options: Vec<MenuOption> = problem
+                .solutions
+                .iter()
+                .enumerate()
+                .map(|(index, solution)| MenuOption {
+                    label: format!("{}) {}", index + 1, solution.description),
+                    shortcuts: char::from_digit(index as u32 + 1, 10).into_iter().collect(),
+                    details: solution
+                        .details
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                })
+                .collect();
+            options.push(MenuOption {
+                label: "c) cancel".to_string(),
+                shortcuts: vec!['c'],
+                details: Vec::new(),
+            });
+            let cancel_index = options.len() - 1;
+            self.prompt_marker(PROMPT_DEP_RESOLVE, true);
+            let choice = run_menu(self, &[], &options)?;
+            return Ok(choice.filter(|index| *index != cancel_index));
+        }
+
+        for line in &intro {
+            eprintln!("{line}");
+        }
+        eprintln!("{}", self.bold("Solutions:"));
         self.prompt_marker(PROMPT_DEP_RESOLVE, true);
         loop {
             eprint!("Choose solution [1-{} / c]: ", problem.solutions.len());
@@ -250,64 +410,91 @@ impl Printer {
             return KeyTrust::Reject;
         }
 
-        let mut text = String::new();
-        text.push_str("New repository or package signing key received:\n\n");
-        if let Some(repo) = &key.repo {
-            text.push_str(&format!("  Repository:      {}\n", repo.label()));
-        }
-        if !key.fingerprint.is_empty() {
-            text.push_str(&format!(
-                "  Key Fingerprint: {}\n",
-                group_fingerprint(&key.fingerprint)
-            ));
-        }
-        if !key.name.is_empty() {
-            text.push_str(&format!("  Key Name:        {}\n", key.name));
-        }
-        if !key.algorithm.is_empty() {
-            text.push_str(&format!("  Key Algorithm:   {}\n", key.algorithm));
-        }
-        if !key.created.is_empty() {
-            text.push_str(&format!("  Key Created:     {}\n", key.created));
-        }
-        if !key.expires.is_empty() {
-            text.push_str(&format!("  Key Expires:     {}\n", key.expires));
-        }
-        if !key.rpm_name.is_empty() {
-            text.push_str(&format!("  Rpm Name:        {}\n", key.rpm_name));
-        }
-        text.push_str("\nA GPG key is identified by its fingerprint, not its name. ");
-        text.push_str("Only trust keys you can verify with the repository provider.\n\n");
-
-        let prompt = if allow_temporary {
-            "Do you want to reject the key, trust temporarily, or trust always? [r/t/a] "
-        } else {
-            "Do you want to reject the key, or trust always? [r/a] "
-        };
-
         self.prompt_marker(PROMPT_GPG_KEY_TRUST, true);
-        let ask = || -> KeyTrust {
-            let mut err = io::stderr();
-            let _ = write!(err, "{text}");
-            loop {
-                let _ = write!(err, "{prompt}");
-                let _ = err.flush();
-
-                let mut line = String::new();
-                match io::stdin().read_line(&mut line) {
-                    Ok(0) | Err(_) => return KeyTrust::Reject,
-                    Ok(_) => {}
-                }
-                if let Some(choice) = parse_key_choice(&line, allow_temporary) {
-                    return choice;
-                }
-                let _ = writeln!(err, "Invalid choice.");
+        let ask = || -> Result<KeyTrust> {
+            let mut intro = vec![
+                self.bold("New repository or package signing key received:"),
+                String::new(),
+            ];
+            if let Some(repo) = &key.repo {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Repository:     "),
+                    repo.label()
+                ));
             }
+            if !key.fingerprint.is_empty() {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Key Fingerprint:"),
+                    self.bold(&group_fingerprint(&key.fingerprint))
+                ));
+            }
+            if !key.name.is_empty() {
+                intro.push(format!("  {} {}", self.dim("Key Name:       "), key.name));
+            }
+            if !key.algorithm.is_empty() {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Key Algorithm:  "),
+                    key.algorithm
+                ));
+            }
+            if !key.created.is_empty() {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Key Created:    "),
+                    key.created
+                ));
+            }
+            if !key.expires.is_empty() {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Key Expires:    "),
+                    key.expires
+                ));
+            }
+            if !key.rpm_name.is_empty() {
+                intro.push(format!(
+                    "  {} {}",
+                    self.dim("Rpm Name:       "),
+                    key.rpm_name
+                ));
+            }
+            intro.push(String::new());
+            intro.push(self.yellow(
+                "A GPG key is identified by its fingerprint, not its name. \
+                 Only trust keys you can verify with the repository provider.",
+            ));
+            intro.push(String::new());
+
+            let mut options = vec![MenuOption {
+                label: "r) Reject - do not trust this key".to_string(),
+                shortcuts: vec!['r', 'n'],
+                details: Vec::new(),
+            }];
+            let mut choices = vec![KeyTrust::Reject];
+            if allow_temporary {
+                options.push(MenuOption {
+                    label: "t) Trust temporarily - accept for this session".to_string(),
+                    shortcuts: vec!['t'],
+                    details: Vec::new(),
+                });
+                choices.push(KeyTrust::Temporarily);
+            }
+            options.push(MenuOption {
+                label: "a) Always trust - import and trust this key".to_string(),
+                shortcuts: vec!['a', 'y', 'i'],
+                details: Vec::new(),
+            });
+            choices.push(KeyTrust::Always);
+            let selected = run_menu(self, &intro, &options)?.unwrap_or(0);
+            Ok(choices.get(selected).copied().unwrap_or(KeyTrust::Reject))
         };
 
         match &self.progress_bar {
-            Some(bar) => bar.suspend(ask),
-            None => ask(),
+            Some(bar) => bar.suspend(|| ask().unwrap_or(KeyTrust::Reject)),
+            None => ask().unwrap_or(KeyTrust::Reject),
         }
     }
 
@@ -326,7 +513,8 @@ impl Printer {
             ));
         }
 
-        print!("{prompt}");
+        let styled = self.styled_confirm_prompt(prompt);
+        print!("{styled}");
         io::stdout().flush()?;
 
         let mut line = String::new();
@@ -335,6 +523,18 @@ impl Printer {
             line.trim().to_ascii_lowercase().as_str(),
             "y" | "yes"
         ))
+    }
+
+    fn styled_confirm_prompt(&self, prompt: &str) -> String {
+        if !self.color {
+            return prompt.to_string();
+        }
+        if let Some(index) = prompt.rfind('[') {
+            let (question, choices) = prompt.split_at(index);
+            format!("{}{}", self.bold(question), self.bold_cyan(choices))
+        } else {
+            self.bold(prompt)
+        }
     }
 }
 
@@ -348,6 +548,7 @@ fn license_auto_agreed(
             && (package.product || package.kind == PackageKind::Product))
 }
 
+#[cfg(test)]
 fn parse_key_choice(input: &str, allow_temporary: bool) -> Option<KeyTrust> {
     match input.trim().to_ascii_lowercase().as_str() {
         "r" | "reject" | "n" | "no" => Some(KeyTrust::Reject),

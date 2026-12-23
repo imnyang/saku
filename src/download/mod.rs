@@ -152,7 +152,15 @@ pub struct Job {
 pub enum Progress {
     /// More bytes are expected than known so far.
     Expect(u64),
-    Started(String),
+    Started {
+        name: String,
+        total: Option<u64>,
+    },
+    /// Bytes received so far by one file.
+    FileProgress {
+        name: String,
+        received: u64,
+    },
     Received(u64),
     /// Bytes of a failed attempt that will be transferred again.
     Discarded(u64),
@@ -462,7 +470,10 @@ impl Fetcher {
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<(), FetchError> {
         let _permit = self.connections.acquire().await.expect("never closed");
-        progress(Progress::Started(job.name.clone()));
+        progress(Progress::Started {
+            name: job.name.clone(),
+            total: job.size,
+        });
         let mut remaining = job.urls.clone();
         let mut retry = Vec::new();
         let mut retried = Vec::new();
@@ -582,6 +593,10 @@ impl Fetcher {
                             *received += chunk.len() as u64;
                             *counted += chunk.len() as u64;
                             progress(Progress::Received(chunk.len() as u64));
+                            progress(Progress::FileProgress {
+                                name: job.name.clone(),
+                                received: *received,
+                            });
                             if job
                                 .size
                                 .is_some_and(|size| written + chunk.len() as u64 > size)
@@ -783,14 +798,26 @@ pub struct Meter {
     received: u64,
     total: u64,
     shown: Option<Instant>,
+    files: HashMap<String, (u64, Option<u64>)>,
 }
 
 impl Meter {
     pub fn update(&mut self, progress: Progress, sink: &mut dyn EventSink) {
         match progress {
             Progress::Expect(bytes) => self.total += bytes,
-            Progress::Started(name) => sink.emit(&Event::DownloadFileStarted { name }),
-            Progress::Finished(name) => sink.emit(&Event::DownloadFileFinished { name }),
+            Progress::Started { name, total } => {
+                self.files.insert(name.clone(), (0, total));
+                sink.emit(&Event::DownloadFileStarted { name });
+            }
+            Progress::FileProgress { name, received } => {
+                if let Some((progress, _)) = self.files.get_mut(&name) {
+                    *progress = received;
+                }
+            }
+            Progress::Finished(name) => {
+                self.files.remove(&name);
+                sink.emit(&Event::DownloadFileFinished { name });
+            }
             Progress::Received(bytes) => self.received += bytes,
             Progress::Discarded(bytes) => self.received = self.received.saturating_sub(bytes),
         }
@@ -811,6 +838,16 @@ impl Meter {
                 received: self.received,
                 total: self.total,
             });
+        }
+        for (name, (received, total)) in &self.files {
+            let total = total.unwrap_or(0);
+            if *received > 0 || total > 0 {
+                sink.emit(&Event::DownloadFileProgress {
+                    name: name.clone(),
+                    received: *received,
+                    total,
+                });
+            }
         }
     }
 }

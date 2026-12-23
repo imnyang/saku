@@ -910,6 +910,12 @@ pub enum Event {
     DownloadFileFinished {
         name: String,
     },
+    /// Bytes received so far for one package download (`total` is 0 if unknown).
+    DownloadFileProgress {
+        name: String,
+        received: u64,
+        total: u64,
+    },
     DownloadProgress {
         percent: u8,
         received: u64,

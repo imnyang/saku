@@ -112,18 +112,19 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 file_list,
             };
             let empty;
+            let highlight = Some((query.as_str(), case_sensitive));
             if !not_installed_only
                 && let Some(raw) = ctx.backend.search_json(&query, kind, &options)?
             {
                 empty = json_packages_is_empty(&raw);
-                ctx.out.packages_json(&raw)?;
+                ctx.out.packages_json_with_highlight(&raw, highlight)?;
             } else {
                 let mut packages = ctx.backend.search(&query, kind, &options)?;
                 if not_installed_only {
                     packages.retain(|package| !package.is_installed());
                 }
                 empty = packages.is_empty();
-                ctx.out.packages(&packages);
+                ctx.out.packages_with_highlight(&packages, highlight);
             }
             if empty && !ctx.backend.ignore_unknown() {
                 return Ok(ExitCode::from(104));

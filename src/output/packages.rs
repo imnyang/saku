@@ -1,11 +1,10 @@
 use std::borrow::Cow;
-use std::io::{self, BufWriter, Write};
 
 use serde::{Deserialize, Serialize};
 
 use super::helpers::yes_no;
 use super::printer::Printer;
-use super::table::{display_cols, write_table_row, write_table_rule};
+use super::table::{Align, Cell};
 use crate::backend::{Package, PackageKind, Patch, Repo};
 use crate::error::Result;
 use crate::xmlout;
@@ -127,6 +126,10 @@ impl Printer {
     }
 
     pub fn packages(&self, packages: &[Package]) {
+        self.packages_with_highlight(packages, None);
+    }
+
+    pub fn packages_with_highlight(&self, packages: &[Package], highlight: Option<(&str, bool)>) {
         if self.xml {
             self.push_xml(xmlout::search_result(packages));
             return;
@@ -150,7 +153,7 @@ impl Printer {
                 summary: &package.summary,
             })
             .collect();
-        self.print_package_rows(&rows);
+        self.print_package_rows(&rows, highlight);
     }
 
     pub fn packages_for_kind(&self, packages: &[Package], kind: PackageKind) {
@@ -164,6 +167,24 @@ impl Printer {
             return;
         }
         self.packages(packages);
+    }
+
+    pub fn packages_for_kind_with_highlight(
+        &self,
+        packages: &[Package],
+        kind: PackageKind,
+        highlight: Option<(&str, bool)>,
+    ) {
+        if self.xml {
+            self.push_xml(match kind {
+                PackageKind::Pattern => xmlout::patterns(packages),
+                PackageKind::Product => xmlout::products(packages),
+                PackageKind::Patch => xmlout::search_result(packages),
+                PackageKind::Package => xmlout::search_result(packages),
+            });
+            return;
+        }
+        self.packages_with_highlight(packages, highlight);
     }
 
     pub fn list_updates(&self, packages: &[Package]) {
@@ -250,20 +271,29 @@ impl Printer {
             "Available Version",
             "Arch",
         ];
-        let rows: Vec<Vec<String>> = packages
+        let header_cells: Vec<Cell> = headers
             .iter()
-            .map(|package| {
-                vec![
-                    if package.installed { "v" } else { " " }.to_string(),
-                    package.repo.to_string(),
-                    package.name.to_string(),
-                    package.current.to_string(),
-                    package.available.to_string(),
-                    package.arch.to_string(),
-                ]
-            })
+            .map(|header| Cell::styled(*header, self.bold(header)))
             .collect();
-        self.print_table(&headers, &rows);
+        let mut rows = Vec::with_capacity(packages.len());
+        for package in packages {
+            let status_plain = if package.installed { "v" } else { " " };
+            let status_styled = if package.installed {
+                self.yellow(status_plain)
+            } else {
+                status_plain.to_string()
+            };
+            rows.push(vec![
+                Cell::styled(status_plain, status_styled),
+                Cell::styled(package.repo, self.dim(package.repo)),
+                Cell::new(package.name),
+                Cell::styled(package.current, self.dim(package.current)),
+                Cell::styled(package.available, self.green(package.available)),
+                Cell::new(package.arch),
+            ]);
+        }
+        let aligns = vec![Align::Left; headers.len()];
+        self.print_cells(&header_cells, &rows, &aligns);
     }
 
     /// Print a package list from the backend's JSON response without
@@ -272,7 +302,24 @@ impl Printer {
         self.packages_json_for_kind(raw, PackageKind::Package)
     }
 
+    pub fn packages_json_with_highlight(
+        &self,
+        raw: &str,
+        highlight: Option<(&str, bool)>,
+    ) -> Result<()> {
+        self.packages_json_for_kind_with_highlight(raw, PackageKind::Package, highlight)
+    }
+
     pub fn packages_json_for_kind(&self, raw: &str, kind: PackageKind) -> Result<()> {
+        self.packages_json_for_kind_with_highlight(raw, kind, None)
+    }
+
+    pub fn packages_json_for_kind_with_highlight(
+        &self,
+        raw: &str,
+        kind: PackageKind,
+        highlight: Option<(&str, bool)>,
+    ) -> Result<()> {
         if self.json {
             return self.emit_raw_json(raw);
         }
@@ -302,11 +349,11 @@ impl Printer {
                 summary: package.summary.as_ref(),
             })
             .collect();
-        self.print_package_rows(&rows);
+        self.print_package_rows(&rows, highlight);
         Ok(())
     }
 
-    fn print_package_rows(&self, packages: &[PackageRow<'_>]) {
+    fn print_package_rows(&self, packages: &[PackageRow<'_>], highlight: Option<(&str, bool)>) {
         if self.quiet {
             return;
         }
@@ -326,32 +373,92 @@ impl Printer {
         }
 
         let headers = ["S", "Name", "Version", "Arch", "Repo", "Summary"];
-        let mut widths: [usize; 6] = [1, 4, 7, 4, 4, 7];
+        let header_cells: Vec<Cell> = headers
+            .iter()
+            .map(|header| Cell::styled(*header, self.bold(header)))
+            .collect();
+        let mut rows = Vec::with_capacity(packages.len());
         for package in packages {
-            widths[1] = widths[1].max(display_cols(package.name));
-            widths[2] = widths[2].max(display_cols(package.version));
-            widths[3] = widths[3].max(display_cols(package.arch));
-            widths[4] = widths[4].max(display_cols(package.repo));
-            widths[5] = widths[5].max(display_cols(package.summary));
+            let status_plain = if package.installed { "i" } else { " " };
+            let status_styled = if package.installed {
+                self.green(status_plain)
+            } else {
+                status_plain.to_string()
+            };
+            let name = self.highlight_cell(package.name, highlight, Some("1"));
+            let repo = self.dim(package.repo);
+            let summary = self.highlight_cell(package.summary, highlight, None);
+            rows.push(vec![
+                Cell::styled(status_plain, status_styled),
+                Cell::styled(package.name, name),
+                Cell::new(package.version),
+                Cell::new(package.arch),
+                Cell::styled(package.repo, repo),
+                Cell::styled(package.summary, summary),
+            ]);
         }
+        let aligns = vec![Align::Left; headers.len()];
+        self.print_cells(&header_cells, &rows, &aligns);
+    }
 
-        let stdout = io::stdout();
-        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
-        let _ = write_table_row(&mut out, &headers, &widths, self.table_style);
-        let _ = write_table_rule(&mut out, &widths, self.table_style);
-        for package in packages {
-            let status = if package.installed { "i" } else { " " };
-            let cells: [&str; 6] = [
-                status,
-                package.name,
-                package.version,
-                package.arch,
-                package.repo,
-                package.summary,
-            ];
-            let _ = write_table_row(&mut out, &cells, &widths, self.table_style);
+    fn highlight_cell(
+        &self,
+        text: &str,
+        highlight: Option<(&str, bool)>,
+        base: Option<&str>,
+    ) -> String {
+        let Some((query, case_sensitive)) = highlight.filter(|(query, _)| !query.is_empty()) else {
+            return base
+                .map(|code| self.paint(code, text))
+                .unwrap_or_else(|| text.to_string());
+        };
+        if !self.color {
+            return text.to_string();
         }
-        let _ = out.flush();
+        let (haystack, needle) = if case_sensitive {
+            (text.to_string(), query.to_string())
+        } else {
+            (text.to_lowercase(), query.to_lowercase())
+        };
+        if haystack.len() != text.len() || needle.is_empty() {
+            return base
+                .map(|code| self.paint(code, text))
+                .unwrap_or_else(|| text.to_string());
+        }
+        let mut out = String::new();
+        let mut last = 0usize;
+        for (index, matched) in haystack.match_indices(&needle) {
+            if index < last {
+                continue;
+            }
+            if !text.is_char_boundary(index) || !text.is_char_boundary(index + matched.len()) {
+                return base
+                    .map(|code| self.paint(code, text))
+                    .unwrap_or_else(|| text.to_string());
+            }
+            if index > last {
+                let segment = &text[last..index];
+                out.push_str(&match base {
+                    Some(code) => self.paint(code, segment),
+                    None => segment.to_string(),
+                });
+            }
+            out.push_str(&self.bold_cyan(&text[index..index + matched.len()]));
+            last = index + matched.len();
+        }
+        if last == 0 {
+            return base
+                .map(|code| self.paint(code, text))
+                .unwrap_or_else(|| text.to_string());
+        }
+        if last < text.len() {
+            let segment = &text[last..];
+            out.push_str(&match base {
+                Some(code) => self.paint(code, segment),
+                None => segment.to_string(),
+            });
+        }
+        out
     }
 
     pub fn patches(&self, patches: &[Patch]) {
@@ -512,5 +619,41 @@ impl Printer {
             println!("Summary:     {}", package.summary);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::OutputOptions;
+
+    fn colored_printer() -> Printer {
+        Printer::with_options(
+            false,
+            0,
+            false,
+            OutputOptions {
+                color: Some(true),
+                ..OutputOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn highlights_search_matches_case_insensitively() {
+        let printer = colored_printer();
+        let highlighted = printer.highlight_cell("Vim IMproved", Some(("vim", false)), None);
+        assert!(
+            highlighted.contains("\x1b[1;36mVim\x1b[0m"),
+            "{highlighted:?}"
+        );
+        let highlighted = printer.highlight_cell("Vim IMproved", Some(("IMPROVED", true)), None);
+        assert!(highlighted.contains("IMproved"), "{highlighted:?}");
+        assert!(!highlighted.contains("\x1b[1;36m"), "{highlighted:?}");
+
+        let plain = printer.highlight_cell("htop", Some(("vim", false)), None);
+        assert_eq!(plain, "htop");
+        let bold = printer.highlight_cell("htop", None, Some("1"));
+        assert_eq!(bold, "\x1b[1mhtop\x1b[0m");
     }
 }

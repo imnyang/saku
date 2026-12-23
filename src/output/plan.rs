@@ -20,6 +20,7 @@ struct PlanGroup<'a> {
 
 pub(super) struct InlinePlanState {
     show_all: Vec<bool>,
+    selected: Option<usize>,
 }
 
 struct PlanLine {
@@ -57,9 +58,19 @@ impl PlanLine {
 }
 
 struct ClickTarget {
-    line_index: usize,
     group: usize,
-    row_start: usize,
+}
+
+fn move_selection(selected: &mut Option<usize>, toggleable: &[usize], delta: isize) {
+    if toggleable.is_empty() {
+        return;
+    }
+    let current = selected
+        .and_then(|group| toggleable.iter().position(|&item| item == group))
+        .unwrap_or(0) as isize;
+    let length = toggleable.len() as isize;
+    let next = (current + delta).rem_euclid(length) as usize;
+    *selected = Some(toggleable[next]);
 }
 
 fn click_target_at(
@@ -78,11 +89,7 @@ fn click_target_at(
             if (start..=end).contains(&click_y)
                 && let Some(group) = lines[index].click_group
             {
-                return Some(ClickTarget {
-                    line_index: index,
-                    group,
-                    row_start: start,
-                });
+                return Some(ClickTarget { group });
             }
         }
         rows_below = total;
@@ -156,11 +163,15 @@ impl Printer {
         let has_hidden_actions = groups.iter().any(|group| group.actions.len() > group.limit);
 
         if interactive && self.terminal && has_hidden_actions {
-            let group_count = self.inline_groups(plan).len();
+            let groups = self.inline_groups(plan);
+            let selected = groups
+                .iter()
+                .position(|group| group.actions.len() > group.limit);
             let state = InlinePlanState {
-                show_all: vec![false; group_count],
+                show_all: vec![false; groups.len()],
+                selected,
             };
-            let lines = self.inline_plan_lines(plan, &summary, &state.show_all);
+            let lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
             for line in &lines {
                 println!("{}", line.styled);
             }
@@ -186,8 +197,9 @@ impl Printer {
             println!(
                 "{}",
                 self.dim(&format!(
-                    "Download {} · Disk {}",
+                    "Download {} {} Disk {}",
                     human_bytes(plan.download_bytes),
+                    self.dot(),
                     human_signed_bytes(plan.install_bytes)
                 ))
             );
@@ -325,6 +337,7 @@ impl Printer {
         plan: &TransactionPlan,
         summary: &str,
         show_all: &[bool],
+        selected: Option<usize>,
     ) -> Vec<PlanLine> {
         let mut lines = Vec::new();
         let header_plain = format!("Transaction plan: {summary}");
@@ -334,16 +347,36 @@ impl Printer {
         ));
         lines.push(PlanLine::blank());
 
-        for (group_index, group) in self.inline_groups(plan).iter().enumerate() {
-            let group_header = format!("{} ({})", group.title, group.actions.len());
-            lines.push(PlanLine::plain(
-                format!(
-                    "{} {}",
-                    self.bold(group.title),
-                    self.dim(&format!("({})", group.actions.len()))
-                ),
-                group_header,
-            ));
+        let groups = self.inline_groups(plan);
+        let has_toggleable = groups.iter().any(|group| group.actions.len() > group.limit);
+        for (group_index, group) in groups.iter().enumerate() {
+            let toggleable = group.actions.len() > group.limit;
+            let is_selected = toggleable && selected == Some(group_index);
+            let plain_prefix = if is_selected {
+                format!("{} ", self.pointer())
+            } else {
+                "  ".to_string()
+            };
+            let styled_prefix = if is_selected {
+                format!("{} ", self.bold_cyan(self.pointer()))
+            } else {
+                "  ".to_string()
+            };
+            let group_header = format!("{plain_prefix}{} ({})", group.title, group.actions.len());
+            let styled_header = format!(
+                "{styled_prefix}{} {}",
+                if is_selected {
+                    self.bold_cyan(group.title)
+                } else {
+                    self.bold(group.title)
+                },
+                self.dim(&format!("({})", group.actions.len()))
+            );
+            lines.push(if toggleable {
+                PlanLine::clickable(styled_header, group_header, group_index)
+            } else {
+                PlanLine::plain(styled_header, group_header)
+            });
 
             let expanded = show_all.get(group_index).copied().unwrap_or(false);
             let shown = if expanded {
@@ -365,7 +398,8 @@ impl Printer {
             }
             if shown < group.actions.len() {
                 let plain = format!(
-                    "  … and {} more (click to expand)",
+                    "  {} and {} more (click to expand)",
+                    self.ellipsis(),
                     group.actions.len() - shown
                 );
                 let styled = self.paint_styled(self.color, "36", &plain);
@@ -376,8 +410,9 @@ impl Printer {
 
         if plan.download_bytes > 0 || plan.install_bytes != 0 {
             let plain = format!(
-                "Download {} · Disk {}",
+                "Download {} {} Disk {}",
                 human_bytes(plan.download_bytes),
+                self.dot(),
                 human_signed_bytes(plan.install_bytes)
             );
             lines.push(PlanLine::plain(self.dim(&plain), plain));
@@ -386,7 +421,44 @@ impl Printer {
             let plain = format!("warning: {warning}");
             lines.push(PlanLine::plain(plain.clone(), plain));
         }
+        if has_toggleable {
+            let arrows = if self.unicode() { "↑/↓" } else { "Up/Down" };
+            let plain = format!(
+                "{} Click or {arrows} + Space toggles groups {} a toggles all {} q cancels {} y/N confirms",
+                self.pointer(),
+                self.dot(),
+                self.dot(),
+                self.dot()
+            );
+            lines.push(PlanLine::plain(self.dim(&plain), plain));
+        }
         lines
+    }
+
+    fn redraw_inline_lines(lines: &[PlanLine]) -> Result<()> {
+        let (width, _) = terminal_size();
+        let rows: usize = lines.iter().map(|line| line.rows(width)).sum();
+        let mut out = String::new();
+        if rows > 0 {
+            out.push_str(&format!("\x1b[{rows}A"));
+        }
+        out.push_str("\r\x1b[J");
+        for line in lines {
+            out.push_str(&line.styled);
+            out.push('\n');
+        }
+        print!("{out}");
+        io::stdout().flush()?;
+        Ok(())
+    }
+
+    fn toggleable_groups(&self, plan: &TransactionPlan) -> Vec<usize> {
+        self.inline_groups(plan)
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.actions.len() > group.limit)
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn confirm_inline(
@@ -401,7 +473,8 @@ impl Printer {
         };
         let mut reader = InputReader::new();
         let summary = plan_summary(plan);
-        let mut lines = self.inline_plan_lines(plan, &summary, &state.show_all);
+        let toggleable = self.toggleable_groups(plan);
+        let mut lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
         let mut input = String::new();
         let mut prompt_row: Option<usize> = None;
 
@@ -414,10 +487,52 @@ impl Printer {
 
             match reader.next_event()? {
                 InputEvent::Char(ch) => {
+                    if input.is_empty() && ch == ' ' {
+                        if let Some(group) = state.selected {
+                            state.show_all[group] = !state.show_all[group];
+                            lines = self.inline_plan_lines(
+                                plan,
+                                &summary,
+                                &state.show_all,
+                                state.selected,
+                            );
+                            Self::redraw_inline_lines(&lines)?;
+                            prompt_row = None;
+                        }
+                        continue;
+                    }
+                    if input.is_empty() && ch == 'a' {
+                        let expand = !state.show_all.iter().all(|expanded| *expanded);
+                        for expanded in &mut state.show_all {
+                            *expanded = expand;
+                        }
+                        lines =
+                            self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
+                        Self::redraw_inline_lines(&lines)?;
+                        prompt_row = None;
+                        continue;
+                    }
+                    if input.is_empty() && ch == 'q' {
+                        print!("\r\n");
+                        io::stdout().flush()?;
+                        return Ok(Some(false));
+                    }
                     input.push(ch);
                 }
                 InputEvent::Backspace => {
                     input.pop();
+                }
+                InputEvent::Up if input.is_empty() => {
+                    move_selection(&mut state.selected, &toggleable, -1);
+                    lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
+                    Self::redraw_inline_lines(&lines)?;
+                    prompt_row = None;
+                }
+                InputEvent::Down if input.is_empty() => {
+                    move_selection(&mut state.selected, &toggleable, 1);
+                    lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
+                    Self::redraw_inline_lines(&lines)?;
+                    prompt_row = None;
                 }
                 InputEvent::Enter => {
                     print!("\r\n");
@@ -441,28 +556,23 @@ impl Printer {
                     {
                         let (width, _) = terminal_size();
                         if let Some(target) = click_target_at(&lines, row, y, width) {
-                            state.show_all[target.group] = true;
-                            let new_lines = self.inline_plan_lines(plan, &summary, &state.show_all);
-                            let up = row.saturating_sub(target.row_start);
-                            if up > 0 {
-                                print!("\x1b[{up}A");
-                            }
-                            print!("\r\x1b[J");
-                            if let Some(remaining) = new_lines.get(target.line_index..) {
-                                let mut out = String::new();
-                                for line in remaining {
-                                    out.push_str(&line.styled);
-                                    out.push('\n');
-                                }
-                                print!("{out}");
-                            }
-                            io::stdout().flush()?;
-                            lines = new_lines;
+                            state.show_all[target.group] = !state.show_all[target.group];
+                            state.selected = Some(target.group);
+                            lines = self.inline_plan_lines(
+                                plan,
+                                &summary,
+                                &state.show_all,
+                                state.selected,
+                            );
+                            Self::redraw_inline_lines(&lines)?;
                             prompt_row = None;
                         }
                     }
                 }
-                InputEvent::MouseRelease | InputEvent::Other => {}
+                InputEvent::MouseRelease
+                | InputEvent::Other
+                | InputEvent::Up
+                | InputEvent::Down => {}
             }
         }
     }
@@ -485,7 +595,8 @@ impl Printer {
             println!(
                 "  {}",
                 self.dim(&format!(
-                    "… and {} more (use --details to show all)",
+                    "{} and {} more (use --details to show all)",
+                    self.ellipsis(),
                     group.actions.len() - shown
                 ))
             );
@@ -499,7 +610,9 @@ impl Printer {
 
     fn action_line_styled(&self, action: &PlanAction, show_repo: bool, color: bool) -> String {
         let versions = match (&action.version_before, &action.version_after) {
-            (Some(before), Some(after)) if before != after => format!("{before} → {after}"),
+            (Some(before), Some(after)) if before != after => {
+                format!("{before} {} {after}", self.version_arrow())
+            }
             (Some(_before), Some(after)) => after.clone(),
             (None, Some(after)) => after.clone(),
             (Some(before), None) => before.clone(),
@@ -566,14 +679,48 @@ mod tests {
         let plan = dependency_plan(15);
         let summary = plan_summary(&plan);
 
-        let lines = printer.inline_plan_lines(&plan, &summary, &[false]);
+        let lines = printer.inline_plan_lines(&plan, &summary, &[false], Some(0));
         assert!(lines.iter().any(|line| line.plain.contains("… and 3 more")));
         assert!(lines.iter().any(|line| line.click_group == Some(0)));
 
-        let lines = printer.inline_plan_lines(&plan, &summary, &[true]);
+        let lines = printer.inline_plan_lines(&plan, &summary, &[true], Some(0));
         assert!(!lines.iter().any(|line| line.plain.contains("more")));
         assert!(lines.iter().any(|line| line.plain.contains("dep14")));
     }
+    #[test]
+    fn moves_inline_selection_among_toggleable_groups() {
+        let mut selected = Some(0);
+        move_selection(&mut selected, &[0, 2], 1);
+        assert_eq!(selected, Some(2));
+        move_selection(&mut selected, &[0, 2], 1);
+        assert_eq!(selected, Some(0));
+        move_selection(&mut selected, &[0, 2], -1);
+        assert_eq!(selected, Some(2));
+    }
+
+    #[test]
+    fn inline_plan_marks_toggleable_group_and_hint() {
+        let printer = Printer::new(false, 0, false);
+        let plan = dependency_plan(15);
+        let summary = plan_summary(&plan);
+        let lines = printer.inline_plan_lines(&plan, &summary, &[false], Some(0));
+        let header = lines
+            .iter()
+            .find(|line| line.plain.contains("Dependencies & recommendations"))
+            .expect("group header");
+        assert!(
+            header.plain.starts_with(printer.pointer()),
+            "{}",
+            header.plain
+        );
+        assert!(header.click_group.is_some());
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.plain.contains("Space toggles"))
+        );
+    }
+
     #[test]
     fn maps_click_row_to_inline_expand_target() {
         let lines = vec![
@@ -583,9 +730,7 @@ mod tests {
             PlanLine::plain("size".into(), "size".into()),
         ];
         let target = click_target_at(&lines, 10, 7, 80).expect("clicked row maps to line");
-        assert_eq!(target.line_index, 1);
         assert_eq!(target.group, 0);
-        assert_eq!(target.row_start, 7);
         assert!(click_target_at(&lines, 10, 8, 80).is_none());
     }
 }

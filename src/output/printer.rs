@@ -42,6 +42,8 @@ pub struct Printer {
     pub(super) prompt_ids: bool,
     pub(super) terminal: bool,
     pub(super) color: bool,
+    pub(super) progress: bool,
+    pub(super) unicode: bool,
     pub(super) progress_bar: Option<ProgressBar>,
     pub(super) progress_kind: Option<ProgressKind>,
     pub(super) progress_position: u64,
@@ -65,13 +67,33 @@ impl Printer {
     pub fn with_options(json: bool, verbose: u8, details: bool, options: OutputOptions) -> Self {
         let xml = options.xml;
         let terminal = !json && !xml && io::stdout().is_terminal();
+        let stderr_terminal = io::stderr().is_terminal();
+        let term_dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+        let unicode = locale_uses_utf8();
         let color = !json
             && !xml
             && !options.terse
             && match options.color {
                 Some(value) => value,
-                None => terminal && std::env::var_os("NO_COLOR").is_none(),
+                None => {
+                    if term_dumb || std::env::var_os("NO_COLOR").is_some() || clicolor_disabled() {
+                        false
+                    } else if clicolor_force() {
+                        true
+                    } else {
+                        terminal
+                    }
+                }
             };
+        let progress =
+            !json && !xml && !options.quiet && !options.terse && stderr_terminal && !term_dumb;
+        let table_style = options.table_style.unwrap_or_else(|| {
+            if terminal && unicode && !term_dumb {
+                TableStyle::from_u8(1).expect("valid table style")
+            } else {
+                TableStyle::default()
+            }
+        });
         Self {
             json,
             xml,
@@ -82,10 +104,12 @@ impl Printer {
             quiet: options.quiet,
             terse: options.terse,
             no_abbrev: options.no_abbrev || options.terse,
-            table_style: options.table_style.unwrap_or_default(),
+            table_style,
             prompt_ids: options.prompt_ids,
             terminal,
             color,
+            progress,
+            unicode,
             progress_bar: None,
             progress_kind: None,
             progress_position: 0,
@@ -242,6 +266,87 @@ impl Printer {
 
     pub(super) fn dim(&self, text: &str) -> String {
         self.paint("2", text)
+    }
+
+    pub(super) fn red(&self, text: &str) -> String {
+        self.paint("31", text)
+    }
+
+    pub(super) fn green(&self, text: &str) -> String {
+        self.paint("32", text)
+    }
+
+    pub(super) fn yellow(&self, text: &str) -> String {
+        self.paint("33", text)
+    }
+
+    pub(super) fn bold_cyan(&self, text: &str) -> String {
+        self.paint("1;36", text)
+    }
+
+    /// Whether output may use non-ASCII glyphs such as `✓`, `…` or `→`.
+    pub(super) fn unicode(&self) -> bool {
+        self.unicode
+    }
+
+    pub(super) fn ellipsis(&self) -> &'static str {
+        if self.unicode { "…" } else { "..." }
+    }
+
+    pub(super) fn version_arrow(&self) -> &'static str {
+        if self.unicode { "→" } else { "->" }
+    }
+
+    pub(super) fn dot(&self) -> &'static str {
+        if self.unicode { "·" } else { "-" }
+    }
+
+    pub(super) fn pointer(&self) -> &'static str {
+        if self.unicode { "❯" } else { ">" }
+    }
+
+    pub(super) fn success_marker(&self) -> &'static str {
+        if self.unicode { "✓" } else { "ok" }
+    }
+
+    pub(super) fn failure_marker(&self) -> &'static str {
+        if self.unicode { "✗" } else { "x" }
+    }
+}
+
+/// Whether the active message locale asks for UTF-8 output.
+pub(super) fn locale_uses_utf8() -> bool {
+    let value = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    value.is_some_and(|value| locale_name_is_utf8(&value))
+}
+
+pub(super) fn locale_name_is_utf8(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("utf-8") || lower.contains("utf8")
+}
+
+fn clicolor_force() -> bool {
+    std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+fn clicolor_disabled() -> bool {
+    std::env::var_os("CLICOLOR").is_some_and(|value| value == "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_utf8_locale_names() {
+        for name in ["en_US.UTF-8", "C.UTF-8", "de_DE.utf8", "ja_JP.UTF-8@euro"] {
+            assert!(locale_name_is_utf8(name), "{name}");
+        }
+        for name in ["C", "POSIX", "en_US", "de_DE.ISO-8859-1"] {
+            assert!(!locale_name_is_utf8(name), "{name}");
+        }
     }
 }
 

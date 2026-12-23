@@ -282,10 +282,11 @@ pub fn parse(content: &str) -> Vec<Repo> {
 struct RepoBuilder {
     alias: String,
     name: Option<String>,
-    url: Option<String>,
+    baseurl: Option<String>,
+    mirrorlist: Option<String>,
     enabled: bool,
     gpg_check: bool,
-    gpgkey: Option<String>,
+    gpgkeys: Vec<String>,
     priority: i32,
     autorefresh: bool,
     keeppackages: bool,
@@ -297,10 +298,11 @@ impl RepoBuilder {
         Self {
             alias: alias.to_string(),
             name: None,
-            url: None,
+            baseurl: None,
+            mirrorlist: None,
             enabled: true,
             gpg_check: true,
-            gpgkey: None,
+            gpgkeys: Vec::new(),
             priority: DEFAULT_PRIORITY,
             autorefresh: false,
             keeppackages: false,
@@ -311,10 +313,15 @@ impl RepoBuilder {
     fn set(&mut self, key: &str, value: &str) {
         match key.to_ascii_lowercase().as_str() {
             "name" => self.name = Some(value.to_string()),
-            "baseurl" | "mirrorlist" => self.url = Some(value.to_string()),
+            "baseurl" => self.baseurl = Some(value.to_string()),
+            "mirrorlist" => self.mirrorlist = Some(value.to_string()),
             "enabled" => self.enabled = parse_bool(value, true),
             "gpgcheck" => self.gpg_check = parse_bool(value, true),
-            "gpgkey" => self.gpgkey = value.split_whitespace().next().map(str::to_string),
+            "gpgkey" => {
+                for key in value.split_whitespace() {
+                    self.gpgkeys.push(key.to_string());
+                }
+            }
             "autorefresh" => self.autorefresh = parse_bool(value, false),
             "keeppackages" => self.keeppackages = parse_bool(value, false),
             "priority" => self.priority = parse_priority(value),
@@ -333,10 +340,10 @@ impl RepoBuilder {
         Repo {
             name: self.name.unwrap_or_else(|| self.alias.clone()),
             alias: self.alias,
-            url: self.url.unwrap_or_default(),
+            url: self.baseurl.or(self.mirrorlist).unwrap_or_default(),
             enabled: self.enabled,
             gpg_check: self.gpg_check,
-            gpgkey: self.gpgkey,
+            gpgkey: (!self.gpgkeys.is_empty()).then(|| self.gpgkeys.join(" ")),
             priority: self.priority,
             autorefresh: self.autorefresh,
             keeppackages: self.keeppackages,
@@ -366,21 +373,25 @@ pub fn parse_priority(value: &str) -> i32 {
     }
 }
 
+fn sanitize_ini_field(value: &str) -> String {
+    value.replace(['\r', '\n'], "")
+}
+
 /// Serializes repositories into zypper-style `.repo` text, as written by
 /// `zypper lr --export`. Fields saku does not track (`path`, `type`) are
 /// omitted; the result round-trips through [`parse`].
 pub fn to_ini(repos: &[Repo]) -> String {
     let mut text = String::new();
     for repo in repos {
-        text.push_str(&format!("[{}]\n", repo.alias));
-        text.push_str(&format!("name = {}\n", repo.name));
+        text.push_str(&format!("[{}]\n", sanitize_ini_field(&repo.alias)));
+        text.push_str(&format!("name = {}\n", sanitize_ini_field(&repo.name)));
         text.push_str(&format!("enabled = {}\n", u8::from(repo.enabled)));
         text.push_str(&format!("autorefresh = {}\n", u8::from(repo.autorefresh)));
-        text.push_str(&format!("baseurl = {}\n", repo.url));
+        text.push_str(&format!("baseurl = {}\n", sanitize_ini_field(&repo.url)));
         text.push_str(&format!("keeppackages = {}\n", u8::from(repo.keeppackages)));
         text.push_str(&format!("gpgcheck = {}\n", u8::from(repo.gpg_check)));
         if let Some(gpgkey) = &repo.gpgkey {
-            text.push_str(&format!("gpgkey = {gpgkey}\n"));
+            text.push_str(&format!("gpgkey = {}\n", sanitize_ini_field(gpgkey)));
         }
         if repo.priority != DEFAULT_PRIORITY {
             text.push_str(&format!("priority = {}\n", repo.priority));

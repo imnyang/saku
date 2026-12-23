@@ -29,8 +29,12 @@ detect_repo_url() {
                 REPO_URL="https://rpm.imnya.ng/saku/leap/16.0"
                 return
                 ;;
+            opensuse-leap:16.1*)
+                REPO_URL="https://rpm.imnya.ng/saku/leap/16.1"
+                return
+                ;;
             opensuse-leap:*)
-                die "unsupported openSUSE Leap version: ${VERSION_ID:-unknown} (supported: 16.0)"
+                die "unsupported openSUSE Leap version: ${VERSION_ID:-unknown} (supported: 16.0, 16.1)"
                 ;;
         esac
     fi

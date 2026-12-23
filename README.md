@@ -100,6 +100,11 @@ sudo zypper install saku
 sudo zypper addrepo https://download.opensuse.org/repositories/home:/imnyang/16.0/home:imnyang.repo
 sudo zypper refresh
 sudo zypper install saku
+
+# openSUSE Leap 16.1
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/imnyang/16.1/home:imnyang.repo
+sudo zypper refresh
+sudo zypper install saku
 ```
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.

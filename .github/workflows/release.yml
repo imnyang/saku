@@ -215,3 +215,85 @@ jobs:
           aws --endpoint-url "$endpoint" s3 sync repo/aarch64 "${remote}/aarch64"
           aws --endpoint-url "$endpoint" s3 cp repo/saku.repo "${remote}/saku.repo" --content-type text/plain
           aws --endpoint-url "$endpoint" s3 sync repo/repodata "${remote}/repodata" --delete
+
+  obs:
+    needs: [publish, r2]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Sync package to openSUSE Build Service
+        env:
+          OBS_API: https://api.opensuse.org
+          OBS_PROJECT: home:imnyang
+          OBS_PACKAGE: saku
+          OBS_USER: imnyang
+          OBS_SSH_KEY: ${{ secrets.OBS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+
+          grep -qx "version = \"${version}\"" Cargo.toml
+          grep -Eq "^Version:[[:space:]]+${version}$" packaging/saku.spec
+
+          if [ -z "${OBS_SSH_KEY:-}" ]; then
+            echo "error: OBS_SSH_KEY secret must be configured" >&2
+            exit 1
+          fi
+
+          base="${OBS_API}/source/${OBS_PROJECT}/${OBS_PACKAGE}"
+          key_file="${RUNNER_TEMP:-/tmp}/obs_key"
+          printf '%s\n' "${OBS_SSH_KEY}" > "${key_file}"
+          chmod 600 "${key_file}"
+
+          challenge=$(curl -sS -D - -o /dev/null \
+            "${base}" | tr -d '\r' | \
+            awk -F': ' 'tolower($1) == "www-authenticate" && tolower($2) ~ /^signature / { print $2; exit }')
+          if [ -z "${challenge}" ]; then
+            echo "error: OBS did not offer SSH signature authentication" >&2
+            exit 1
+          fi
+          realm=$(python3 -c 'import re, sys; m = re.search(r"realm=\"([^\"]+)\"", sys.argv[1]); print(m.group(1) if m else "")' "${challenge}")
+          if [ -z "${realm}" ]; then
+            echo "error: failed to parse OBS signature challenge" >&2
+            exit 1
+          fi
+
+          upload() {
+            local file="$1"
+            local target="$2"
+            local created sig auth signed_data
+            created=$(date +%s)
+            signed_data="${RUNNER_TEMP:-/tmp}/obs_signed_data"
+            printf '(created): %s' "${created}" > "${signed_data}"
+            rm -f "${signed_data}.sig"
+            ssh-keygen -Y sign -f "${key_file}" -n "${realm}" -q "${signed_data}"
+            sig=$(sed '1d;$d' "${signed_data}.sig" | tr -d '\n')
+            auth="Signature keyId=\"${OBS_USER}\",algorithm=\"ssh\",headers=\"(created)\",created=${created},signature=\"${sig}\""
+            curl -fsS --retry 3 -H "Authorization: ${auth}" -X PUT \
+              --data-binary "@${file}" \
+              "${base}/${target}?comment=release%20${version}&force=1"
+          }
+
+          cat > /tmp/_service <<EOF
+          <services>
+            <service name="download_url">
+              <param name="protocol">https</param>
+              <param name="host">github.com</param>
+              <param name="path">/imnyang/saku/archive/refs/tags/v${version}.tar.gz</param>
+              <param name="filename">saku-${version}.tar.gz</param>
+            </service>
+            <service name="cargo_vendor">
+              <param name="src">saku-${version}.tar.gz</param>
+              <param name="compression">gz</param>
+              <param name="update">false</param>
+              <param name="respect-lockfile">true</param>
+            </service>
+          </services>
+          EOF
+
+          upload packaging/saku.spec saku.spec
+          # Uploading _service last triggers the server-side source service
+          # run, which downloads the tag tarball and vendors the crates.
+          upload /tmp/_service _service

@@ -151,9 +151,11 @@ mod tests {
 
     fn data(kind: &str, href: &str) -> String {
         format!(
-            r#"<data type="{kind}"><checksum type="sha256">ab</checksum>
-               <open-checksum type="sha256">cd</open-checksum>
-               <location href="{href}"/><timestamp>1</timestamp><size>7</size></data>"#
+            r#"<data type="{kind}"><checksum type="sha256">{}</checksum>
+               <open-checksum type="sha256">{}</open-checksum>
+               <location href="{href}"/><timestamp>1</timestamp><size>7</size></data>"#,
+            "ab".repeat(32),
+            "cd".repeat(32),
         )
     }
 

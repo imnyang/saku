@@ -172,7 +172,10 @@ impl Stager {
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<(), FetchError> {
         let slot = {
-            let mut downloaded = self.downloaded.lock().unwrap();
+            let mut downloaded = self
+                .downloaded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             downloaded
                 .entry(job.checksum.hex.clone())
                 .or_default()

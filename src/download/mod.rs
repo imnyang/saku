@@ -72,16 +72,17 @@ enum ChecksumKind {
 }
 
 impl Checksum {
-    /// Returns `None` for algorithms this layer does not handle.
+    /// Returns `None` for algorithms this layer does not handle or malformed digests.
     pub fn new(kind: &str, hex: &str) -> Option<Self> {
-        let kind = match kind.to_ascii_lowercase().as_str() {
-            "sha256" => ChecksumKind::Sha256,
-            "sha384" => ChecksumKind::Sha384,
-            "sha512" => ChecksumKind::Sha512,
+        let (kind, expected_len) = match kind.to_ascii_lowercase().as_str() {
+            "sha256" => (ChecksumKind::Sha256, 64),
+            "sha384" => (ChecksumKind::Sha384, 96),
+            "sha512" => (ChecksumKind::Sha512, 128),
             _ => return None,
         };
         let hex = hex.trim().to_ascii_lowercase();
-        (!hex.is_empty()).then_some(Self { kind, hex })
+        (hex.len() == expected_len && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(Self { kind, hex })
     }
 
     fn hasher(&self) -> Hasher {
@@ -638,7 +639,10 @@ impl Fetcher {
     /// Pick the mirror expected to deliver fastest, judging by its measured
     /// speed and the transfers it is already busy with.
     fn claim_mirror(&self, urls: &[Url]) -> usize {
-        let mut mirrors = self.mirrors.lock().unwrap();
+        let mut mirrors = self
+            .mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cost = |url: &Url| {
             mirrors
                 .get(url.authority())
@@ -656,7 +660,10 @@ impl Fetcher {
 
     /// `delivered` is the size and duration of a successful transfer.
     fn release_mirror(&self, url: &Url, delivered: Option<(u64, Duration)>) {
-        let mut mirrors = self.mirrors.lock().unwrap();
+        let mut mirrors = self
+            .mirrors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let load = mirrors.entry(url.authority().to_string()).or_default();
         load.active = load.active.saturating_sub(1);
         match delivered {

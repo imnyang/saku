@@ -426,7 +426,14 @@ fn what_provides_lists_packages_for_capabilities() {
     let packages = value["packages"].as_array().expect("packages array");
     assert!(packages.iter().any(|package| package["name"] == "vim"));
 
-    let value = saku(&["--json", "what-provides", "no-such-capability"]);
+    let repos_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repos.d");
+    let output = Command::new(env!("CARGO_BIN_EXE_saku"))
+        .args(["--json", "what-provides", "no-such-capability"])
+        .env("SAKU_REPOS_DIR", repos_dir)
+        .output()
+        .expect("failed to run saku");
+    assert_eq!(output.status.code(), Some(104));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
     assert!(
         value["packages"]
             .as_array()

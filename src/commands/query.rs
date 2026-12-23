@@ -151,12 +151,18 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
         }
 
         Command::WhatProvides { capabilities, kind } => {
+            let empty;
             if let Some(raw) = ctx.backend.what_provides_json(&capabilities, kind)? {
+                empty = json_packages_is_empty(&raw);
                 ctx.out.packages_json(&raw)?;
-                return Ok(ExitCode::SUCCESS);
+            } else {
+                let packages = ctx.backend.what_provides(&capabilities, kind)?;
+                empty = packages.is_empty();
+                ctx.out.packages(&packages);
             }
-            let packages = ctx.backend.what_provides(&capabilities, kind)?;
-            ctx.out.packages(&packages);
+            if empty && !ctx.backend.ignore_unknown() {
+                return Ok(ExitCode::from(104));
+            }
         }
 
         Command::Packages {

@@ -6,7 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-add_library(saku_zypp_bridge STATIC src/saku_zypp.cpp)
+add_library(saku_zypp_bridge STATIC
+    src/saku_zypp.cpp
+    src/saku_zypp_services.cpp
+    src/saku_zypp_system.cpp
+)
 target_include_directories(saku_zypp_bridge PUBLIC include)
 
 find_package(PkgConfig QUIET)
@@ -15,7 +19,7 @@ if(PkgConfig_FOUND)
 endif()
 
 if(ZYPP_FOUND)
-    target_link_libraries(saku_zypp_bridge PUBLIC PkgConfig::ZYPP)
+    target_link_libraries(saku_zypp_bridge PRIVATE PkgConfig::ZYPP)
 else()
     find_path(ZYPP_INCLUDE_DIR NAMES zypp/ZYppFactory.h)
     find_library(ZYPP_LIBRARY NAMES zypp)
@@ -26,11 +30,13 @@ else()
             "Install them first, for example: sudo zypper install libzypp-devel")
     endif()
 
-    target_include_directories(saku_zypp_bridge PUBLIC ${ZYPP_INCLUDE_DIR})
-    target_link_libraries(saku_zypp_bridge PUBLIC ${ZYPP_LIBRARY})
+    target_include_directories(saku_zypp_bridge PRIVATE ${ZYPP_INCLUDE_DIR})
+    target_link_libraries(saku_zypp_bridge PRIVATE ${ZYPP_LIBRARY})
 endif()
 
-target_compile_definitions(saku_zypp_bridge PRIVATE SAKU_HAVE_ZYPP=1)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(saku_zypp_bridge PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 install(TARGETS saku_zypp_bridge ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)

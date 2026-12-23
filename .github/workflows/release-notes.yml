@@ -1,13 +1,9 @@
 name: Release notes
 
 # Keep published release bodies in sync with release-notes/<tag>.md.
-# The push trigger can run before the tag's Release workflow finishes,
-# so workflow_run re-applies the notes after a successful release.
+# Run after a successful Release workflow, so it can never race ahead of
+# the release creation. Use workflow_dispatch to update a release later.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "release-notes/*.md"
   workflow_run:
     workflows: ["Release"]
     types: [completed]
@@ -36,8 +32,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_TAG: ${{ github.event.workflow_run.head_branch }}
           INPUT_TAG: ${{ inputs.tag }}
-          BEFORE_SHA: ${{ github.event.before }}
-          CURRENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
@@ -61,11 +55,5 @@ jobs:
               ;;
             workflow_dispatch)
               update_release "$INPUT_TAG"
-              ;;
-            push)
-              while IFS= read -r file; do
-                [ -f "$file" ] || continue
-                update_release "$(basename "$file" .md)"
-              done < <(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" -- 'release-notes/*.md')
               ;;
           esac

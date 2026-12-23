@@ -185,14 +185,18 @@ pub fn find(root: &Path, name: &str) -> Lookup {
     }
 }
 
+fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+    match status.code() {
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        None => ExitCode::from(128u8.saturating_add(status.signal().unwrap_or(0) as u8)),
+    }
+}
+
 /// Execute a helper with the remaining command-line arguments and forward its
 /// exit status. Spawn failures use the shell conventions 126/127.
 pub fn execute(subcommand: &Subcommand, args: &[OsString]) -> ExitCode {
     match Command::new(&subcommand.path).args(args).status() {
-        Ok(status) => match status.code() {
-            Some(code) => ExitCode::from(code as u8),
-            None => ExitCode::from(128u8.saturating_add(status.signal().unwrap_or(0) as u8)),
-        },
+        Ok(status) => exit_code_from_status(status),
         Err(err) => {
             eprintln!(
                 "saku: failed to execute subcommand '{}': {err}",
@@ -210,10 +214,7 @@ pub fn execute(subcommand: &Subcommand, args: &[OsString]) -> ExitCode {
 /// Show the manual page for a helper, as `zypper help <subcommand>` does.
 pub fn show_manual(subcommand: &Subcommand) -> ExitCode {
     match Command::new("man").arg(&subcommand.file_name).status() {
-        Ok(status) => match status.code() {
-            Some(code) => ExitCode::from(code as u8),
-            None => ExitCode::from(128u8.saturating_add(status.signal().unwrap_or(0) as u8)),
-        },
+        Ok(status) => exit_code_from_status(status),
         Err(err) => {
             eprintln!(
                 "saku: cannot show manual entry for {}: {err}",

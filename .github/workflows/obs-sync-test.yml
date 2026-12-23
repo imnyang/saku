@@ -15,7 +15,7 @@ jobs:
         run: |
           zypper -n --gpg-auto-import-keys refresh
           zypper -n dup --no-recommends
-          zypper -n install --no-recommends rust cargo git-core tar gzip
+          zypper -n install --no-recommends rust cargo git-core tar gzip openssh
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
@@ -36,6 +36,7 @@ jobs:
           mkdir -p obs-sources .cargo
           git archive --format=tar.gz --prefix="saku-${version}/" -o "obs-sources/saku-${version}.tar.gz" HEAD
           cargo vendor --locked vendor > .cargo/config
+          cat .cargo/config
           tar -czf obs-sources/vendor.tar.gz .cargo Cargo.lock vendor
 
           base="${OBS_API}/source/${OBS_PROJECT}/${OBS_PACKAGE}"

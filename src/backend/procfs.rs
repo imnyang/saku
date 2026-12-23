@@ -284,8 +284,17 @@ fn collect_rpm_owners(root: &Path, paths: &[String], owners: &mut HashMap<String
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let Ok(output) = command.output() else {
-        return false;
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::ArgumentListTooLong => {
+            if paths.len() <= 1 {
+                return true;
+            }
+            let middle = paths.len() / 2;
+            return collect_rpm_owners(root, &paths[..middle], owners)
+                && collect_rpm_owners(root, &paths[middle..], owners);
+        }
+        Err(_) => return false,
     };
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);

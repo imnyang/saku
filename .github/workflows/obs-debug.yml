@@ -1,0 +1,71 @@
+name: OBS debug
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Debug OBS upload
+        env:
+          OBS_API: https://api.opensuse.org
+          OBS_PROJECT: home:imnyang
+          OBS_PACKAGE: saku
+          OBS_USER: imnyang
+          OBS_SSH_KEY: ${{ secrets.OBS_SSH_KEY }}
+        run: |
+          set -uo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          base="${OBS_API}/source/${OBS_PROJECT}/${OBS_PACKAGE}"
+          key_file="${RUNNER_TEMP:-/tmp}/obs_key"
+          printf '%s\n' "${OBS_SSH_KEY}" > "${key_file}"
+          chmod 600 "${key_file}"
+
+          challenge=$(curl -sS -D - -o /dev/null "${base}" | tr -d '\r' | awk -F': ' 'tolower($1) == "www-authenticate" && tolower($2) ~ /^signature / { print $2; exit }')
+          echo "challenge=${challenge}"
+          realm=$(python3 -c 'import re, sys; m = re.search(r"realm=\"([^\"]+)\"", sys.argv[1]); print(m.group(1) if m else "")' "${challenge}")
+
+          upload() {
+            local file="$1"
+            local target="$2"
+            local created sig auth signed_data code
+            created=$(date +%s)
+            signed_data="${RUNNER_TEMP:-/tmp}/obs_signed_data"
+            printf '(created): %s' "${created}" > "${signed_data}"
+            rm -f "${signed_data}.sig"
+            ssh-keygen -Y sign -f "${key_file}" -n "${realm}" -q "${signed_data}" || return 1
+            sig=$(sed '1d;$d' "${signed_data}.sig" | tr -d '\n')
+            auth="Signature keyId=\"${OBS_USER}\",algorithm=\"ssh\",headers=\"(created)\",created=${created},signature=\"${sig}\""
+            code=$(curl -sS -o /tmp/resp -w '%{http_code}' -H "Authorization: ${auth}" -X PUT \
+              --data-binary "@${file}" \
+              "${base}/${target}?comment=release%20${version}&force=1")
+            echo "=== upload ${target} -> ${code}"
+            cat /tmp/resp
+            echo
+          }
+
+          upload packaging/saku.spec saku.spec
+          cat > /tmp/_service <<EOF
+          <services>
+            <service name="download_url">
+              <param name="protocol">https</param>
+              <param name="host">github.com</param>
+              <param name="path">/imnyang/saku/archive/refs/tags/v${version}.tar.gz</param>
+              <param name="filename">saku-${version}.tar.gz</param>
+            </service>
+            <service name="cargo_vendor">
+              <param name="src">saku-${version}.tar.gz</param>
+              <param name="compression">gz</param>
+              <param name="update">false</param>
+              <param name="respect-lockfile">true</param>
+            </service>
+          </services>
+          EOF
+          echo "=== generated _service"
+          cat /tmp/_service
+          upload /tmp/_service _service

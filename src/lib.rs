@@ -8,7 +8,6 @@ pub mod metalink;
 pub mod output;
 #[allow(dead_code)]
 mod repo_file;
-pub mod self_update;
 pub mod subcommand;
 pub mod version;
 mod xmlout;
@@ -57,13 +56,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     if cli.xmlout
         && matches!(
             cli.command.as_ref(),
-            Some(
-                Command::Shell
-                    | Command::SelfUpdate { .. }
-                    | Command::Completions { .. }
-                    | Command::Man
-                    | Command::Subcommand
-            )
+            Some(Command::Shell | Command::Completions { .. } | Command::Man | Command::Subcommand)
         )
     {
         return Err(error::Error::Backend(
@@ -122,39 +115,6 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
                     }
                 } else if !cli.quiet {
                     print!("{}", subcommand::render_listing(&root, &discovery));
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            Command::SelfUpdate { prefix, check } => {
-                let printer =
-                    Printer::with_options(cli.json, cli.verbose, cli.details, output_options(&cli));
-                if *check {
-                    let report = self_update::check()?;
-                    if printer.json_mode() {
-                        printer.emit_json(&serde_json::json!({ "self_update": report }));
-                    } else if report.update_available {
-                        printer.note(format!(
-                            "Update available: saku {} -> {} (run 'sudo saku self-update')",
-                            report.current_version, report.latest_version
-                        ));
-                    } else {
-                        printer.note(format!("saku {} is up to date.", report.current_version));
-                    }
-                } else {
-                    let report = self_update::run(prefix.as_deref())?;
-                    if printer.json_mode() {
-                        printer.emit_json(&serde_json::json!({ "self_update": report }));
-                    } else if report.updated {
-                        printer.note(format!(
-                            "Updated saku {} to {} ({})",
-                            report.current_version, report.latest_version, report.path
-                        ));
-                    } else {
-                        printer.note(format!(
-                            "saku {} is already up to date.",
-                            report.current_version
-                        ));
-                    }
                 }
                 return Ok(ExitCode::SUCCESS);
             }

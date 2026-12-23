@@ -46,9 +46,6 @@ pub enum Error {
     #[error("transaction plan '{0}' not found (it may have been committed already)")]
     PlanNotFound(String),
 
-    #[error("{0}")]
-    Update(String),
-
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

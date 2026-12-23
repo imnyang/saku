@@ -195,11 +195,9 @@ pub fn dispatch(
         Command::TargetOs => system::dispatch(&mut ctx, command)?,
         Command::SystemArchitecture => system::dispatch(&mut ctx, command)?,
         Command::Licenses => system::dispatch(&mut ctx, command)?,
-        Command::Shell
-        | Command::SelfUpdate { .. }
-        | Command::Completions { .. }
-        | Command::Man
-        | Command::Subcommand => unreachable!("handled before backend creation"),
+        Command::Shell | Command::Completions { .. } | Command::Man | Command::Subcommand => {
+            unreachable!("handled before backend creation")
+        }
     };
 
     Ok(exit_code)

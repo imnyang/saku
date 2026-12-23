@@ -85,8 +85,7 @@ curl -fsSL https://imnya.ng/saku.sh | sh
 This installs the latest release to `/usr` — openSUSE's sudo `secure_path` leaves out `/usr/local/bin`,
 so a copy installed there would be invisible to `sudo saku`. The man page and completions for bash,
 zsh and fish are installed too. Set `PREFIX` to install somewhere else, or `VERSION` to pick a
-release. To update an installed copy, run `saku self-update --check` and then `sudo saku self-update`.
-To remove saku, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
+release. To remove saku, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 
@@ -110,8 +109,6 @@ sudo saku remove vim --clean-deps
 sudo saku dup
 sudo saku patch                  # install needed patches
 saku list-patches --all          # list applicable or all patches
-saku self-update --check         # check whether a newer release exists
-sudo saku self-update
 ```
 
 | Command | Alias | |
@@ -156,7 +153,6 @@ sudo saku self-update
 | `system-architecture` | | Print the detected system architecture |
 | `clean` | `cc` | Delete downloaded packages (`-m`, `-M`, `-a` for metadata) |
 | `subcommand` | | List available `saku-*` helper subcommands |
-| `self-update` | `selfupdate` | Update saku itself from GitHub releases |
 
 Commands that change packages accept `--dry-run` (`-D`) and `--yes` (`-y`, alias
 `--no-confirm`). The top-level `-n`/`--non-interactive` flag behaves like `--yes`, and `-R` is
@@ -231,8 +227,8 @@ Real differences from zypper:
   elements, and mutation confirmations use `<message type="info">`. XML mode is non-interactive:
   colors, progress, prompts and prose notes are suppressed (diagnostics go to stderr), and
   committing a transaction requires `--yes` (or `-n`). As in zypper, `-x` after `search` still
-  means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`, `subcommand`,
-  `self-update` and `shell` reject `--xmlout`. `--promptids` prints zypper's prompt IDs and exits
+  means `--match-exact`; use `--xmlout` there to request XML. `completions`, `man`, `subcommand`
+  and `shell` reject `--xmlout`. `--promptids` prints zypper's prompt IDs and exits
   when used on its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's
   interactive prompts (plan confirmation, dependency conflict resolution, license acceptance and
   signing-key trust).

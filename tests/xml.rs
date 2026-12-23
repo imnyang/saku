@@ -369,11 +369,6 @@ fn xml_output_rejects_unsupported_commands_and_conflicting_flags() {
     assert!(shell.stdout.is_empty());
     assert!(String::from_utf8_lossy(&shell.stderr).contains("XML output is not supported"));
 
-    let self_update = run_saku_env(&["-x", "self-update", "--check"], None, &[]);
-    assert!(!self_update.status.success());
-    assert!(self_update.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&self_update.stderr).contains("XML output is not supported"));
-
     let completions = run_saku_env(&["-x", "completions", "bash"], None, &[]);
     assert!(!completions.status.success());
     assert!(completions.stdout.is_empty());

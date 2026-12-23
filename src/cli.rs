@@ -1718,18 +1718,6 @@ pub enum Command {
         restore_status: bool,
     },
 
-    /// Update saku itself from GitHub releases
-    #[command(alias = "selfupdate")]
-    SelfUpdate {
-        /// Install prefix (default: derived from the running binary path)
-        #[arg(long, value_name = "DIR")]
-        prefix: Option<PathBuf>,
-
-        /// Only check whether a newer release is available
-        #[arg(long)]
-        check: bool,
-    },
-
     /// Generate shell completion script
     Completions {
         /// Shell to generate completions for

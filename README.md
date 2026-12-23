@@ -82,10 +82,10 @@ On openSUSE Tumbleweed, x86_64 or aarch64:
 curl -fsSL https://imnya.ng/saku.sh | sh
 ```
 
-This installs the latest release to `/usr` — openSUSE's sudo `secure_path` leaves out `/usr/local/bin`,
-so a copy installed there would be invisible to `sudo saku`. The man page and completions for bash,
-zsh and fish are installed too. Set `PREFIX` to install somewhere else, or `VERSION` to pick a
-release. To remove saku, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
+This adds the signed `saku` RPM repository (`https://rpm.imnya.ng/saku/tumbleweed`) and installs
+`saku` with `zypper` (including the man page and completions for bash, zsh and fish). From then on,
+update `saku` like any other package (`sudo saku up saku` or `sudo zypper up saku`).
+To remove saku and its repository, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).
 
 saku is linked against libzypp, so a libzypp update may occasionally require a newer release.
 

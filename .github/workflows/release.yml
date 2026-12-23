@@ -95,3 +95,85 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  r2:
+    needs: build
+    runs-on: ubuntu-latest
+    container: registry.opensuse.org/opensuse/tumbleweed:latest
+    permissions:
+      contents: read
+    env:
+      R2_PREFIX: saku/tumbleweed
+      RPM_BASE_URL: https://rpm.imnya.ng/saku/tumbleweed
+    steps:
+      - name: Install repository and upload tools
+        run: |
+          zypper -n --gpg-auto-import-keys refresh
+          zypper -n install --no-recommends createrepo_c gpg2 rpm aws-cli
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Build, sign, and publish RPM repository to Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          for var in R2_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_BUCKET RPM_GPG_PRIVATE_KEY; do
+            if [ -z "${!var:-}" ]; then
+              echo "error: $var secret is not configured" >&2
+              exit 1
+            fi
+          done
+
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          remote="s3://${R2_BUCKET}/${R2_PREFIX}"
+
+          rm -rf repo
+          mkdir -p repo/x86_64 repo/aarch64
+
+          # Keep previously published RPMs so older versions remain installable.
+          aws --endpoint-url "$endpoint" s3 sync "${remote}/x86_64" repo/x86_64 --exclude "*" --include "*.rpm" || true
+          aws --endpoint-url "$endpoint" s3 sync "${remote}/aarch64" repo/aarch64 --exclude "*" --include "*.rpm" || true
+
+          cp release/saku-*.x86_64.rpm repo/x86_64/
+          cp release/saku-*.aarch64.rpm repo/aarch64/
+
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --import
+          key_fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')
+          test -n "$key_fpr"
+
+          gpg_args=(--batch --yes --armor --detach-sign --default-key "$key_fpr")
+          if [ -n "$RPM_GPG_PASSPHRASE" ]; then
+            gpg_args+=(--pinentry-mode loopback --passphrase "$RPM_GPG_PASSPHRASE")
+          fi
+
+          createrepo_c repo
+          gpg "${gpg_args[@]}" --output repo/repodata/repomd.xml.asc repo/repodata/repomd.xml
+          gpg --batch --yes --armor --export "$key_fpr" > repo/repodata/repomd.xml.key
+
+          cat > repo/saku.repo <<EOF
+          [saku]
+          name=saku
+          enabled=1
+          autorefresh=1
+          baseurl=${RPM_BASE_URL}
+          gpgcheck=1
+          gpgkey=${RPM_BASE_URL}/repodata/repomd.xml.key
+          EOF
+
+          # Upload RPMs and repo definition before repodata so clients never see stale metadata.
+          aws --endpoint-url "$endpoint" s3 sync repo/x86_64 "${remote}/x86_64"
+          aws --endpoint-url "$endpoint" s3 sync repo/aarch64 "${remote}/aarch64"
+          aws --endpoint-url "$endpoint" s3 cp repo/saku.repo "${remote}/saku.repo" --content-type text/plain
+          aws --endpoint-url "$endpoint" s3 sync repo/repodata "${remote}/repodata" --delete

@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -266,11 +268,23 @@ struct PreloadReceiver
             speed = data.get<double>("dbps_current");
         }
 
+        auto clamp_bytes = [](double v) -> unsigned long long {
+            if (!std::isfinite(v) || v < 0.0) {
+                return 0;
+            }
+            constexpr double max_ull =
+                static_cast<double>(std::numeric_limits<unsigned long long>::max());
+            if (v >= max_ull) {
+                return std::numeric_limits<unsigned long long>::max();
+            }
+            return static_cast<unsigned long long>(v);
+        };
+
         Writer out;
         out.begin_object();
         out.number_field("percent", value);
-        out.number_field("received", static_cast<unsigned long long>(received));
-        out.number_field("total", static_cast<unsigned long long>(total));
+        out.number_field("received", clamp_bytes(received));
+        out.number_field("total", clamp_bytes(total));
         out.number_field("speed", speed);
         out.end_object();
         bridge->emit(2, out.str());
@@ -5148,8 +5162,6 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
             }
         }
 
-        ctx->progress.callback = callback;
-        ctx->progress.userdata = userdata;
         ctx->progress.install_current = 0;
         ctx->progress.install_total = 0;
         ctx->progress.remove_current = 0;
@@ -5164,11 +5176,19 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         ctx->progress.install_total += ctx->pending_source_packages.size();
         struct ProgressGuard {
             saku_detail::ProgressBridge& bridge;
+            ProgressGuard(saku_detail::ProgressBridge& bridge_r,
+                          saku_progress_cb callback_r, void* userdata_r)
+                : bridge(bridge_r) {
+                std::lock_guard<std::mutex> lock(bridge.mutex);
+                bridge.callback = callback_r;
+                bridge.userdata = userdata_r;
+            }
             ~ProgressGuard() {
+                std::lock_guard<std::mutex> lock(bridge.mutex);
                 bridge.callback = nullptr;
                 bridge.userdata = nullptr;
             }
-        } guard{ctx->progress};
+        } guard{ctx->progress, callback, userdata};
 
         zypp::ZYppCommitPolicy policy;
         const std::string mode_str = download_mode != nullptr ? download_mode : "default";
@@ -5202,8 +5222,32 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         }();
         timing("commit", commit_start);
         if (!result.allDone() && !(dry && result.noError())) {
-            throw SakuException(SakuErrorKind::Commit, "transaction commit failed");
+            std::ostringstream detail;
+            detail << "transaction commit failed";
+            const zypp::sat::Transaction& trans = result.transaction();
+            bool first = true;
+            for (auto it = trans.actionBegin(~zypp::sat::Transaction::STEP_DONE);
+                 it != trans.actionEnd(); ++it) {
+                detail << (first ? ": " : ", ");
+                first = false;
+                if (it->satSolvable()) {
+                    detail << it->satSolvable().asString();
+                } else {
+                    detail << it->ident() << "-" << it->edition() << "." << it->arch();
+                }
+                detail << " (" << it->stepStage() << ")";
+            }
+            throw SakuException(SakuErrorKind::Commit, detail.str());
         }
+        // Clear pending plan and staging as soon as the binary RPM commit
+        // succeeds so a failure during source package installation does not
+        // leave the committed plan marked pending.
+        ctx->pending_plan_id.clear();
+        ctx->pool_loaded = false;
+        // The staged local rpms are now either installed or copied into the
+        // packages cache; the temporary repository is no longer needed.
+        cleanup_local_rpm_staging(*ctx);
+
         if (dry_run == 0 && !ctx->pending_source_packages.empty()) {
             // Mirrors zypper's install_src_pkgs(): --download-only retrieves
             // the source rpm, otherwise rpm installs it (source packages are
@@ -5221,12 +5265,6 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
             }
         }
         ctx->pending_source_packages.clear();
-
-        ctx->pending_plan_id.clear();
-        ctx->pool_loaded = false;
-        // The staged local rpms are now either installed or copied into the
-        // packages cache; the temporary repository is no longer needed.
-        cleanup_local_rpm_staging(*ctx);
 
         Writer out;
         out.begin_object();
@@ -5250,7 +5288,8 @@ unsigned long long tree_size(const zypp::Pathname& path) {
         return 0;
     }
     if (fs::is_regular_file(status)) {
-        return fs::file_size(path.asString(), ec);
+        const auto size = fs::file_size(path.asString(), ec);
+        return ec ? 0 : size;
     }
     if (!fs::is_directory(status)) {
         return 0;
@@ -5330,6 +5369,10 @@ char* saku_clean(saku_ctx* ctx, const char* const* aliases, size_t alias_count, 
                 targets.push_back(options.repoRawCachePath / name);
             }
         }
+        std::sort(alternate_packages.begin(), alternate_packages.end());
+        alternate_packages.erase(
+            std::unique(alternate_packages.begin(), alternate_packages.end()),
+            alternate_packages.end());
         targets.insert(targets.end(), alternate_packages.begin(), alternate_packages.end());
         if (raw_metadata != 0 && system_root) {
             targets.push_back(geoip);

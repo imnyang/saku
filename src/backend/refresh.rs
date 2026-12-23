@@ -135,15 +135,11 @@ pub fn run(
         };
 
         let (alias, index_file) = &repos[index];
-        let before = std::fs::read(index_file).ok();
+        let before = (matches!(staged, Staged::Skipped(_)) && !force)
+            .then(|| std::fs::read(index_file).ok());
         let imported = match &staged {
             Staged::Filtered => unreachable!("filtered repositories are skipped before import"),
-            Staged::Unchanged => {
-                // Like libzypp, remember when the metadata was last checked.
-                let _ = File::open(index_file)
-                    .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-                Ok(())
-            }
+            Staged::Unchanged => Ok(()),
             Staged::Ready(dir) => importer.import(alias, Some(dir.path()), sink),
             Staged::Skipped(reason) => {
                 importer
@@ -159,8 +155,9 @@ pub fn run(
             finished[index] = true;
             continue;
         }
-        updated[index] =
-            matches!(staged, Staged::Ready(_)) || force || before != std::fs::read(index_file).ok();
+        updated[index] = matches!(staged, Staged::Ready(_))
+            || force
+            || before.is_some_and(|before| before != std::fs::read(index_file).ok());
         // Unchanged repositories already have their cache; loading them will
         // still build it if needed, without spawning a helper process.
         let command = if matches!(staged, Staged::Unchanged) {

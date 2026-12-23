@@ -843,6 +843,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             yes,
         } => {
             let from_repos = resolve_from_repos(ctx.backend, &from)?;
+            let refresh_skipped = if !ctx.no_refresh {
+                auto_refresh(ctx.backend, ctx.out)?
+            } else {
+                false
+            };
             let specs = if all_matches {
                 expand_download_matches(ctx.backend, &specs, kind, &from_repos)?
             } else {
@@ -890,7 +895,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                         ctx.out.note("Dry run: no changes made.");
                     }
                 }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(if refresh_skipped {
+                    ExitCode::from(106)
+                } else {
+                    ExitCode::SUCCESS
+                });
             }
             if plan.is_empty() {
                 if ctx.out.json_mode() {
@@ -903,7 +912,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 } else {
                     ctx.out.plan(&plan, false);
                 }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(if refresh_skipped {
+                    ExitCode::from(106)
+                } else {
+                    ExitCode::SUCCESS
+                });
             }
             let files = ctx.backend.plan_downloads(&plan.id)?;
             if !ctx.out.json_mode() {
@@ -957,6 +970,9 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                     ctx.out.xml_download_result(path);
                     ctx.out.line(format!("Downloaded {path}"));
                 }
+            }
+            if refresh_skipped {
+                return Ok(ExitCode::from(106));
             }
         }
 

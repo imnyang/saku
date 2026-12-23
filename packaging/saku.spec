@@ -52,7 +52,11 @@ install -d %{buildroot}%{_mandir}/man1
 %license LICENSE
 %{_bindir}/saku
 %{_datadir}/bash-completion/completions/saku
+%dir %{_datadir}/zsh
+%dir %{_datadir}/zsh/site-functions
 %{_datadir}/zsh/site-functions/_saku
+%dir %{_datadir}/fish
+%dir %{_datadir}/fish/vendor_completions.d
 %{_datadir}/fish/vendor_completions.d/saku.fish
 # brp-compress compresses man pages to .gz during rpmbuild.
 %{_mandir}/man1/saku.1*

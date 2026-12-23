@@ -180,7 +180,15 @@ jobs:
           trap 'rm -rf "$GNUPGHOME"' EXIT
           chmod 700 "$GNUPGHOME"
           printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --import
-          key_fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')
+          key_fpr=""
+          while IFS=: read -r field _ _ _ _ _ _ _ _ value _; do
+            if [ "$field" = "fpr" ]; then
+              key_fpr="$value"
+              break
+            fi
+          done <<EOF
+          $(gpg --batch --with-colons --list-secret-keys)
+          EOF
           test -n "$key_fpr"
 
           gpg_args=(--batch --yes --armor --detach-sign --default-key "$key_fpr")

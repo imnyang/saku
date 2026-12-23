@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -200,15 +200,9 @@ pub struct LeadingCommand {
     pub known_globals: bool,
 }
 
-/// Find the first positional command after the leading global options.
-///
-/// `args` should already have been passed through [`normalize_cli_args`].
-pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
-    use std::collections::HashMap;
-
-    let command = <Cli as CommandFactory>::command();
-    let mut long: HashMap<String, bool> = HashMap::new();
-    let mut short: HashMap<char, bool> = HashMap::new();
+fn global_option_arity(command: &clap::Command) -> (HashMap<String, bool>, HashMap<char, bool>) {
+    let mut long = HashMap::new();
+    let mut short = HashMap::new();
     for arg in command.get_arguments() {
         let takes_value = arg.get_action().takes_values();
         if let Some(name) = arg.get_long() {
@@ -233,6 +227,43 @@ pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
     long.entry("--version".into()).or_insert(false);
     short.entry('h').or_insert(false);
     short.entry('V').or_insert(false);
+    (long, short)
+}
+
+/// Inspect a leading global option token and return `(takes_next_arg, is_known)`.
+fn scan_global_option(
+    text: &str,
+    long: &HashMap<String, bool>,
+    short: &HashMap<char, bool>,
+) -> (bool, bool) {
+    if let Some(long_arg) = text.strip_prefix("--") {
+        let (name, has_value) = match long_arg.split_once('=') {
+            Some((name, _)) => (format!("--{name}"), true),
+            None => (text.to_string(), false),
+        };
+        return match long.get(&name) {
+            Some(true) => (!has_value, true),
+            Some(false) => (false, true),
+            None => (false, false),
+        };
+    }
+    let body = &text[1..];
+    for (pos, ch) in body.char_indices() {
+        match short.get(&ch) {
+            Some(true) => return (body[pos + ch.len_utf8()..].is_empty(), true),
+            Some(false) => {}
+            None => return (false, false),
+        }
+    }
+    (false, true)
+}
+
+/// Find the first positional command after the leading global options.
+///
+/// `args` should already have been passed through [`normalize_cli_args`].
+pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
+    let command = <Cli as CommandFactory>::command();
+    let (long, short) = global_option_arity(&command);
 
     let mut known_globals = true;
     let mut skip_next = false;
@@ -261,35 +292,9 @@ pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
             index += 1;
             continue;
         }
-        if let Some(long_arg) = text.strip_prefix("--") {
-            let (name, has_value) = match long_arg.split_once('=') {
-                Some((name, _)) => (format!("--{name}"), true),
-                None => (text.to_string(), false),
-            };
-            match long.get(&name) {
-                Some(true) if !has_value => skip_next = true,
-                Some(_) => {}
-                None => known_globals = false,
-            }
-            index += 1;
-            continue;
-        }
-        let body = &text[1..];
-        let mut takes_next = false;
-        for (pos, ch) in body.char_indices() {
-            match short.get(&ch) {
-                Some(true) => {
-                    if body[pos + ch.len_utf8()..].is_empty() {
-                        takes_next = true;
-                    }
-                    break;
-                }
-                Some(false) => {}
-                None => {
-                    known_globals = false;
-                    break;
-                }
-            }
+        let (takes_next, known) = scan_global_option(text, &long, &short);
+        if !known {
+            known_globals = false;
         }
         if takes_next {
             skip_next = true;
@@ -315,6 +320,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let command = <Cli as CommandFactory>::command();
+    let (long_globals, short_globals) = global_option_arity(&command);
     let owners = |short: char| -> HashSet<String> {
         let mut commands = HashSet::new();
         for subcommand in command.get_subcommands() {
@@ -406,7 +412,8 @@ where
                 continue;
             }
             if text.starts_with('-') {
-                if takes_global_value(text) {
+                let (takes_next, _) = scan_global_option(text, &long_globals, &short_globals);
+                if takes_next {
                     skip_value = true;
                 }
                 normalized.push(arg);
@@ -469,31 +476,6 @@ where
     }
 
     normalized
-}
-
-fn takes_global_value(option: &str) -> bool {
-    matches!(
-        option,
-        "-R" | "--root"
-            | "--installroot"
-            | "-c"
-            | "--config"
-            | "-D"
-            | "--reposd-dir"
-            | "-C"
-            | "--cache-dir"
-            | "--raw-cache-dir"
-            | "--solv-cache-dir"
-            | "--pkg-cache-dir"
-            | "--servicesd-dir"
-            | "--userdata"
-            | "-r"
-            | "--repo"
-            | "--releasever"
-            | "--plus-repo"
-            | "--plus-content"
-            | "--table-style"
-    )
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -1048,11 +1030,11 @@ pub enum Command {
         updatestack_only: bool,
 
         /// Treat optional patches as needed
-        #[arg(long)]
+        #[arg(long, conflicts_with = "without_optional")]
         with_optional: bool,
 
         /// Exclude optional patches (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "with_optional")]
         without_optional: bool,
     },
 

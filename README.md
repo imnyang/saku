@@ -264,9 +264,7 @@ Real differences from zypper:
   standard global option position); the newer `--raw-cache-dir`, `--solv-cache-dir`,
   `--pkg-cache-dir` and `--servicesd-dir` options are accepted in both positions. The directory
   options are wired into libzypp's `RepoManager`/`ZConfig` paths (and passed to refresh
-  cache-builder helper processes). The mock backend observes `--pkg-cache-dir` for its fabricated
-  package downloads and loads `.service` files from `--servicesd-dir`; it has no real metadata
-  caches for `--raw-cache-dir`/`--solv-cache-dir`.
+  cache-builder helper processes).
 - `--plus-content` enables a disabled repository immediately when given its alias, name, number or
   URL. Content keywords are matched against repository metadata (`repomd.xml` `<content>` tags);
   a disabled repository without cached content information is probed during explicit `refresh`
@@ -283,8 +281,7 @@ Real differences from zypper:
   repository metadata for queries/resolution and disables automatic refresh (and `--plus-content`
   has no effect on loading) while repository management commands (including `repos` and explicit
   `refresh`) still work.
-  `--disable-system-resolvables` hides installed packages from queries and the solver (the mock
-  backend treats the installed set as empty for the invocation).
+  `--disable-system-resolvables` hides installed packages from queries and the solver.
 - Process exit codes follow zypper: `104` for unknown capabilities/packages (including errors
   reported by the libzypp bridge for `info`, transactions, `download` and `source-install`, and
   empty `search`/`info` results unless `--ignore-unknown` is given), `100`/`101` for `patch-check`,
@@ -333,16 +330,14 @@ Real differences from zypper:
   `-d`/`--build-deps-only` adds the source package's build requirements, `-D`/`--no-build-deps`
   installs the source package without build dependencies (installed through libzypp after the
   transaction), and the two flags conflict. With `--download-only` a standalone source package
-  is retrieved without installing it. Remaining gaps: the mock backend has no source package
-  metadata (every name fails with `source package not found`, or warns with
-  `--ignore-unknown`), a wildcard source spec matching several packages installs only one best
-  match, and local `.src.rpm` arguments are not staged as temporary repositories.
+  is retrieved without installing it. Remaining gaps: a wildcard source spec matching several
+  packages installs only one best match, and local `.src.rpm` arguments are not staged as
+  temporary repositories.
   `removeptf` deselects installed packages in the solver (using a conflict for locked packages),
   so dependants are preferably replaced by official updates rather than removed, matching
   zypper's removal semantics. Remaining gaps: only plain removal arguments are accepted
   (explicit `+`/`~` install modifiers are not implemented), install-only options such as
-  `--force`, `--oldpackage`, `--from` and `--allow-unsigned-rpm` are not offered, and the mock
-  backend treats `removeptf` as a plain remove because it has no dependency/PTF metadata.
+  `--force`, `--oldpackage`, `--from` and `--allow-unsigned-rpm` are not offered.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
   plugins. Some legacy short aliases (`-r`, `-R`, `-l`) cannot be used with `modifyservice` because
   saku reserves them as global options; the long forms work.

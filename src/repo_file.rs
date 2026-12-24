@@ -14,9 +14,7 @@ pub const DEFAULT_PRIORITY: i32 = 99;
 /// `Ok(None)` means the directory does not exist (fresh system or test
 /// sandbox). An existing but empty directory returns `Ok(Some(vec![]))`.
 ///
-/// This is a deliberately small INI reader. The real backend will use
-/// libzypp's RepoManager; this exists so the mock backend can show the same
-/// repository list that zypper uses, without inventing a new config format.
+/// This is a deliberately small INI reader for zypper `.repo` files.
 pub fn load_dir(dir: &Path) -> Result<Option<Vec<Repo>>> {
     if !dir.is_dir() {
         return Ok(None);
@@ -81,8 +79,7 @@ pub fn load_source(source: &str) -> Result<Option<Vec<Repo>>> {
 /// Expands libzypp's built-in repository variables in repository URLs.
 ///
 /// Only fields libzypp treats as variables (base URLs and GPG key URLs) are
-/// expanded. The mock backend uses this to mirror libzypp's `$releasever`
-/// resolution when `--releasever` is given.
+/// expanded.
 pub fn expand_repo_variables(repos: &mut [Repo], releasever: &str) {
     let mut vars = HashMap::new();
     vars.insert("releasever".to_string(), releasever.to_string());

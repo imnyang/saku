@@ -1,6 +1,5 @@
 //! Real-backend (libzypp) integration tests.
 //!
-//! Split from the offline mock suite: these run the actual libzypp backend.
 //! Two groups:
 //!
 //! - **chroot tests**: offline, work as any user. They pass `--root <tmp>`

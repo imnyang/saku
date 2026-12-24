@@ -412,7 +412,7 @@ pub struct Repo {
     pub keeppackages: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Content keywords (used by the mock backend for `--plus-content`).
+    /// Content keywords for `--plus-content`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content_keywords: Vec<String>,
 }

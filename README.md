@@ -28,7 +28,7 @@ Dry run: no changes made.
 ```
 
 This is version 0.5.1. It is developed and primarily tested on openSUSE Tumbleweed; CI
-also builds and runs the offline libzypp and mock tests on openSUSE Leap.
+also builds and runs the offline libzypp tests on openSUSE Leap.
 
 ## Benchmarks
 
@@ -362,7 +362,6 @@ sudo SAKU_DOWNLOADER=libzypp SAKU_TIMING=1 saku refresh
 
 ```sh
 cargo test                                          # needs libzypp-devel
-cargo test --no-default-features --features mock    # does not
 ```
 
 The tests in `tests/real.rs` read the running system and are skipped unless `SAKU_REAL=1` is set. They

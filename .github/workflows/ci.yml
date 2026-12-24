@@ -72,21 +72,36 @@ jobs:
   leap:
     name: libzypp backend (Leap 16.0)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     container: registry.opensuse.org/opensuse/leap:16.0
     steps:
       - name: Install build dependencies
         run: |
           zypper -n --gpg-auto-import-keys refresh
+          # The image may be older than the repositories; avoid a partial upgrade.
+          zypper -n dup --no-recommends
           zypper -n install --no-recommends \
-            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar
+            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      # Leap runs offline checks only: compiling against Leap's libzypp, the
-      # libzypp-backend tests (real-backend tests are skipped without
-      # SAKU_REAL=1) and the mock CLI suite. Live refresh, real-backend and
-      # install/remove tests stay on Tumbleweed above.
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo test --locked --no-default-features --features mock
+      - name: Refresh from the network
+        run: |
+          rm -rf /var/cache/zypp/raw /var/cache/zypp/solv
+          cargo run --locked --quiet -- refresh
+      - name: Build the test rpm
+        run: tests/fixtures/build-fixture-rpm.sh
+      - name: Real libzypp tests
+        # As root every saku process takes libzypp's global lock.
+        run: cargo test --locked --test real -- --test-threads=1
+        env:
+          SAKU_REAL: "1"
+      - name: Install and remove a package
+        run: |
+          cargo run --locked --quiet -- install sl --yes
+          rpm -q sl
+          cargo run --locked --quiet -- remove sl --yes
+          ! rpm -q sl

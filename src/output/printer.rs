@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::time::Instant;
 
@@ -48,6 +49,7 @@ pub struct Printer {
     pub(super) progress_kind: Option<ProgressKind>,
     pub(super) progress_position: u64,
     pub(super) active_downloads: Vec<String>,
+    pub(super) finished_downloads: HashSet<String>,
     pub(super) download_multi: Option<MultiProgress>,
     pub(super) download_rows: Vec<(String, ProgressBar)>,
     pub(super) inline_plan: Option<InlinePlanState>,
@@ -55,7 +57,9 @@ pub struct Printer {
     pub(super) commit_total: usize,
     pub(super) commit_action_current: usize,
     pub(super) commit_install_last: Option<(usize, String)>,
+    pub(super) commit_install_started: Option<Instant>,
     pub(super) commit_remove_last: Option<(usize, String)>,
+    pub(super) commit_remove_started: Option<Instant>,
     pub(super) refresh: Option<RefreshView>,
 }
 
@@ -114,6 +118,7 @@ impl Printer {
             progress_kind: None,
             progress_position: 0,
             active_downloads: Vec::new(),
+            finished_downloads: HashSet::new(),
             download_multi: None,
             download_rows: Vec::new(),
             inline_plan: None,
@@ -121,7 +126,9 @@ impl Printer {
             commit_total: 0,
             commit_action_current: 0,
             commit_install_last: None,
+            commit_install_started: None,
             commit_remove_last: None,
+            commit_remove_started: None,
             refresh: None,
         }
     }

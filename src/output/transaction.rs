@@ -70,6 +70,8 @@ fn action_progress_label(kind: PlanActionKind) -> (&'static str, &'static str) {
 impl Printer {
     pub fn commit(&mut self, report: &CommitReport) {
         let elapsed = self.commit_started.take().map(|start| start.elapsed());
+        self.flush_pending_install();
+        self.flush_pending_remove();
         self.finish_progress();
         self.active_downloads.clear();
         self.reset_commit_progress();
@@ -109,8 +111,53 @@ impl Printer {
     fn reset_commit_progress(&mut self) {
         self.commit_total = 0;
         self.commit_action_current = 0;
+        self.finished_downloads.clear();
         self.commit_install_last = None;
+        self.commit_install_started = None;
         self.commit_remove_last = None;
+        self.commit_remove_started = None;
+    }
+
+    fn flush_pending_install(&mut self) {
+        if let (Some((current, name)), Some(started)) = (
+            self.commit_install_last.take(),
+            self.commit_install_started.take(),
+        ) {
+            let detail = if name.is_empty() { "package" } else { &name };
+            let elapsed = format!(" ({:.1}s)", started.elapsed().as_secs_f64());
+            let progress = if self.commit_total > 0 {
+                format!(" ({current}/{})", self.commit_total)
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "{}: {detail}{progress}{}",
+                self.paint("32", "Installed"),
+                self.dim(&elapsed)
+            );
+            self.print_above_progress(&line);
+        }
+    }
+
+    fn flush_pending_remove(&mut self) {
+        if let (Some((current, name)), Some(started)) = (
+            self.commit_remove_last.take(),
+            self.commit_remove_started.take(),
+        ) {
+            let detail = if name.is_empty() { "package" } else { &name };
+            let elapsed = format!(" ({:.1}s)", started.elapsed().as_secs_f64());
+            let progress = if self.commit_total > 0 {
+                format!(" ({current}/{})", self.commit_total)
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "{}: {detail}{progress}{}",
+                self.paint("31", "Removed"),
+                self.dim(&elapsed)
+            );
+            self.print_above_progress(&line);
+        }
     }
 
     fn print_above_progress(&self, line: &str) {
@@ -435,7 +482,7 @@ impl EventSink for Printer {
                     }
                     self.remove_download_row(name);
                 }
-                if self.commit_started.is_some() {
+                if self.commit_started.is_some() && self.finished_downloads.insert(name.clone()) {
                     let line = format!("{}: {name}", self.paint("32", "Downloaded"));
                     self.print_above_progress(&line);
                 }
@@ -486,27 +533,35 @@ impl EventSink for Printer {
                 total,
                 name,
             } => {
+                if *total > 0 {
+                    self.commit_total = *total;
+                }
                 let new_action =
                     self.commit_install_last.as_ref() != Some(&(*current, name.clone()));
                 if new_action {
+                    self.flush_pending_install();
                     self.commit_install_last = Some((*current, name.clone()));
+                    self.commit_install_started = Some(Instant::now());
                 }
                 if self.progress_kind != Some(ProgressKind::Install) {
                     self.finish_progress();
                 }
-                if new_action {
-                    let detail = if name.is_empty() { "package" } else { name };
-                    self.commit_action_line("Installing", detail, *current, *total, "36");
-                }
                 if !self.progress {
+                    if new_action {
+                        let detail = if name.is_empty() { "package" } else { name };
+                        self.commit_action_line("Installing", detail, *current, *total, "36");
+                    }
+                    if *percent >= 100 {
+                        self.flush_pending_install();
+                    }
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Install) {
                     let bar = ProgressBar::new((*total).max(1) as u64);
                     let template = if self.color {
-                        "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} packages"
+                        "{spinner:.cyan} installing{msg} [{bar:30.cyan/blue}] {pos}/{len} ({elapsed})"
                     } else {
-                        "{spinner} installing{msg} [{bar:30}] {pos}/{len} packages"
+                        "{spinner} installing{msg} [{bar:30}] {pos}/{len} ({elapsed})"
                     };
                     bar.set_style(
                         ProgressStyle::with_template(template)
@@ -534,6 +589,9 @@ impl EventSink for Printer {
                     self.progress_position = position;
                     bar.set_position(position);
                 }
+                if *percent >= 100 {
+                    self.flush_pending_install();
+                }
             }
             Event::RemoveProgress {
                 percent,
@@ -541,27 +599,35 @@ impl EventSink for Printer {
                 total,
                 name,
             } => {
+                if *total > 0 {
+                    self.commit_total = *total;
+                }
                 let new_action =
                     self.commit_remove_last.as_ref() != Some(&(*current, name.clone()));
                 if new_action {
+                    self.flush_pending_remove();
                     self.commit_remove_last = Some((*current, name.clone()));
+                    self.commit_remove_started = Some(Instant::now());
                 }
                 if self.progress_kind != Some(ProgressKind::Remove) {
                     self.finish_progress();
                 }
-                if new_action {
-                    let detail = if name.is_empty() { "package" } else { name };
-                    self.commit_action_line("Removing", detail, *current, *total, "31");
-                }
                 if !self.progress {
+                    if new_action {
+                        let detail = if name.is_empty() { "package" } else { name };
+                        self.commit_action_line("Removing", detail, *current, *total, "31");
+                    }
+                    if *percent >= 100 {
+                        self.flush_pending_remove();
+                    }
                     return;
                 }
                 if self.progress_kind != Some(ProgressKind::Remove) {
                     let bar = ProgressBar::new((*total).max(1) as u64);
                     let template = if self.color {
-                        "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} packages"
+                        "{spinner:.red} removing{msg} [{bar:30.red/blue}] {pos}/{len} ({elapsed})"
                     } else {
-                        "{spinner} removing{msg} [{bar:30}] {pos}/{len} packages"
+                        "{spinner} removing{msg} [{bar:30}] {pos}/{len} ({elapsed})"
                     };
                     bar.set_style(
                         ProgressStyle::with_template(template)
@@ -588,6 +654,9 @@ impl EventSink for Printer {
                     let position = position.max(self.progress_position);
                     self.progress_position = position;
                     bar.set_position(position);
+                }
+                if *percent >= 100 {
+                    self.flush_pending_remove();
                 }
             }
             Event::Committing {

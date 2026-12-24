@@ -42,10 +42,12 @@ jobs:
             base: registry.opensuse.org/opensuse/leap:16.1
             arch: amd64
             runner: ubuntu-latest
+            install_aws_cli: "0"
           - variant: leap-16.1
             base: registry.opensuse.org/opensuse/leap:16.1
             arch: arm64
             runner: ubuntu-24.04-arm
+            install_aws_cli: "0"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -65,6 +67,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           build-args: |
             BASE_IMAGE=${{ matrix.base }}
+            INSTALL_AWS_CLI=${{ matrix.install_aws_cli || '1' }}
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/saku-builder:${{ matrix.variant }}-${{ matrix.arch }}
           cache-from: type=gha,scope=builder-${{ matrix.variant }}-${{ matrix.arch }}

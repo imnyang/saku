@@ -1,9 +1,14 @@
 ARG BASE_IMAGE=registry.opensuse.org/opensuse/tumbleweed:latest
 FROM ${BASE_IMAGE}
 
+ARG INSTALL_AWS_CLI=1
+
 RUN zypper -n --gpg-auto-import-keys refresh \
     && zypper -n dup --no-recommends \
     && zypper -n install --no-recommends \
         rust cargo gcc-c++ cmake pkg-config libzypp-devel \
-        git-core tar gzip rpm-build createrepo_c gpg2 rpm aws-cli \
+        git-core tar gzip rpm-build createrepo_c gpg2 rpm \
+    && if [ "$INSTALL_AWS_CLI" = "1" ]; then \
+        zypper -n install --no-recommends aws-cli; \
+    fi \
     && zypper -n clean --all

@@ -36,15 +36,8 @@ jobs:
     name: libzypp backend (Tumbleweed)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    container: registry.opensuse.org/opensuse/tumbleweed:latest
+    container: ghcr.io/imnyang/saku-builder:tumbleweed
     steps:
-      - name: Install build dependencies
-        run: |
-          zypper -n --gpg-auto-import-keys refresh
-          # The image may be older than the repositories; avoid a partial upgrade.
-          zypper -n dup --no-recommends
-          zypper -n install --no-recommends \
-            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
@@ -73,15 +66,8 @@ jobs:
     name: libzypp backend (Leap 16.0)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    container: registry.opensuse.org/opensuse/leap:16.0
+    container: ghcr.io/imnyang/saku-builder:leap-16.0
     steps:
-      - name: Install build dependencies
-        run: |
-          zypper -n --gpg-auto-import-keys refresh
-          # The image may be older than the repositories; avoid a partial upgrade.
-          zypper -n dup --no-recommends
-          zypper -n install --no-recommends \
-            rust cargo gcc-c++ cmake pkg-config libzypp-devel git-core tar gzip rpm-build
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7

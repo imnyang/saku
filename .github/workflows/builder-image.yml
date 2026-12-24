@@ -38,6 +38,14 @@ jobs:
             base: registry.opensuse.org/opensuse/leap:16.0
             arch: arm64
             runner: ubuntu-24.04-arm
+          - variant: leap-16.1
+            base: registry.opensuse.org/opensuse/leap:16.1
+            arch: amd64
+            runner: ubuntu-latest
+          - variant: leap-16.1
+            base: registry.opensuse.org/opensuse/leap:16.1
+            arch: arm64
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -67,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [tumbleweed, leap-16.0]
+        variant: [tumbleweed, leap-16.0, leap-16.1]
     runs-on: ubuntu-latest
     steps:
       - uses: docker/login-action@v3

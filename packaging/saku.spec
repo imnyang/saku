@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.5.1
+Version:        0.6.0
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later

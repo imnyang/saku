@@ -85,10 +85,9 @@ fn command_is_dry_run(command: &Command) -> bool {
 }
 
 fn require_root(backend: &dyn Backend, command: &Command) -> Result<()> {
-    // The mock backend never changes the system. With --root zypper also
-    // exempts chroot operations, and read-only dry-runs stay usable non-root.
-    if backend.name() != "zypp"
-        || backend.root() != std::path::Path::new("/")
+    // With --root zypper exempts chroot operations, and read-only dry-runs
+    // stay usable non-root.
+    if backend.root() != std::path::Path::new("/")
         || command_is_dry_run(command)
         || !command_requires_root(command)
         || is_root()
@@ -109,30 +108,6 @@ pub fn dispatch(
     auto_agree_with_licenses: bool,
     auto_agree_with_product_licenses: bool,
 ) -> Result<ExitCode> {
-    if backend.name() == "mock"
-        && !matches!(
-            &command,
-            Command::Repos { .. }
-                | Command::Search { .. }
-                | Command::Info { .. }
-                | Command::WhatProvides { .. }
-                | Command::Packages { .. }
-                | Command::ListPatches { .. }
-                | Command::Locks
-                | Command::Licenses
-                | Command::Locales { .. }
-                | Command::Services { .. }
-                | Command::SourceDownload { .. }
-                | Command::Ps { .. }
-                | Command::NeedsRebooting
-        )
-    {
-        out.note(
-            "warning: mock backend (limited catalog, no real system changes); \
-             rebuild with --features zypp for real packages",
-        );
-    }
-
     require_root(backend, &command)?;
     let mut ctx = Ctx {
         backend,

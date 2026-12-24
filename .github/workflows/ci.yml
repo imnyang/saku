@@ -20,20 +20,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  mock:
-    name: Format and mock backend
+  fmt:
+    name: Format
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets --no-default-features --features mock -- -D warnings
-      - run: cargo test --locked --no-default-features --features mock
 
   zypp:
     name: libzypp backend (Tumbleweed)

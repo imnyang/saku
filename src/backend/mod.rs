@@ -1,5 +1,3 @@
-#[cfg(feature = "mock")]
-pub mod mock;
 pub mod procfs;
 pub mod refresh;
 #[cfg(feature = "zypp")]
@@ -120,20 +118,15 @@ pub fn write_requested_locales(root: &Path, locales: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Picks the real libzypp backend. The mock backend is only available in
-/// explicit test/UI builds (`--no-default-features --features mock`).
+/// Picks the real libzypp backend.
 pub fn create(config: &Config) -> Result<Box<dyn Backend>> {
     #[cfg(feature = "zypp")]
     {
         Ok(Box::new(zypp::ZyppBackend::open(config)?))
     }
-    #[cfg(all(not(feature = "zypp"), feature = "mock"))]
+    #[cfg(not(feature = "zypp"))]
     {
-        Ok(Box::new(mock::MockBackend::new(config)?))
-    }
-    #[cfg(not(any(feature = "zypp", feature = "mock")))]
-    {
-        compile_error!("enable a backend feature: zypp (default) or mock (tests)");
+        compile_error!("enable the zypp feature (default)");
     }
 }
 

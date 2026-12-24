@@ -18,8 +18,6 @@ path = "src/main.rs"
 default = ["zypp"]
 # Real backend: libzypp bridge. Requires libzypp-devel to build.
 zypp = []
-# Test/UI-only in-memory backend. Never enabled by default.
-mock = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

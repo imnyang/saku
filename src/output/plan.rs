@@ -678,11 +678,10 @@ mod tests {
         let summary = plan_summary(&plan);
 
         let lines = printer.inline_plan_lines(&plan, &summary, &[false], Some(0));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.plain.contains(&format!("{} and 3 more", printer.ellipsis())))
-        );
+        assert!(lines.iter().any(|line| {
+            line.plain
+                .contains(&format!("{} and 3 more", printer.ellipsis()))
+        }));
         assert!(lines.iter().any(|line| line.click_group == Some(0)));
 
         let lines = printer.inline_plan_lines(&plan, &summary, &[true], Some(0));

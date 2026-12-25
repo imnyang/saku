@@ -4,6 +4,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to rebuild and publish (for example v0.6.2)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +18,7 @@ env:
   # Share the cargo target dir between cargo test and rpmbuild's %build,
   # and keep it at a stable path so Swatinem/rust-cache can cache it.
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -44,6 +51,18 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
             tarball: false
+          - distro: leap-16.1
+            container: ghcr.io/imnyang/saku-builder:leap-16.1
+            r2_prefix: saku/leap/16.1
+            arch: x86_64
+            runner: ubuntu-latest
+            tarball: false
+          - distro: leap-16.1
+            container: ghcr.io/imnyang/saku-builder:leap-16.1
+            r2_prefix: saku/leap/16.1
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            tarball: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     container: ${{ matrix.container }}
@@ -51,17 +70,19 @@ jobs:
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.distro }}-${{ matrix.arch }}
       - name: Check that the tag matches Cargo.toml and the RPM spec
         run: |
-          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-          grep -Eq "^Version:[[:space:]]+${GITHUB_REF_NAME#v}$" packaging/saku.spec
+          grep -qx "version = \"${RELEASE_TAG#v}\"" Cargo.toml
+          grep -Eq "^Version:[[:space:]]+${RELEASE_TAG#v}$" packaging/saku.spec
       - run: cargo test --locked --release
       - name: Build the RPM
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           mkdir -p rpmbuild/SOURCES dist/release
           git archive --format=tar.gz --prefix="saku-$version/" \
             -o "rpmbuild/SOURCES/saku-$version.tar.gz" HEAD
@@ -70,7 +91,7 @@ jobs:
       - name: Prepare OBS sources
         if: matrix.distro == 'tumbleweed' && matrix.arch == 'x86_64'
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           mkdir -p dist/obs .cargo
           cp "rpmbuild/SOURCES/saku-${version}.tar.gz" dist/obs/
           cargo vendor --locked vendor > .cargo/config
@@ -104,11 +125,14 @@ jobs:
 
   publish:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
       - uses: actions/download-artifact@v8
         with:
           pattern: release-tumbleweed-*
@@ -116,11 +140,11 @@ jobs:
           path: release
       - name: Publish GitHub release
         run: |
-          notes="release-notes/${GITHUB_REF_NAME}.md"
+          notes="release-notes/${RELEASE_TAG}.md"
           if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file "$notes" release/*
+            gh release create "$RELEASE_TAG" --verify-tag --notes-file "$notes" release/*
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes release/*
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes release/*
           fi
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,6 +160,8 @@ jobs:
             r2_prefix: saku/tumbleweed
           - distro: leap-16.0
             r2_prefix: saku/leap/16.0
+          - distro: leap-16.1
+            r2_prefix: saku/leap/16.1
     runs-on: ubuntu-latest
     container: registry.opensuse.org/opensuse/tumbleweed:latest
     permissions:
@@ -231,6 +257,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: actions/download-artifact@v8
         with:
           name: obs-sources
@@ -244,7 +272,7 @@ jobs:
           OBS_SSH_KEY: ${{ secrets.OBS_SSH_KEY }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
 
           grep -qx "version = \"${version}\"" Cargo.toml
           grep -Eq "^Version:[[:space:]]+${version}$" packaging/saku.spec

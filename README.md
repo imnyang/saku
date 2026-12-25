@@ -76,7 +76,7 @@ start from the Tumbleweed `20261216` snapshot; everything else uses the current 
 
 ## Installation
 
-On openSUSE Tumbleweed or Leap 16.0, x86_64 or aarch64:
+On openSUSE Tumbleweed or Leap 16.0/16.1, x86_64 or aarch64:
 
 ```sh
 curl -fsSL https://imnya.ng/saku.sh | sh

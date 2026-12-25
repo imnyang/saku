@@ -27,7 +27,7 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.5.1. It is developed and primarily tested on openSUSE Tumbleweed; CI
+This is version 0.6.2. It is developed and primarily tested on openSUSE Tumbleweed; CI
 also builds and runs the offline libzypp tests on openSUSE Leap.
 
 ## Benchmarks
@@ -125,6 +125,7 @@ saku info vim
 sudo saku refresh
 sudo saku install vim git
 sudo saku install ./foo.rpm
+sudo saku install https://example.com/foo.rpm
 sudo saku remove vim --clean-deps
 sudo saku dup
 sudo saku patch                  # install needed patches
@@ -252,13 +253,19 @@ Real differences from zypper:
   when used on its own; combined with a command it emits `PROMPT_*=N` markers alongside saku's
   interactive prompts (plan confirmation, dependency conflict resolution, license acceptance and
   signing-key trust).
-- `install` accepts zypper's `+`/`~` install modifiers (stripped before resolution) and
-  transaction commands accept the flags emitted by Ansible's `community.general.zypper` module:
+- `install` accepts RPM URLs (`http://`, `https://` and `file://`) in addition to local `.rpm`
+  paths. Remote URLs are downloaded to a temporary directory and then staged like local rpm
+  files; other URL schemes (such as `ftp://`) are not supported. `source-install` likewise accepts
+  local and URL `.src.rpm` arguments.
+- `install` accepts zypper's `+`/`~` install modifiers and `-`/`!` remove modifiers (use `--`
+  before a leading `-`). Remove modifiers deselect installed packages while letting the solver
+  keep dependants through replacements, matching zypper's install-remove behavior. Transaction
+  commands accept the flags emitted by Ansible's `community.general.zypper` module:
   `--recommends` (default behavior; conflicts with `--no-recommends`), `--force-resolution`
-  (forwarded to the solver), and `--oldpackage`/`--replacefiles`/`--allow-vendor-change`
-  (accepted; those three currently rely on libzypp's normal candidate and commit policy rather
-  than changing it). `update`, `dup` and `patch` also accept `--force` for the same module
-  compatibility. Negative `-`/`!` install modifiers remain unsupported.
+  (forwarded to the solver), `--oldpackage` (allows downgrades), `--replacefiles` (commit policy)
+  and `--allow-vendor-change`. `install` and `removeptf` also accept `--allow-unsigned-rpm` for
+  compatibility; unsigned command-line RPMs are already accepted. `update`, `dup` and `patch`
+  also accept `--force` for the same module compatibility.
 - `--config`/`-c` selects saku's zypp.conf used for settings such as `repo.refresh.delay`, not
   arbitrary libzypp internals. `-c`/`-D`/`-C` and `-n` must be given before the command (zypper's
   standard global option position); the newer `--raw-cache-dir`, `--solv-cache-dir`,
@@ -325,19 +332,20 @@ Real differences from zypper:
   Like zypper, it works from the installed package set and does not refresh repositories.
   `addlocale` installs matching packages unless `--no-packages` is given.
 - `source-install` and `removeptf` use libzypp's solver on a best-effort basis.
-  `source-install` looks up source packages by name or version and falls back from a
-  named binary package to its source package like zypper's `source_find`.
+  `source-install` looks up source packages by name, glob or version and falls back from a
+  named binary package to its source package like zypper's `source_find`. Wildcards matching
+  several source packages install every matched package. Local `.src.rpm` files and URLs are
+  staged in a temporary plaindir repository like `install ./foo.rpm`.
   `-d`/`--build-deps-only` adds the source package's build requirements, `-D`/`--no-build-deps`
   installs the source package without build dependencies (installed through libzypp after the
   transaction), and the two flags conflict. With `--download-only` a standalone source package
-  is retrieved without installing it. Remaining gaps: a wildcard source spec matching several
-  packages installs only one best match, and local `.src.rpm` arguments are not staged as
-  temporary repositories.
-  `removeptf` deselects installed packages in the solver (using a conflict for locked packages),
-  so dependants are preferably replaced by official updates rather than removed, matching
-  zypper's removal semantics. Remaining gaps: only plain removal arguments are accepted
-  (explicit `+`/`~` install modifiers are not implemented), install-only options such as
-  `--force`, `--oldpackage`, `--from` and `--allow-unsigned-rpm` are not offered.
+  is retrieved without installing it.
+  `removeptf` behaves like `install` with the remove modifier applied to its plain arguments
+  (explicit `+`/`~` or `-`/`!` modifiers override that) and deselects installed packages in the
+  solver (using a conflict for locked packages), so dependants are preferably replaced by
+  official updates rather than removed, matching zypper's removal semantics. It accepts the
+  install options, including `--from`, `--force`, `--oldpackage`, `--force-resolution`,
+  `--replacefiles`, `--allow-vendor-change` and `--allow-unsigned-rpm`.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
   plugins. Some legacy short aliases (`-r`, `-R`, `-l`) cannot be used with `modifyservice` because
   saku reserves them as global options; the long forms work.

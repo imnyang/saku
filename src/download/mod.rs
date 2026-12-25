@@ -15,13 +15,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::{StatusCode, Url, header};
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::backend::{Event, EventSink};
 
@@ -144,7 +144,9 @@ pub struct Job {
     /// Equivalent sources; a failing one is replaced by the next best.
     pub urls: Vec<Url>,
     pub target: PathBuf,
-    pub checksum: Checksum,
+    /// Expected content checksum. `None` is used for direct URL installs where
+    /// the server does not publish one.
+    pub checksum: Option<Checksum>,
     pub size: Option<u64>,
 }
 
@@ -155,6 +157,11 @@ pub enum Progress {
     Started {
         name: String,
         total: Option<u64>,
+    },
+    /// The server reported the total size of a file that had none before.
+    Length {
+        name: String,
+        total: u64,
     },
     /// Bytes received so far by one file.
     FileProgress {
@@ -526,7 +533,7 @@ impl Fetcher {
         let mut partial = tempfile::Builder::new()
             .prefix(".saku-")
             .tempfile_in(parent)?;
-        let mut hasher = job.checksum.hasher();
+        let mut hasher = job.checksum.as_ref().map(Checksum::hasher);
         let mut written = 0u64;
         let mut resumes = 0u8;
         // Consecutive mid-stream failures may resume as long as the server
@@ -581,6 +588,20 @@ impl Fetcher {
                 }
             }
 
+            if job.size.is_none() && written == 0 {
+                let total = response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok());
+                if let Some(total) = total {
+                    progress(Progress::Length {
+                        name: job.name.clone(),
+                        total,
+                    });
+                }
+            }
+
             // Buffered writes cut syscalls for large downloads. Hashing and
             // page-cache writes of one network chunk take microseconds, so they
             // run inline on the multi-threaded runtime.
@@ -604,7 +625,9 @@ impl Fetcher {
                                 result = Err(FetchError::TooLarge);
                                 break;
                             }
-                            hasher.update(&chunk);
+                            if let Some(hasher) = &mut hasher {
+                                hasher.update(&chunk);
+                            }
                             written += chunk.len() as u64;
                             if let Err(err) = writer.write_all(&chunk) {
                                 result = Err(FetchError::Io(err));
@@ -632,8 +655,11 @@ impl Fetcher {
             }
         }
 
-        if hasher.finish() != job.checksum.hex {
-            return Err(FetchError::Checksum);
+        if let Some(checksum) = &job.checksum {
+            let actual = hasher.take().map(Hasher::finish);
+            if actual.as_deref() != Some(checksum.hex.as_str()) {
+                return Err(FetchError::Checksum);
+            }
         }
         #[cfg(unix)]
         {
@@ -692,11 +718,51 @@ impl Fetcher {
     }
 }
 
+/// Download a single URL to `target` without an expected checksum.
+///
+/// Used for direct RPM URL installs, where no repository metadata publishes a
+/// checksum. The response still streams to a temporary file and is only moved
+/// into place once the transfer is complete.
+pub fn fetch_url(url: &Url, target: &Path, sink: &mut dyn EventSink) -> Result<(), FetchError> {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "package.rpm".to_string());
+    let job = Job {
+        name,
+        urls: vec![url.clone()],
+        target: target.to_path_buf(),
+        checksum: None,
+        size: None,
+    };
+    let fetcher = Arc::new(Fetcher::new(Settings {
+        max_connections: 1,
+        ..Settings::default()
+    })?);
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let task_sender = sender.clone();
+    let runtime = runtime()?;
+    let task = runtime.spawn(async move {
+        let progress = move |progress| drop(task_sender.send(progress));
+        fetcher.file(&job, &progress).await
+    });
+    drop(sender);
+    let mut meter = Meter::default();
+    let result = runtime.block_on(async {
+        while let Some(progress) = receiver.recv().await {
+            meter.update(progress, sink);
+        }
+        task.await.map_err(FetchError::from_join)?
+    });
+    meter.flush(sink);
+    result
+}
+
 /// Truncate a partial download and forget its hasher, reporting the bytes that
 /// are no longer part of the transfer.
 fn reset_partial(
     partial: &mut tempfile::NamedTempFile,
-    hasher: &mut Hasher,
+    hasher: &mut Option<Hasher>,
     job: &Job,
     written: &mut u64,
     counted: &mut u64,
@@ -704,7 +770,7 @@ fn reset_partial(
 ) -> std::io::Result<()> {
     partial.as_file_mut().set_len(0)?;
     partial.as_file_mut().seek(SeekFrom::Start(0))?;
-    *hasher = job.checksum.hasher();
+    *hasher = job.checksum.as_ref().map(Checksum::hasher);
     *written = 0;
     if *counted > 0 {
         progress(Progress::Discarded(*counted));
@@ -808,6 +874,15 @@ impl Meter {
             Progress::Started { name, total } => {
                 self.files.insert(name.clone(), (0, total));
                 sink.emit(&Event::DownloadFileStarted { name });
+            }
+            Progress::Length { name, total } => {
+                if let Some((_, total_slot)) = self.files.get_mut(&name)
+                    && total_slot.is_none()
+                {
+                    *total_slot = Some(total);
+                    self.total += total;
+                    self.shown = None;
+                }
             }
             Progress::FileProgress { name, received } => {
                 if let Some((progress, _)) = self.files.get_mut(&name) {

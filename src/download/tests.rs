@@ -12,7 +12,7 @@ fn job(urls: Vec<Url>, target: &Path, content: &[u8]) -> Job {
         name: "a.rpm".into(),
         urls,
         target: target.to_path_buf(),
-        checksum: sha256(content),
+        checksum: Some(sha256(content)),
         size: Some(content.len() as u64),
     }
 }
@@ -246,7 +246,7 @@ fn discards_resume_with_wrong_content_range_and_restarts() {
 
     fetch(&job).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), content);
-    assert!(job.checksum.matches_file(&target));
+    assert!(job.checksum.as_ref().unwrap().matches_file(&target));
 
     let requests = requests.lock().unwrap();
     let ranges: Vec<_> = requests.iter().map(|r| r.header("range")).collect();
@@ -273,7 +273,7 @@ fn checksum_failure_after_resume_falls_back_to_next_mirror() {
 
     fetch(&job).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), content);
-    assert!(job.checksum.matches_file(&target));
+    assert!(job.checksum.as_ref().unwrap().matches_file(&target));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
     let requests = bad_requests.lock().unwrap();
@@ -348,4 +348,49 @@ fn mirror_404_wins_over_unreachable_mirror_for_optional_files() {
             .await
     });
     assert!(matches!(result, Err(FetchError::NotFound)));
+}
+
+#[test]
+fn fetch_url_downloads_without_checksum_and_reports_content_length() {
+    struct Recorder(Vec<crate::backend::Event>);
+    impl EventSink for Recorder {
+        fn emit(&mut self, event: &crate::backend::Event) {
+            self.0.push(event.clone());
+        }
+    }
+
+    let (base, requests) = serve(vec![("/direct.rpm", 200, b"direct".to_vec())]);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("direct.rpm");
+    let mut events = Recorder(Vec::new());
+
+    fetch_url(&base.join("direct.rpm").unwrap(), &target, &mut events).unwrap();
+
+    assert_eq!(std::fs::read(&target).unwrap(), b"direct");
+    assert_eq!(*requests.lock().unwrap(), ["/direct.rpm"]);
+    assert!(events.0.iter().any(|event| matches!(
+        event,
+        crate::backend::Event::DownloadProgress {
+            received: 6,
+            total: 6,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn fetch_url_leaves_no_file_when_download_fails() {
+    struct Sink;
+    impl EventSink for Sink {
+        fn emit(&mut self, _event: &crate::backend::Event) {}
+    }
+
+    let (base, _) = serve(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("missing.rpm");
+
+    let err = fetch_url(&base.join("missing.rpm").unwrap(), &target, &mut Sink).unwrap_err();
+    assert!(matches!(err, FetchError::NotFound));
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

@@ -222,6 +222,8 @@ pub enum Command {
     /// Install packages (resolve and commit)
     #[command(alias = "in")]
     Install {
+        /// Packages, capabilities, local .rpm files, or http(s)/file:// .rpm URLs
+        /// (prefix specs with +/~ to install or -/! to remove)
         #[arg(required = true, num_args = 1.., value_name = "SPEC")]
         specs: Vec<String>,
 
@@ -277,6 +279,10 @@ pub enum Command {
         /// Allow changing the vendor of installed packages
         #[arg(long = "allow-vendor-change")]
         allow_vendor_change: bool,
+
+        /// Accept unsigned rpm packages given on the command line (compatibility flag)
+        #[arg(long = "allow-unsigned-rpm")]
+        allow_unsigned_rpm: bool,
 
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]
@@ -920,6 +926,7 @@ pub enum Command {
     /// Install source packages and their build dependencies
     #[command(alias = "si")]
     SourceInstall {
+        /// Source package names, globs, or local/URL .src.rpm files
         #[arg(required = true, num_args = 1.., value_name = "NAME")]
         specs: Vec<String>,
 
@@ -1019,12 +1026,21 @@ pub enum Command {
     /// Remove PTFs, preferring to replace dependent packages
     #[command(name = "removeptf", alias = "rmptf")]
     RemovePtf {
+        /// Installed PTFs/capabilities to remove, or +/~ specs to install
         #[arg(required = true, num_args = 1.., value_name = "PTF|CAPABILITY")]
         specs: Vec<String>,
+
+        /// Select packages from the specified repository (repeatable)
+        #[arg(long = "from", value_name = "ALIAS|NAME|#|URI")]
+        from: Vec<String>,
 
         /// Solve and print the transaction without committing
         #[arg(short = 'D', long)]
         dry_run: bool,
+
+        /// Reinstall packages that are already installed
+        #[arg(short, long)]
+        force: bool,
 
         /// Download packages but do not install them
         #[arg(short = 'd', long = "download-only")]
@@ -1046,6 +1062,30 @@ pub enum Command {
         /// Do not install recommended packages
         #[arg(long = "no-recommends")]
         no_recommends: bool,
+
+        /// Install also recommended packages (default; accepted for zypper compatibility)
+        #[arg(long = "recommends", conflicts_with = "no_recommends")]
+        recommends: bool,
+
+        /// Allow replacing a newer package with an older one
+        #[arg(long = "oldpackage")]
+        oldpackage: bool,
+
+        /// Force the solver to find a resolution instead of asking
+        #[arg(long = "force-resolution")]
+        force_resolution: bool,
+
+        /// Allow installing packages that replace files from other packages
+        #[arg(long = "replacefiles")]
+        replace_files: bool,
+
+        /// Allow changing the vendor of installed packages
+        #[arg(long = "allow-vendor-change")]
+        allow_vendor_change: bool,
+
+        /// Accept unsigned rpm packages given on the command line (compatibility flag)
+        #[arg(long = "allow-unsigned-rpm")]
+        allow_unsigned_rpm: bool,
 
         /// Do not ask for confirmation
         #[arg(short = 'y', long, alias = "no-confirm")]

@@ -1,6 +1,6 @@
 [package]
 name = "saku"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "A libzypp-based package manager, a zypper replacement"
 license = "GPL-3.0-or-later"

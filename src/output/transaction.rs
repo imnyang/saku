@@ -187,7 +187,7 @@ impl Printer {
         self.print_above_progress(&line);
     }
 
-    fn finish_progress(&mut self) {
+    pub(crate) fn finish_progress(&mut self) {
         if let Some(multi) = self.download_multi.take() {
             let _ = multi.clear();
             if let Some(bar) = self.progress_bar.take() {

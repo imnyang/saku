@@ -87,7 +87,7 @@ impl PackageFile {
                 name: self.name.clone(),
                 urls,
                 target: self.target.clone(),
-                checksum,
+                checksum: Some(checksum),
                 size: (self.size > 0).then_some(self.size),
             },
             mirrorlist,

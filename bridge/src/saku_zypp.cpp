@@ -980,32 +980,16 @@ Selection find_selection(const std::string& spec, bool installed_only,
     }
 }
 
-Selection selection_from_best(const zypp::PoolQuery& query, const zypp::ResKind& kind) {
-    zypp::PoolItemBest best(query.begin(), query.end());
-    Selection selection;
-    selection.kind = kind;
-    for (const auto& item : best) {
-        if (!item) {
-            continue;
-        }
-        selection.add_item(item);
-        if (selection.name.empty()) {
-            selection.name = item.satSolvable().name();
-        }
-    }
-    if (selection.exists) {
-        selection.sort_items();
-    }
-    return selection;
-}
-
-/// Match a binary or source package by name/glob/version, like zypper's
-/// source_find() first step (names only, no capability provides).
-Selection find_named_selection(const std::string& spec, const zypp::ResKind& kind) {
+/// Match binary or source packages by name/glob/version, like zypper's
+/// source_find() first step (names only, no capability provides). Returns one
+/// selection per matched package name so wildcards cover every match.
+std::vector<Selection> find_named_selections(const std::string& spec,
+                                             const zypp::ResKind& kind) {
+    std::vector<Selection> selections;
     try {
         const zypp::Capability cap(spec);
         if (!cap) {
-            return Selection();
+            return selections;
         }
         const zypp::sat::Solvable::SplitIdent splid(kind, cap.detail().name());
         zypp::PoolQuery query;
@@ -1015,56 +999,92 @@ Selection find_named_selection(const std::string& spec, const zypp::ResKind& kin
         query.addDependency(zypp::sat::SolvAttr::name, splid.name().asString(),
                             cap.detail().op(), cap.detail().ed(),
                             zypp::Arch(cap.detail().arch()));
-        return selection_from_best(query, kind);
+        std::map<std::string, Selection> by_name;
+        for (const auto& solv : query) {
+            if (!solv || !solv.isKind(kind)) {
+                continue;
+            }
+            zypp::PoolItem item(solv);
+            if (!item) {
+                continue;
+            }
+            auto it = by_name.find(solv.name());
+            if (it == by_name.end()) {
+                Selection selection;
+                selection.kind = kind;
+                selection.name = solv.name();
+                it = by_name.emplace(selection.name, std::move(selection)).first;
+            }
+            it->second.add_item(item);
+        }
+        selections.reserve(by_name.size());
+        for (auto& [name, selection] : by_name) {
+            if (!selection.exists) {
+                continue;
+            }
+            selection.sort_items();
+            selections.push_back(std::move(selection));
+        }
     } catch (...) {
-        return Selection();
+        selections.clear();
     }
+    return selections;
 }
 
 /// Resolve a `source-install` argument the way zypper's source_find() does:
-/// source packages by name first, then the source package of a named binary.
-Selection find_source_selection(const std::string& spec) {
-    Selection source = find_named_selection(spec, zypp::ResKind::srcpackage);
-    if (source.exists) {
-        return source;
+/// source packages by name first, then the source package of each named binary.
+std::vector<Selection> find_source_selections(const std::string& spec) {
+    std::vector<Selection> sources =
+        find_named_selections(spec, zypp::ResKind::srcpackage);
+    if (!sources.empty()) {
+        return sources;
     }
-    const Selection binary = find_named_selection(spec, zypp::ResKind::package);
-    if (!binary.exists) {
-        return source;
-    }
-    for (const auto& item : binary.available) {
-        const zypp::Package::constPtr pkg =
-            zypp::asKind<zypp::Package>(item.satSolvable());
-        if (!pkg) {
-            continue;
-        }
-        const std::string source_name = pkg->sourcePkgName();
-        if (source_name.empty()) {
-            continue;
-        }
-        const zypp::Edition source_edition = pkg->sourcePkgEdition();
-        const Selection all = Selection::find(zypp::ResKind::srcpackage, source_name);
-        Selection matched;
-        matched.kind = zypp::ResKind::srcpackage;
-        matched.name = source_name;
-        for (const auto& candidate : all.installed) {
-            if (candidate->edition() == source_edition) {
-                matched.add_item(candidate);
+    const std::vector<Selection> binaries =
+        find_named_selections(spec, zypp::ResKind::package);
+    std::vector<Selection> matched_sources;
+    std::set<std::string> seen;
+    for (const auto& binary : binaries) {
+        for (const auto& item : binary.available) {
+            const zypp::Package::constPtr pkg =
+                zypp::asKind<zypp::Package>(item.satSolvable());
+            if (!pkg) {
+                continue;
             }
-        }
-        for (const auto& candidate : all.available) {
-            if (candidate->edition() == source_edition) {
-                matched.add_item(candidate);
+            const std::string source_name = pkg->sourcePkgName();
+            if (source_name.empty()) {
+                continue;
             }
-        }
-        if (matched.exists) {
+            const zypp::Edition source_edition = pkg->sourcePkgEdition();
+            const Selection all =
+                Selection::find(zypp::ResKind::srcpackage, source_name);
+            Selection matched;
+            matched.kind = zypp::ResKind::srcpackage;
+            matched.name = source_name;
+            for (const auto& candidate : all.installed) {
+                if (candidate->edition() == source_edition) {
+                    matched.add_item(candidate);
+                }
+            }
+            for (const auto& candidate : all.available) {
+                if (candidate->edition() == source_edition) {
+                    matched.add_item(candidate);
+                }
+            }
+            if (!matched.exists) {
+                continue;
+            }
             matched.sort_items();
-            if (matched.candidate_obj()) {
-                return matched;
+            if (!matched.candidate_obj()) {
+                continue;
             }
+            const std::string key = source_name + "|" + source_edition.asString();
+            if (seen.insert(key).second) {
+                matched_sources.push_back(std::move(matched));
+            }
+            break;
         }
     }
-    return Selection();
+    return matched_sources;
 }
 
 zypp::PoolItem find_from_repo_item(const std::string& spec, const zypp::ResKind& kind,
@@ -1130,6 +1150,69 @@ void add_lock_conflict(zypp::Resolver& resolver, const zypp::PoolItem& item) {
     zypp::Capability cap(solv.arch(), solv.name(), zypp::Rel::EQ, solv.edition(),
                          solv.kind());
     resolver.addConflict(cap);
+}
+
+/// A package argument with zypper's install/remove modifier stripped.
+struct SpecArgument {
+    std::string spec;
+    bool remove = false;
+};
+
+/// Parse zypper's `+`/`~` (install) and `-`/`!` (remove) argument modifiers.
+SpecArgument parse_spec_argument(const std::string& raw) {
+    if (raw.empty()) {
+        return SpecArgument{raw, false};
+    }
+    const char prefix = raw.front();
+    if (prefix == '+' || prefix == '~') {
+        if (raw.size() == 1) {
+            throw SakuException(
+                SakuErrorKind::InvalidArgs,
+                "'" + raw
+                    + "' install modifier must not be used without a package name or capability.");
+        }
+        return SpecArgument{raw.substr(1), false};
+    }
+    if (prefix == '-' || prefix == '!') {
+        if (raw.size() == 1) {
+            throw SakuException(
+                SakuErrorKind::InvalidArgs,
+                "'" + raw
+                    + "' remove modifier must not be used without a package name or capability.");
+        }
+        return SpecArgument{raw.substr(1), true};
+    }
+    return SpecArgument{raw, false};
+}
+
+/// Deselect an installed package for removal while letting the solver keep
+/// dependants by choosing replacements or updates (zypper's -/! modifier).
+void deselect_installed_for_removal(zypp::Resolver& resolver,
+                                    const std::string& spec,
+                                    const zypp::ResKind& kind,
+                                    bool ignore_unknown,
+                                    std::set<std::string>& requested_names,
+                                    std::vector<std::string>& warnings) {
+    Selection selectable = find_selection(spec, true, kind);
+    if (!selectable.exists || !selectable.installed_obj()) {
+        if (ignore_unknown) {
+            warnings.push_back("package/capability not installed: " + spec);
+            return;
+        }
+        Selection known = find_selection(spec, false, kind);
+        if (known.exists) {
+            warnings.push_back("package/capability not installed: " + spec);
+            return;
+        }
+        throw SakuException(SakuErrorKind::NotFound,
+                            "package/capability not installed: " + spec);
+    }
+    mark_requested(requested_names, selectable);
+    if (selectable.has_locks()) {
+        add_lock_conflict(resolver, selectable.installed_obj());
+        return;
+    }
+    selectable.installed_obj().status().setToBeUninstalled(zypp::ResStatus::USER);
 }
 
 void write_entries_object(Writer& out, std::string_view key,
@@ -1955,13 +2038,15 @@ zypp::PoolItem find_local_rpm_item(saku_ctx& ctx, const std::string& spec) {
     const std::string name = header->tag_name();
     const zypp::Edition edition(header->tag_version(), header->tag_release(),
                                 header->tag_epoch());
+    const zypp::ResKind wanted_kind =
+        header->isSrc() ? zypp::ResKind::srcpackage : zypp::ResKind::package;
 
     zypp::PoolItem item;
     try {
         const zypp::Repository repo =
             zypp::sat::Pool::instance().reposFind(ctx.local_rpm.alias);
         for (const auto& solv : repo.solvables()) {
-            if (solv.kind() == zypp::ResKind::package && solv.name() == name
+            if (solv.kind() == wanted_kind && solv.name() == name
                 && solv.edition() == edition) {
                 item = zypp::PoolItem(solv);
                 break;
@@ -2690,6 +2775,12 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
     std::vector<std::string> warnings;
 
     if (action == "install") {
+        std::vector<SpecArgument> arguments;
+        arguments.reserve(specs.size());
+        for (const auto& raw : specs) {
+            arguments.push_back(parse_spec_argument(raw));
+        }
+
         // Stage local .rpm files (e.g. `saku install ./pkg.rpm`) into a
         // temporary plaindir repository, mirroring zypper: the staged pool
         // items are then installed like repository packages, and their
@@ -2697,7 +2788,11 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
         std::map<std::string, zypp::PoolItem> local_items;
         std::set<std::string> staged_specs;
         bool staged_any = false;
-        for (const auto& spec : specs) {
+        for (const auto& argument : arguments) {
+            if (argument.remove) {
+                continue;
+            }
+            const std::string& spec = argument.spec;
             if (!looks_like_rpm_file(spec) || !staged_specs.insert(spec).second) {
                 continue;
             }
@@ -2706,14 +2801,25 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
         }
         if (staged_any) {
             load_local_rpm_repo(ctx);
-            for (const auto& spec : specs) {
+            for (const auto& argument : arguments) {
+                if (argument.remove) {
+                    continue;
+                }
+                const std::string& spec = argument.spec;
                 if (looks_like_rpm_file(spec)) {
                     local_items.emplace(spec, find_local_rpm_item(ctx, spec));
                 }
             }
         }
 
-        for (const auto& spec : specs) {
+        for (const auto& argument : arguments) {
+            if (argument.remove) {
+                deselect_installed_for_removal(*resolver, argument.spec, kind,
+                                               ignore_unknown, requested_names,
+                                               warnings);
+                continue;
+            }
+            const std::string& spec = argument.spec;
             zypp::PoolItem local_item;
             zypp::PoolItem from_item;
             Selection selectable;
@@ -2968,26 +3074,8 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
         // than forcing a conflict) lets the solver upgrade dependants to an
         // official update; locked packages go through a solver conflict.
         for (const auto& spec : specs) {
-            Selection selectable = find_selection(spec, true, kind);
-            if (!selectable.exists || !selectable.installed_obj()) {
-                if (ignore_unknown) {
-                    warnings.push_back("package/capability not installed: " + spec);
-                    continue;
-                }
-                Selection known = find_selection(spec, false, kind);
-                if (known.exists) {
-                    warnings.push_back("package/capability not installed: " + spec);
-                    continue;
-                }
-                throw SakuException(SakuErrorKind::NotFound,
-                                    "package/capability not installed: " + spec);
-            }
-            mark_requested(requested_names, selectable);
-            if (selectable.has_locks()) {
-                add_lock_conflict(*resolver, selectable.installed_obj());
-                continue;
-            }
-            selectable.installed_obj().status().setToBeUninstalled(zypp::ResStatus::USER);
+            deselect_installed_for_removal(*resolver, spec, kind, ignore_unknown,
+                                           requested_names, warnings);
         }
         if (!solve_with_prompts(*resolver, [&]() { return resolver->resolvePool(); },
                                 problem_callback, problem_userdata)) {
@@ -2998,54 +3086,98 @@ std::string resolve_request(saku_ctx& ctx, const std::string& action,
             throw SakuException(SakuErrorKind::InvalidArgs,
                                 "source-install requires a source package name");
         }
+        // Stage local .src.rpm arguments in the same temporary plaindir
+        // repository used for `install ./foo.rpm`.
+        std::map<std::string, zypp::PoolItem> local_items;
+        std::set<std::string> staged_specs;
+        bool staged_any = false;
+        for (const auto& spec : specs) {
+            if (!looks_like_rpm_file(spec) || !staged_specs.insert(spec).second) {
+                continue;
+            }
+            stage_local_rpm(ctx, spec);
+            staged_any = true;
+        }
+        if (staged_any) {
+            load_local_rpm_repo(ctx);
+            for (const auto& spec : specs) {
+                if (looks_like_rpm_file(spec)) {
+                    local_items.emplace(spec, find_local_rpm_item(ctx, spec));
+                }
+            }
+        }
         resolver->setSolveSrcPackages(!no_build_deps);
         for (const auto& spec : specs) {
-            Selection selectable = find_source_selection(spec);
-            if (!selectable.exists) {
+            std::vector<Selection> selections;
+            const auto local = local_items.find(spec);
+            if (local != local_items.end()) {
+                const zypp::PoolItem item = local->second;
+                if (item.satSolvable().kind() != zypp::ResKind::srcpackage) {
+                    if (ignore_unknown) {
+                        warnings.push_back("source package not found: " + spec);
+                        continue;
+                    }
+                    throw SakuException(SakuErrorKind::NotFound,
+                                        "source package not found: " + spec);
+                }
+                Selection selectable;
+                selectable.kind = zypp::ResKind::srcpackage;
+                selectable.name = item.satSolvable().name();
+                selectable.exists = true;
+                selectable.add_item(item);
+                selectable.chosen_candidate = item;
+                selections.push_back(std::move(selectable));
+            } else {
+                selections = find_source_selections(spec);
+            }
+            if (selections.empty()) {
                 if (ignore_unknown) {
                     warnings.push_back("source package not found: " + spec);
                     continue;
                 }
                 throw SakuException(SakuErrorKind::NotFound, "source package not found: " + spec);
             }
-            zypp::PoolItem candidate = selectable.candidate_obj();
-            if (!candidate) {
-                if (ignore_unknown) {
-                    warnings.push_back(
-                        "source package has no installable candidate: " + spec);
-                    continue;
-                }
-                throw SakuException(
-                    SakuErrorKind::NotFound,
-                    "source package has no installable candidate: " + spec);
-            }
-            mark_requested(requested_names, selectable);
-            if (build_deps_only) {
-                const zypp::Capabilities requires =
-                    candidate.satSolvable().dep_requires();
-                for (const auto& capability : requires) {
-                    resolver->addRequire(capability);
-                }
-            } else if (no_build_deps) {
-                // libzypp's solver skips source packages unless they are
-                // explicitly solved; install this one standalone after commit.
-                const zypp::SrcPackage::constPtr source =
-                    zypp::asKind<zypp::SrcPackage>(candidate.satSolvable());
-                if (!source) {
-                    throw zypp::Exception(
+            for (auto& selectable : selections) {
+                zypp::PoolItem candidate = selectable.candidate_obj();
+                if (!candidate) {
+                    if (ignore_unknown) {
+                        warnings.push_back(
+                            "source package has no installable candidate: " + spec);
+                        continue;
+                    }
+                    throw SakuException(
+                        SakuErrorKind::NotFound,
                         "source package has no installable candidate: " + spec);
                 }
-                const bool duplicate = std::any_of(
-                    ctx.pending_source_packages.begin(),
-                    ctx.pending_source_packages.end(),
-                    [&](const zypp::SrcPackage::constPtr& existing) {
-                        return existing->satSolvable().ident() == candidate.satSolvable().ident();
-                    });
-                if (!duplicate) {
-                    ctx.pending_source_packages.push_back(source);
+                mark_requested(requested_names, selectable);
+                if (build_deps_only) {
+                    const zypp::Capabilities requires =
+                        candidate.satSolvable().dep_requires();
+                    for (const auto& capability : requires) {
+                        resolver->addRequire(capability);
+                    }
+                } else if (no_build_deps) {
+                    // libzypp's solver skips source packages unless they are
+                    // explicitly solved; install them standalone after commit.
+                    const zypp::SrcPackage::constPtr source =
+                        zypp::asKind<zypp::SrcPackage>(candidate.satSolvable());
+                    if (!source) {
+                        throw zypp::Exception(
+                            "source package has no installable candidate: " + spec);
+                    }
+                    const bool duplicate = std::any_of(
+                        ctx.pending_source_packages.begin(),
+                        ctx.pending_source_packages.end(),
+                        [&](const zypp::SrcPackage::constPtr& existing) {
+                            return existing->satSolvable().ident()
+                                == candidate.satSolvable().ident();
+                        });
+                    if (!duplicate) {
+                        ctx.pending_source_packages.push_back(source);
+                    }
+                } else if (!selectable.set_on_system(candidate, zypp::ResStatus::USER)) {
+                    throw zypp::Exception("cannot select source package: " + spec);
                 }
-            } else if (!selectable.set_on_system(candidate, zypp::ResStatus::USER)) {
-                throw zypp::Exception("cannot select source package: " + spec);
             }
         }
         if (!solve_with_prompts(*resolver, [&]() { return resolver->resolvePool(); },
@@ -3223,7 +3355,7 @@ struct ScopedKeyCallback {
 extern "C" {
 
 const char* saku_bridge_version(void) {
-    return "0.5.1";
+    return "0.6.2";
 }
 
 namespace {
@@ -4558,10 +4690,6 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
         ctx->pending_oldpackage = false;
         ctx->pending_replace_files = false;
         ctx->pool_loaded = false;
-        // The staged local rpms are now either installed or copied into the
-        // packages cache; the temporary repository is no longer needed.
-        cleanup_local_rpm_staging(*ctx);
-
         if (dry_run == 0 && !ctx->pending_source_packages.empty()) {
             // Mirrors zypper's install_src_pkgs(): --download-only retrieves
             // the source rpm, otherwise rpm installs it (source packages are
@@ -4579,6 +4707,9 @@ char* saku_commit(saku_ctx* ctx, const char* plan_id, int dry_run, int download_
             }
         }
         ctx->pending_source_packages.clear();
+        // The staged local rpms are now either installed or copied into the
+        // packages cache; the temporary repository is no longer needed.
+        cleanup_local_rpm_staging(*ctx);
 
         Writer out;
         out.begin_object();

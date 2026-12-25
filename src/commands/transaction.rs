@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
+use reqwest::Url;
 use serde_json::json;
 
 use super::Ctx;
@@ -124,6 +126,90 @@ pub(super) struct ApplyOptions {
     pub(super) auto_agree_with_product_licenses: bool,
 }
 
+/// Parse a command-line RPM URI. Local paths and non-RPM URLs are left alone.
+fn rpm_uri(spec: &str) -> Result<Option<Url>> {
+    if !(spec.contains("://") || spec.starts_with("file:")) {
+        return Ok(None);
+    }
+    let url = Url::parse(spec)
+        .map_err(|err| Error::InvalidArgs(format!("invalid RPM URL '{spec}': {err}")))?;
+    if !url.path().ends_with(".rpm") {
+        return Ok(None);
+    }
+    Ok(Some(url))
+}
+
+fn rpm_uri_filename(url: &Url) -> Result<String> {
+    let filename = url.path().rsplit('/').next().unwrap_or_default();
+    if filename.is_empty() || filename == "." || filename == ".." || !filename.ends_with(".rpm") {
+        return Err(Error::InvalidArgs(format!("invalid RPM URL: {url}")));
+    }
+    Ok(filename.to_string())
+}
+
+/// Prefer /var/tmp so downloads share a filesystem with the bridge's RPM
+/// staging directory and large files are not limited by a small /tmp.
+fn rpm_download_dir() -> Result<tempfile::TempDir> {
+    match tempfile::Builder::new()
+        .prefix("saku-rpm-")
+        .tempdir_in("/var/tmp")
+    {
+        Ok(directory) => Ok(directory),
+        Err(_) => Ok(tempfile::Builder::new().prefix("saku-rpm-").tempdir()?),
+    }
+}
+
+/// Download remote RPM URIs into a temporary directory and replace them with
+/// local paths, so the libzypp bridge stages them like local rpm files.
+fn prepare_remote_rpms(
+    out: &mut Printer,
+    specs: &mut [String],
+) -> Result<Option<tempfile::TempDir>> {
+    let mut downloads: Option<tempfile::TempDir> = None;
+    let mut fetched: HashMap<String, String> = HashMap::new();
+    for spec in specs.iter_mut() {
+        let original = spec.clone();
+        let Some(url) = rpm_uri(&original)? else {
+            continue;
+        };
+        match url.scheme() {
+            "file" => {
+                let path = url
+                    .to_file_path()
+                    .map_err(|_| Error::InvalidArgs(format!("invalid RPM file URL: {original}")))?;
+                *spec = path.to_string_lossy().into_owned();
+            }
+            "http" | "https" => {
+                if let Some(local) = fetched.get(&original) {
+                    *spec = local.clone();
+                    continue;
+                }
+                if downloads.is_none() {
+                    downloads = Some(rpm_download_dir()?);
+                }
+                let directory = downloads.as_ref().expect("download directory created");
+                let filename = rpm_uri_filename(&url)?;
+                let target = directory.path().join(&filename);
+                out.note(format!("Retrieving: {filename}"));
+                let result = crate::download::fetch_url(&url, &target, out);
+                out.finish_progress();
+                result.map_err(|err| {
+                    Error::Backend(format!("failed to download '{original}': {err}"))
+                })?;
+                let local = target.to_string_lossy().into_owned();
+                fetched.insert(original, local.clone());
+                *spec = local;
+            }
+            scheme => {
+                return Err(Error::InvalidArgs(format!(
+                    "unsupported RPM URL scheme '{scheme}': {original}"
+                )));
+            }
+        }
+    }
+    Ok(downloads)
+}
+
 pub(super) fn apply(
     backend: &dyn Backend,
     out: &mut Printer,
@@ -161,6 +247,14 @@ pub(super) fn apply(
         refresh_skipped = auto_refresh(backend, out)?;
     }
 
+    let mut remote_rpms = None;
+    if matches!(
+        request.action,
+        PlanActionGroup::Install | PlanActionGroup::SourceInstall
+    ) {
+        remote_rpms = prepare_remote_rpms(out, &mut request.specs)?;
+    }
+
     let allow_prompt =
         !out.json_mode() && !out.xml_mode() && !yes && std::io::stdin().is_terminal();
     let plan = {
@@ -170,6 +264,7 @@ pub(super) fn apply(
         };
         backend.resolve(&request, &mut conflicts)?
     };
+    drop(remote_rpms);
     let download_mode = if download_only {
         DownloadMode::Only
     } else {
@@ -317,7 +412,8 @@ impl ConflictResolver for PromptResolver<'_> {
     }
 }
 
-/// Strip zypper's `+`/`~` install modifiers from package specs.
+/// Strip zypper's `+`/`~` install modifiers from package specs and validate
+/// `-`/`!` removal modifiers, which stay prefixed for the bridge.
 fn normalize_install_specs(specs: Vec<String>) -> Result<Vec<String>> {
     specs
         .into_iter()
@@ -332,8 +428,51 @@ fn normalize_install_specs(specs: Vec<String>) -> Result<Vec<String>> {
                     )));
                 }
                 Ok(rest.to_string())
+            } else if let Some(rest) = spec
+                .strip_prefix('-')
+                .or_else(|| spec.strip_prefix('!'))
+            {
+                if rest.is_empty() {
+                    return Err(Error::InvalidArgs(format!(
+                        "'{spec}' remove modifier must not be used without a package name or capability."
+                    )));
+                }
+                Ok(spec)
             } else {
                 Ok(spec)
+            }
+        })
+        .collect()
+}
+
+/// `removeptf` behaves like `install` with the remove modifier applied to its
+/// plain arguments; explicit `+`/`~` or `-`/`!` modifiers override that.
+fn normalize_removeptf_specs(specs: Vec<String>) -> Result<Vec<String>> {
+    specs
+        .into_iter()
+        .map(|spec| {
+            if let Some(rest) = spec
+                .strip_prefix('+')
+                .or_else(|| spec.strip_prefix('~'))
+            {
+                if rest.is_empty() {
+                    return Err(Error::InvalidArgs(format!(
+                        "'{spec}' install modifier must not be used without a package name or capability."
+                    )));
+                }
+                Ok(rest.to_string())
+            } else if let Some(rest) = spec
+                .strip_prefix('-')
+                .or_else(|| spec.strip_prefix('!'))
+            {
+                if rest.is_empty() {
+                    return Err(Error::InvalidArgs(format!(
+                        "'{spec}' remove modifier must not be used without a package name or capability."
+                    )));
+                }
+                Ok(spec)
+            } else {
+                Ok(format!("-{spec}"))
             }
         })
         .collect()
@@ -654,21 +793,36 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
 
         Command::RemovePtf {
             specs,
+            from,
             dry_run,
+            force,
             download_only,
             download_mode,
             kind,
             no_recommends,
+            oldpackage,
+            force_resolution,
+            replace_files,
+            allow_vendor_change,
             yes,
+            ..
         } => {
+            let specs = normalize_removeptf_specs(specs)?;
+            let from_repos = resolve_from_repos(ctx.backend, &from)?;
             let options = apply_options(ctx, dry_run, download_only, download_mode, yes);
             return Ok(apply(
                 ctx.backend,
                 ctx.out,
                 PlanRequest {
+                    force,
                     kind,
                     no_recommends,
-                    ..base_plan(PlanActionGroup::RemovePtf, specs)
+                    force_resolution: force_resolution.then_some(true),
+                    from_repos,
+                    oldpackage,
+                    replace_files,
+                    allow_vendor_change,
+                    ..base_plan(PlanActionGroup::Install, specs)
                 },
                 options,
             )?
@@ -827,4 +981,69 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
         _ => unreachable!("transaction dispatch received unexpected command"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_install_specs, normalize_removeptf_specs, rpm_uri};
+
+    #[test]
+    fn normalizes_install_and_removeptf_modifiers() {
+        assert_eq!(
+            normalize_install_specs(vec![
+                "+vim".into(),
+                "~git".into(),
+                "-foo".into(),
+                "!bar".into()
+            ])
+            .unwrap(),
+            vec!["vim", "git", "-foo", "!bar"]
+        );
+        assert!(normalize_install_specs(vec!["-".into()]).is_err());
+        assert!(normalize_install_specs(vec!["!".into()]).is_err());
+        assert_eq!(
+            normalize_removeptf_specs(vec![
+                "foo".into(),
+                "+bar".into(),
+                "~baz".into(),
+                "-qux".into(),
+                "!quux".into()
+            ])
+            .unwrap(),
+            vec!["-foo", "bar", "baz", "-qux", "!quux"]
+        );
+        assert!(normalize_removeptf_specs(vec!["-".into()]).is_err());
+    }
+
+    #[test]
+    fn recognizes_rpm_urls_and_leaves_local_paths_alone() {
+        assert_eq!(
+            rpm_uri("https://example.test/pkg-1.0.rpm")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "https://example.test/pkg-1.0.rpm"
+        );
+        assert_eq!(
+            rpm_uri("http://example.test/pkg-1.0.rpm?token=abc")
+                .unwrap()
+                .unwrap()
+                .path(),
+            "/pkg-1.0.rpm"
+        );
+        assert_eq!(
+            rpm_uri("file:///tmp/pkg-1.0.rpm")
+                .unwrap()
+                .unwrap()
+                .scheme(),
+            "file"
+        );
+        assert!(rpm_uri("./pkg-1.0.rpm").unwrap().is_none());
+        assert!(rpm_uri("/tmp/pkg-1.0.rpm").unwrap().is_none());
+        assert!(
+            rpm_uri("https://example.test/pkg-1.0.tar.gz")
+                .unwrap()
+                .is_none()
+        );
+    }
 }

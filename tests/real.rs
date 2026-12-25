@@ -234,6 +234,87 @@ impl Drop for TestRepoServer {
     }
 }
 
+/// Minimal HTTP server that serves one file path for remote RPM URL tests.
+struct TestFileServer {
+    base: String,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    addr: std::net::SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestFileServer {
+    fn start(path: &str, body: Vec<u8>) -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let route = format!("/{path}");
+        let body = Arc::new(body);
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut request = [0u8; 4096];
+                let Ok(count) = stream.read(&mut request) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&request[..count]);
+                let requested = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let response = if requested == route {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&body);
+                    out
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        Self {
+            base: format!("http://{addr}"),
+            shutdown,
+            addr,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base)
+    }
+}
+
+impl Drop for TestFileServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn plus_content_chroot(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("saku-real-{name}-{}", std::process::id()));
     cleanup(&root);
@@ -1224,6 +1305,23 @@ fn local_rpm_fixture_or_skip(test: &str) -> Option<PathBuf> {
     None
 }
 
+/// Returns the two fixture source RPMs, or `None` after printing a clear skip
+/// message when they have not been built yet.
+fn source_rpm_fixtures_or_skip(test: &str) -> Option<(PathBuf, PathBuf)> {
+    let directory = local_rpm_fixture().parent().unwrap().to_path_buf();
+    let first = directory.join("saku-fixture-1.0-1.src.rpm");
+    let extra = directory.join("saku-fixture-extra-2.0-1.src.rpm");
+    if first.is_file() && extra.is_file() {
+        return Some((first, extra));
+    }
+    eprintln!(
+        "skipped {test}: source fixture rpms not found in {}; build them with \
+         tests/fixtures/build-fixture-rpm.sh (requires rpm-build)",
+        directory.display()
+    );
+    None
+}
+
 #[test]
 fn real_local_rpm_dry_run_resolves_staged_plan() {
     if !real_enabled() {
@@ -1247,6 +1345,236 @@ fn real_local_rpm_dry_run_resolves_staged_plan() {
     assert_eq!(
         action["repo"], "_tmpRPMcache_",
         "the plan must install from the staged local rpm"
+    );
+}
+
+#[test]
+fn real_remote_rpm_dry_run_resolves_staged_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let Some(rpm) = local_rpm_fixture_or_skip("real_remote_rpm_dry_run_resolves_staged_plan")
+    else {
+        return;
+    };
+    assert!(!saku_fixture_installed(), "fixture must not be installed");
+
+    let filename = rpm.file_name().unwrap().to_str().unwrap();
+    let server = TestFileServer::start(filename, std::fs::read(&rpm).unwrap());
+    let url = server.url(filename);
+    let value = run_saku(&["--json", "install", "--dry-run", &url]);
+
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let action = actions
+        .iter()
+        .find(|action| action["requested"] == true)
+        .unwrap_or_else(|| panic!("remote rpm not in plan: {actions:?}"));
+    assert_eq!(action["name"], "saku-fixture");
+    assert_eq!(action["kind"], "install");
+    assert_eq!(
+        action["repo"], "_tmpRPMcache_",
+        "the plan must install from the staged remote rpm"
+    );
+}
+
+#[test]
+fn real_file_url_rpm_dry_run_resolves_staged_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let Some(rpm) = local_rpm_fixture_or_skip("real_file_url_rpm_dry_run_resolves_staged_plan")
+    else {
+        return;
+    };
+    assert!(!saku_fixture_installed(), "fixture must not be installed");
+
+    let url = format!("file://{}", rpm.display());
+    let value = run_saku(&["--json", "install", "--dry-run", &url]);
+
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let action = actions
+        .iter()
+        .find(|action| action["requested"] == true)
+        .unwrap_or_else(|| panic!("file URL rpm not in plan: {actions:?}"));
+    assert_eq!(action["name"], "saku-fixture");
+    assert_eq!(action["repo"], "_tmpRPMcache_");
+}
+
+#[test]
+fn real_local_source_rpm_dry_run_resolves_staged_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let Some((source, _)) =
+        source_rpm_fixtures_or_skip("real_local_source_rpm_dry_run_resolves_staged_plan")
+    else {
+        return;
+    };
+
+    let value = run_saku(&[
+        "--json",
+        "--no-refresh",
+        "source-install",
+        "--dry-run",
+        "--no-build-deps",
+        source.to_str().unwrap(),
+    ]);
+
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let action = actions
+        .iter()
+        .find(|action| action["requested"] == true)
+        .unwrap_or_else(|| panic!("local source rpm not in plan: {actions:?}"));
+    assert_eq!(action["name"], "saku-fixture");
+    assert_eq!(action["kind"], "install");
+    assert_eq!(
+        action["repo"], "_tmpRPMcache_",
+        "the plan must install from the staged local source rpm"
+    );
+}
+
+#[test]
+fn real_remote_source_rpm_dry_run_resolves_staged_plan() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let Some((source, _)) =
+        source_rpm_fixtures_or_skip("real_remote_source_rpm_dry_run_resolves_staged_plan")
+    else {
+        return;
+    };
+    let filename = source.file_name().unwrap().to_str().unwrap();
+    let server = TestFileServer::start(filename, std::fs::read(&source).unwrap());
+    let url = server.url(filename);
+
+    let value = run_saku(&[
+        "--json",
+        "--no-refresh",
+        "source-install",
+        "--dry-run",
+        "--no-build-deps",
+        &url,
+    ]);
+
+    assert!(value["result"].is_null(), "dry-run must not commit");
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let action = actions
+        .iter()
+        .find(|action| action["requested"] == true)
+        .unwrap_or_else(|| panic!("remote source rpm not in plan: {actions:?}"));
+    assert_eq!(action["name"], "saku-fixture");
+    assert_eq!(action["repo"], "_tmpRPMcache_");
+}
+
+#[test]
+fn real_source_install_wildcard_selects_all_matching_sources() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let Some((_, _)) =
+        source_rpm_fixtures_or_skip("real_source_install_wildcard_selects_all_matching_sources")
+    else {
+        return;
+    };
+    let root = chroot("source-wildcard");
+    for fixture in ["repo-oss.repo", "repo-update.repo"] {
+        std::fs::remove_file(root.join("etc/zypp/repos.d").join(fixture)).unwrap();
+    }
+    let fixtures_dir = local_rpm_fixture().parent().unwrap().to_path_buf();
+    std::fs::write(
+        root.join("etc/zypp/repos.d/src-fixtures.repo"),
+        format!(
+            "[src-fixtures]\n\
+             name=Source Fixtures\n\
+             baseurl=file://{}/\n\
+             enabled=1\n\
+             gpgcheck=0\n\
+             autorefresh=0\n",
+            fixtures_dir.display()
+        ),
+    )
+    .unwrap();
+    let root_arg = root.to_str().unwrap();
+
+    let value = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "--no-refresh",
+        "source-install",
+        "--dry-run",
+        "--no-build-deps",
+        "saku-fixture*",
+    ]);
+    let actions = value["plan"]["actions"].as_array().expect("actions array");
+    let names: Vec<&str> = actions
+        .iter()
+        .filter(|action| action["requested"] == true)
+        .map(|action| action["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"saku-fixture"), "{actions:?}");
+    assert!(names.contains(&"saku-fixture-extra"), "{actions:?}");
+    assert_eq!(names.len(), 2, "{actions:?}");
+
+    // removeptf accepts the install options and --from resolves in the chroot.
+    let ptf = run_saku(&[
+        "--json",
+        "--ignore-unknown",
+        "--root",
+        root_arg,
+        "--no-refresh",
+        "removeptf",
+        "--dry-run",
+        "--from",
+        "src-fixtures",
+        "--force",
+        "--oldpackage",
+        "--force-resolution",
+        "--replacefiles",
+        "--allow-vendor-change",
+        "--allow-unsigned-rpm",
+        "saku-no-such-ptf",
+    ]);
+    assert!(ptf["plan"]["actions"].as_array().unwrap().is_empty());
+    assert!(
+        ptf["plan"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("saku-no-such-ptf")),
+        "{ptf}"
+    );
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_remote_rpm_missing_file_fails_cleanly() {
+    if !real_enabled() {
+        return skip_real();
+    }
+    let server = TestFileServer::start("present.rpm", b"not fetched".to_vec());
+    let url = server.url("missing.rpm");
+    let output = run_saku_raw(&["--json", "install", "--dry-run", &url]);
+
+    assert!(
+        !output.status.success(),
+        "installing a missing remote rpm must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to download"),
+        "must report the download failure, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(&url),
+        "must mention the failing URL, got: {stderr}"
     );
 }
 

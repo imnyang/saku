@@ -176,10 +176,11 @@ impl Stager {
                 .downloaded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            downloaded
-                .entry(job.checksum.hex.clone())
-                .or_default()
-                .clone()
+            let checksum = job
+                .checksum
+                .as_ref()
+                .expect("metadata files have checksums");
+            downloaded.entry(checksum.hex.clone()).or_default().clone()
         };
         // Others needing the same file wait here until it is complete.
         let mut slot = slot.lock().await;
@@ -188,7 +189,10 @@ impl Stager {
             // Parts of the old metadata are often still valid. This must not
             // create directories, because it cannot be cancelled.
             let done = source.is_some_and(|path| std::fs::copy(path, &job.target).is_ok())
-                || (job.checksum.matches_file(&cached)
+                || (job
+                    .checksum
+                    .as_ref()
+                    .is_some_and(|checksum| checksum.matches_file(&cached))
                     && std::fs::copy(&cached, &job.target).is_ok());
             (job, done)
         })
@@ -318,7 +322,7 @@ async fn stage_repo(
             ),
             urls: resolve_all(&file.href)?,
             target,
-            checksum: file.checksum,
+            checksum: Some(file.checksum),
             size: file.size,
         };
         let (stager, report) = (stager.clone(), report.clone());

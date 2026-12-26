@@ -120,10 +120,10 @@ impl Printer {
 
     fn flush_pending_install(&mut self) {
         if let (Some((current, name)), Some(started)) = (
-            self.commit_install_last.take(),
+            self.commit_install_last.as_ref(),
             self.commit_install_started.take(),
         ) {
-            let detail = if name.is_empty() { "package" } else { &name };
+            let detail = if name.is_empty() { "package" } else { name };
             let elapsed = format!(" ({:.1}s)", started.elapsed().as_secs_f64());
             let progress = if self.commit_total > 0 {
                 format!(" ({current}/{})", self.commit_total)
@@ -141,10 +141,10 @@ impl Printer {
 
     fn flush_pending_remove(&mut self) {
         if let (Some((current, name)), Some(started)) = (
-            self.commit_remove_last.take(),
+            self.commit_remove_last.as_ref(),
             self.commit_remove_started.take(),
         ) {
-            let detail = if name.is_empty() { "package" } else { &name };
+            let detail = if name.is_empty() { "package" } else { name };
             let elapsed = format!(" ({:.1}s)", started.elapsed().as_secs_f64());
             let progress = if self.commit_total > 0 {
                 format!(" ({current}/{})", self.commit_total)
@@ -684,5 +684,44 @@ impl EventSink for Printer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_complete_progress_events_do_not_restart_action() {
+        let mut printer = Printer::new(false, 0, false);
+        printer.commit_started(1);
+
+        let install_done = Event::InstallProgress {
+            percent: 100,
+            current: 1,
+            total: 1,
+            name: "saku".to_string(),
+        };
+        printer.emit(&install_done);
+        assert_eq!(printer.commit_install_last, Some((1, "saku".to_string())));
+        assert!(printer.commit_install_started.is_none());
+
+        printer.emit(&install_done);
+        assert_eq!(printer.commit_install_last, Some((1, "saku".to_string())));
+        assert!(printer.commit_install_started.is_none());
+
+        let remove_done = Event::RemoveProgress {
+            percent: 100,
+            current: 1,
+            total: 1,
+            name: "saku".to_string(),
+        };
+        printer.emit(&remove_done);
+        assert_eq!(printer.commit_remove_last, Some((1, "saku".to_string())));
+        assert!(printer.commit_remove_started.is_none());
+
+        printer.emit(&remove_done);
+        assert_eq!(printer.commit_remove_last, Some((1, "saku".to_string())));
+        assert!(printer.commit_remove_started.is_none());
     }
 }

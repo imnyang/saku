@@ -84,7 +84,11 @@ struct MenuLine {
     styled: String,
 }
 
-fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usize) -> Vec<MenuLine> {
+fn render_menu_options(
+    printer: &Printer,
+    options: &[MenuOption],
+    selected: usize,
+) -> Vec<MenuLine> {
     let mut lines = Vec::new();
     for (index, option) in options.iter().enumerate() {
         let pointer = if index == selected {

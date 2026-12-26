@@ -1,5 +1,16 @@
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static RESIZED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigwinch(_: libc::c_int) {
+    RESIZED.store(true, Ordering::SeqCst);
+}
+
+fn take_resized() -> bool {
+    RESIZED.swap(false, Ordering::SeqCst)
+}
 
 pub(super) fn terminal_size() -> (usize, usize) {
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
@@ -23,6 +34,7 @@ pub(super) fn terminal_size() -> (usize, usize) {
 /// Raw keyboard mode without mouse reporting.
 pub(super) struct RawMode {
     original: libc::termios,
+    prev_winch: Option<libc::sigaction>,
 }
 
 impl RawMode {
@@ -41,7 +53,22 @@ impl RawMode {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { original })
+
+        RESIZED.store(false, Ordering::SeqCst);
+        let mut prev_winch: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut new_winch: libc::sigaction = unsafe { std::mem::zeroed() };
+        new_winch.sa_sigaction = handle_sigwinch as *const () as usize;
+        let prev_winch =
+            if unsafe { libc::sigaction(libc::SIGWINCH, &new_winch, &mut prev_winch) } == 0 {
+                Some(prev_winch)
+            } else {
+                None
+            };
+
+        Ok(Self {
+            original,
+            prev_winch,
+        })
     }
 }
 
@@ -49,6 +76,9 @@ impl Drop for RawMode {
     fn drop(&mut self) {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+            if let Some(prev) = &self.prev_winch {
+                libc::sigaction(libc::SIGWINCH, prev, std::ptr::null_mut());
+            }
         }
     }
 }
@@ -79,6 +109,7 @@ pub(super) enum InputEvent {
     Backspace,
     Up,
     Down,
+    Resize,
     Interrupt,
     CursorPosition { row: usize },
     MousePress { button: u8, y: usize },
@@ -106,8 +137,17 @@ impl InputReader {
     pub(super) fn next_event(&mut self) -> io::Result<InputEvent> {
         let mut buffer = [0u8; 64];
         loop {
+            if take_resized() {
+                return Ok(InputEvent::Resize);
+            }
             if self.pending.is_empty() {
-                let count = read_input(&mut buffer, -1)?;
+                let count = match read_input(&mut buffer, -1) {
+                    Ok(count) => count,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted && take_resized() => {
+                        return Ok(InputEvent::Resize);
+                    }
+                    Err(err) => return Err(err),
+                };
                 if count == 0 {
                     return Ok(InputEvent::Interrupt);
                 }
@@ -158,6 +198,9 @@ fn read_input(buffer: &mut [u8], timeout_ms: i32) -> io::Result<usize> {
             if result < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
+                    if RESIZED.load(Ordering::SeqCst) {
+                        return Err(error);
+                    }
                     continue;
                 }
                 return Err(error);
@@ -172,6 +215,9 @@ fn read_input(buffer: &mut [u8], timeout_ms: i32) -> io::Result<usize> {
         if count < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
+                if RESIZED.load(Ordering::SeqCst) {
+                    return Err(error);
+                }
                 continue;
             }
             return Err(error);

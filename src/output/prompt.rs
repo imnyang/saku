@@ -189,6 +189,10 @@ fn run_menu(
                     .position(|option| option.shortcuts.contains(&lower))
                 {
                     selected = index;
+                } else if lower == 'j' {
+                    selected = (selected + 1) % options.len();
+                } else if lower == 'k' {
+                    selected = (selected + options.len().saturating_sub(1)) % options.len();
                 } else if let Some(digit) = lower.to_digit(10) {
                     let index = digit as usize;
                     if index > 0 && index <= options.len() {
@@ -196,6 +200,7 @@ fn run_menu(
                     }
                 }
             }
+            InputEvent::Resize => {}
             InputEvent::Enter => {
                 err.flush()?;
                 return Ok(Some(selected));

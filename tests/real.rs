@@ -1730,3 +1730,84 @@ fn real_unknown_capability_and_empty_search_exit_104() {
         String::from_utf8_lossy(&ignored.stderr)
     );
 }
+
+#[test]
+fn real_plus_repo_ignored_by_refresh_and_clean() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("plus-repo-ignored");
+    let root_arg = root.to_str().unwrap();
+    let plus = "https://example.invalid/plus/";
+
+    let clean = run_saku_raw(&["--json", "--root", root_arg, "--plus-repo", plus, "clean"]);
+    assert!(
+        clean.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    let refresh = run_saku_raw(&["--json", "--root", root_arg, "--plus-repo", plus, "refresh"]);
+    assert!(
+        !String::from_utf8_lossy(&refresh.stdout).contains("~plus-repo-1")
+            && !String::from_utf8_lossy(&refresh.stderr).contains("~plus-repo-1"),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refresh.stdout),
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+
+    cleanup(&root);
+}
+
+#[test]
+fn real_modifyservice_legacy_short_flags() {
+    if !real_enabled() {
+        return skip_real();
+    }
+
+    let root = chroot("ms-short-flags");
+    let root_arg = root.to_str().unwrap();
+    let svc_dir = root.join("svc-source");
+    std::fs::create_dir_all(&svc_dir).unwrap();
+    let svc_uri = format!("dir://{}", svc_dir.display());
+
+    let added = run_saku_raw(&[
+        "--json",
+        "--root",
+        root_arg,
+        "addservice",
+        &svc_uri,
+        "test-svc",
+    ]);
+    assert!(
+        added.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    let disabled = run_saku(&["--json", "--root", root_arg, "ms", "-R", "-l", "test-svc"]);
+    let svc = disabled["services"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .expect("modified service");
+    assert_eq!(svc["autorefresh"], false);
+
+    let enabled = run_saku(&[
+        "--json",
+        "--root",
+        root_arg,
+        "modifyservice",
+        "-r",
+        "test-svc",
+    ]);
+    let svc = enabled["services"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .expect("modified service");
+    assert_eq!(svc["autorefresh"], true);
+
+    cleanup(&root);
+}

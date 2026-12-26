@@ -519,6 +519,24 @@ impl Printer {
                         prompt_row = None;
                         continue;
                     }
+                    if input.is_empty() && ch == 'j' {
+                        let prev_rows = Self::inline_rows(&lines, terminal_size().0);
+                        move_selection(&mut state.selected, &toggleable, 1);
+                        lines =
+                            self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
+                        Self::redraw_inline_lines(prev_rows, &lines)?;
+                        prompt_row = None;
+                        continue;
+                    }
+                    if input.is_empty() && ch == 'k' {
+                        let prev_rows = Self::inline_rows(&lines, terminal_size().0);
+                        move_selection(&mut state.selected, &toggleable, -1);
+                        lines =
+                            self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
+                        Self::redraw_inline_lines(prev_rows, &lines)?;
+                        prompt_row = None;
+                        continue;
+                    }
                     if input.is_empty() && ch == 'q' {
                         print!("\r\n");
                         io::stdout().flush()?;
@@ -578,6 +596,11 @@ impl Printer {
                             prompt_row = None;
                         }
                     }
+                }
+                InputEvent::Resize => {
+                    let prev_rows = Self::inline_rows(&lines, terminal_size().0);
+                    Self::redraw_inline_lines(prev_rows, &lines)?;
+                    prompt_row = None;
                 }
                 InputEvent::MouseRelease
                 | InputEvent::Other

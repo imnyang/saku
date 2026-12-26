@@ -234,7 +234,9 @@ fn run_command(cli: Cli, command: Command, printer: &mut Printer) -> Result<Exit
         config.services_dir_explicit = true;
     }
     config.releasever = cli.releasever.clone();
-    config.plus_repos = cli.plus_repo.clone();
+    if !ignores_plus_repo(&command) {
+        config.plus_repos = cli.plus_repo.clone();
+    }
     config.plus_content = cli.plus_content.clone();
     config.disable_repositories = cli.disable_repositories;
     config.no_cd = cli.no_cd;
@@ -463,4 +465,58 @@ fn split_shell_line(line: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+fn ignores_plus_repo(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Refresh { .. }
+            | Command::Clean { .. }
+            | Command::Addrepo { .. }
+            | Command::Rmrepo { .. }
+            | Command::Modifyrepo { .. }
+            | Command::RenameRepo { .. }
+            | Command::Services { .. }
+            | Command::AddService { .. }
+            | Command::RemoveService { .. }
+            | Command::ModifyService { .. }
+            | Command::RefreshServices { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn plus_repo_ignored_for_repo_management_commands() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let refresh = cli::Cli::parse_from(cli::normalize_cli_args(
+                    ["saku", "--plus-repo", "https://example.test", "refresh"]
+                        .into_iter()
+                        .map(OsString::from),
+                ));
+                assert!(ignores_plus_repo(refresh.command.as_ref().unwrap()));
+
+                let clean = cli::Cli::parse_from(cli::normalize_cli_args(
+                    ["saku", "--plus-repo", "https://example.test", "clean"]
+                        .into_iter()
+                        .map(OsString::from),
+                ));
+                assert!(ignores_plus_repo(clean.command.as_ref().unwrap()));
+
+                let repos = cli::Cli::parse_from(cli::normalize_cli_args(
+                    ["saku", "--plus-repo", "https://example.test", "repos"]
+                        .into_iter()
+                        .map(OsString::from),
+                ));
+                assert!(!ignores_plus_repo(repos.command.as_ref().unwrap()));
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
 }

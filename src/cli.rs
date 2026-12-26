@@ -314,6 +314,9 @@ pub fn leading_command(args: &[OsString]) -> Option<LeadingCommand> {
 ///   that define their own `-i` option (installed-only, ...)
 /// - `search -x` is translated to `--match-exact` so the global `-x`/`--xmlout`
 ///   short can be defined without a clap conflict
+/// - `modifyservice` (`ms`) `-r`/`-R`/`-l` are translated to
+///   `--refresh`/`--no-refresh`/`--local` so they do not collide with global
+///   short options
 pub fn normalize_cli_args<I>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = OsString>,
@@ -347,6 +350,7 @@ where
     let mut local_t = false;
     let mut local_i = false;
     let mut in_search = false;
+    let mut in_modifyservice = false;
     let mut skip_value = false;
     let mut end_options = false;
 
@@ -423,6 +427,7 @@ where
             local_t = local_t_commands.contains(text);
             local_i = local_i_commands.contains(text);
             in_search = matches!(text, "search" | "se");
+            in_modifyservice = matches!(text, "modifyservice" | "ms");
             command_seen = true;
             normalized.push(arg);
             continue;
@@ -471,6 +476,23 @@ where
             normalized.push("--match-exact".into());
             continue;
         }
+        if in_modifyservice {
+            match text {
+                "-r" => {
+                    normalized.push("--refresh".into());
+                    continue;
+                }
+                "-R" => {
+                    normalized.push("--no-refresh".into());
+                    continue;
+                }
+                "-l" => {
+                    normalized.push("--local".into());
+                    continue;
+                }
+                _ => {}
+            }
+        }
         normalized.push(arg);
     }
 
@@ -479,3 +501,33 @@ where
 
 mod command;
 pub use self::command::Command;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifyservice_accepts_legacy_short_flags() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let args = normalize_cli_args(
+                    ["saku", "modifyservice", "-r", "-l", "svc1"]
+                        .into_iter()
+                        .map(OsString::from),
+                );
+                assert_eq!(
+                    args,
+                    ["saku", "modifyservice", "--refresh", "--local", "svc1"]
+                );
+
+                let args = normalize_cli_args(
+                    ["saku", "ms", "-R", "svc1"].into_iter().map(OsString::from),
+                );
+                assert_eq!(args, ["saku", "ms", "--no-refresh", "svc1"]);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+}

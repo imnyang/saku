@@ -312,13 +312,13 @@ Real differences from zypper:
 - `--releasever` overrides `$releasever` for repository variable expansion only (the same
   `ZYPP_REPO_RELEASEVER` mechanism zypper uses); it does not change `targetos`, the target
   distribution or the solver. `--plus-repo` repositories are temporary (`~plus-repo-N`), never
-  written to `repos.d`, and are also honored by `refresh` and automatic refreshes (zypper ignores
-  `--plus-repo` for repository-management commands such as `refresh` and `clean`).
+  written to `repos.d`, and ignored by repository-management commands such as `refresh` and
+  `clean`, matching zypper.
 - `source-download` downloads source RPMs for installed packages to
   `/var/cache/zypper/source-download` (root-relative) or `-d`/`--directory` and supports
   `--status`/`--dry-run`, `--delete` (default) and `--no-delete`. Existing source RPMs are matched
-  by their `<name>-<evr>.<src|nosrc>.rpm` filename rather than by reading RPM headers, and missing
-  source packages require an enabled repository providing the matching `srcpackage`.
+  by reading their RPM headers, and missing source packages require an enabled repository
+  providing the matching `srcpackage`.
 - `download` stores RPMs in libzypp's package cache by default, like zypper:
   `/var/cache/zypp/packages` relative to `--root`, `<cache-dir>/packages` with `--cache-dir`,
   or `--pkg-cache-dir` directly. For non-root users an unwritable default cache falls back to
@@ -347,8 +347,7 @@ Real differences from zypper:
   install options, including `--from`, `--force`, `--oldpackage`, `--force-resolution`,
   `--replacefiles`, `--allow-vendor-change` and `--allow-unsigned-rpm`.
 - Service commands use libzypp's `.service` files; plugin services depend on installed libzypp
-  plugins. Some legacy short aliases (`-r`, `-R`, `-l`) cannot be used with `modifyservice` because
-  saku reserves them as global options; the long forms work.
+  plugins.
 - Repository metadata and packages are downloaded by saku's Rust downloader rather than libzypp's,
   which is why `refresh` is faster. Set `SAKU_DOWNLOADER=libzypp` to use libzypp's downloader.
 

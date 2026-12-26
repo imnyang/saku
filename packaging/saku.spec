@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.6.4
+Version:        0.7.0
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later
@@ -62,6 +62,10 @@ install -d %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/saku.1*
 
 %changelog
+* Sat Dec 26 2026 imnyang <imnyang@pm.me> - 0.7.0-0
+- Add typo suggestions, transaction history command, interactive search picker,
+  enhanced dependency conflict prompts, reboot/service-restart summaries, and
+  dynamic shell completions
 * Sat Dec 26 2026 imnyang <imnyang@pm.me> - 0.6.4-0
 - Deduplicate completed install/remove progress lines, close remaining zypper
   parity gaps (modifyservice short flags, source-download RPM header matching,

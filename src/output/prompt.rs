@@ -84,6 +84,49 @@ struct MenuLine {
     styled: String,
 }
 
+fn style_solution_text(printer: &Printer, text: &str, selected: bool) -> String {
+    if selected {
+        return printer.bold_cyan(text);
+    }
+    if !printer.color {
+        return text.to_string();
+    }
+    const PATTERNS: [(&str, &str); 5] = [
+        ("architecture change", "33"),
+        ("deinstallation", "31"),
+        ("keep obsolete", "33"),
+        ("install", "32"),
+        ("vendor", "33"),
+    ];
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < text.len() {
+        let mut matched = None;
+        for (pat, code) in PATTERNS {
+            if lower[i..].starts_with(pat) {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let after = i + pat.len();
+                let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    matched = Some((pat.len(), code));
+                    break;
+                }
+            }
+        }
+        if let Some((len, code)) = matched {
+            out.push_str(&printer.paint(code, &text[i..i + len]));
+            i += len;
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn render_menu_options(
     printer: &Printer,
     options: &[MenuOption],
@@ -102,11 +145,7 @@ fn render_menu_options(
             } else {
                 format!("  {part}")
             };
-            let styled = if index == selected {
-                printer.bold_cyan(&plain)
-            } else {
-                plain.clone()
-            };
+            let styled = style_solution_text(printer, &plain, index == selected);
             lines.push(MenuLine { plain, styled });
         }
         for detail in &option.details {
@@ -224,9 +263,17 @@ fn run_menu(
     }
 }
 
-fn dependency_intro(printer: &Printer, problem: &ResolverProblem) -> Vec<String> {
+fn dependency_intro(
+    printer: &Printer,
+    problem: &ResolverProblem,
+    position: Option<(usize, usize)>,
+) -> Vec<String> {
+    let heading = match position {
+        Some((index, total)) if total > 0 => format!("Dependency problem ({index}/{total}):"),
+        _ => "Dependency problem:".to_string(),
+    };
     let mut lines = vec![
-        printer.red("Dependency problem:"),
+        printer.red(&heading),
         format!("  {}", printer.bold(&problem.description)),
     ];
     for line in problem
@@ -247,14 +294,26 @@ impl Printer {
         problem: &ResolverProblem,
         allowed: bool,
     ) -> Result<Option<usize>> {
+        self.choose_solution_numbered(problem, allowed, None)
+    }
+
+    /// Interactive dependency-conflict prompt with an optional `(index, total)`
+    /// problem counter header.
+    pub fn choose_solution_numbered(
+        &self,
+        problem: &ResolverProblem,
+        allowed: bool,
+        position: Option<(usize, usize)>,
+    ) -> Result<Option<usize>> {
         if !allowed || problem.solutions.is_empty() {
-            for line in dependency_intro(self, problem) {
+            for line in dependency_intro(self, problem, position) {
                 eprintln!("{line}");
             }
             if !problem.solutions.is_empty() {
                 eprintln!("{}", self.bold("Solutions:"));
                 for (index, solution) in problem.solutions.iter().enumerate() {
-                    eprintln!("  {}) {}", index + 1, solution.description);
+                    let text = format!("  {}) {}", index + 1, solution.description);
+                    eprintln!("{}", style_solution_text(self, &text, false));
                     for line in solution
                         .details
                         .lines()
@@ -272,7 +331,7 @@ impl Printer {
             return Ok(None);
         }
 
-        let intro = dependency_intro(self, problem);
+        let intro = dependency_intro(self, problem, position);
         if io::stdin().is_terminal() && io::stderr().is_terminal() {
             for line in &intro {
                 eprintln!("{line}");
@@ -697,5 +756,25 @@ mod tests {
         assert_eq!(rendered_row_count(&lines, 120), 5);
         // Narrow terminal wraps long lines to additional rows.
         assert!(rendered_row_count(&lines, 30) > 5);
+    }
+
+    #[test]
+    fn formats_numbered_problem_header_and_highlights_solution_actions() {
+        let mut printer = Printer::new(false, 0, false);
+        printer.color = true;
+        let problem = ResolverProblem {
+            description: "conflict".to_string(),
+            details: String::new(),
+            solutions: Vec::new(),
+        };
+        let intro = dependency_intro(&printer, &problem, Some((1, 3)));
+        assert!(intro[0].contains("Dependency problem (1/3):"));
+
+        let styled = style_solution_text(&printer, "1) deinstallation of foo", false);
+        assert!(styled.contains("\x1b[31mdeinstallation\x1b[0m"));
+        assert!(!styled.contains("\x1b[32minstall\x1b[0m"));
+
+        let selected = style_solution_text(&printer, "1) install bar", true);
+        assert!(selected.starts_with("\x1b[1;36m"));
     }
 }

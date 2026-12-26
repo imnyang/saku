@@ -164,6 +164,12 @@ impl Printer {
         println!(
             "See 'man zypper' for information about the meaning of values in the above table."
         );
+        if let Some(hint) =
+            format_restart_services_hint(selected.iter().map(|process| process.service.as_str()))
+        {
+            println!();
+            println!("{hint}");
+        }
         if reboot_required {
             println!();
             print_reboot_required();
@@ -362,7 +368,49 @@ fn file_label(file: &ProcessFile) -> String {
     label
 }
 
+fn is_placeholder_service(service: &str) -> bool {
+    let trimmed = service.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "-" | "?" | "n/a" | "none" | "unknown"
+        )
+}
+
+fn format_restart_services_hint<'a>(services: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut names: Vec<String> = services
+        .into_iter()
+        .map(str::trim)
+        .filter(|service| !is_placeholder_service(service))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "To restart affected services:\n  sudo systemctl restart {}",
+        names.join(" ")
+    ))
+}
+
 fn print_reboot_required() {
     println!("Since the last system boot core libraries or services have been updated.");
     println!("Reboot is suggested to ensure that your system benefits from these updates.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_restart_services_hint_deduped_and_sorted() {
+        let hint = format_restart_services_hint(["sshd", "nginx", "sshd", "", "-", "unknown"]);
+        assert_eq!(
+            hint.as_deref(),
+            Some("To restart affected services:\n  sudo systemctl restart nginx sshd")
+        );
+        assert_eq!(format_restart_services_hint(["", "-", "N/A"]), None);
+    }
 }

@@ -1,13 +1,37 @@
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use serde_json::json;
 
 use super::Ctx;
 use super::repo::apply_repo_filter;
-use crate::backend::{Backend, PackageFilter, PackageKind, Patch, SearchOptions};
+use super::suggest::{format_suggestions, suggest_similar};
+use crate::backend::{Backend, DownloadMode, PackageFilter, PackageKind, Patch, SearchOptions};
 use crate::cli::Command;
 use crate::error::Result;
-use crate::output::Printer;
+use crate::output::{Printer, SearchPick, pick_search_results};
+
+fn suggest_packages_for_query(
+    backend: &dyn Backend,
+    out: &Printer,
+    query: &str,
+    kind: PackageKind,
+) {
+    if out.json_mode() || out.xml_mode() || out.quiet() || query.trim().len() < 2 {
+        return;
+    }
+    let filter = PackageFilter {
+        kind,
+        ..PackageFilter::default()
+    };
+    let Ok(all_packages) = backend.packages(&filter) else {
+        return;
+    };
+    let suggestions = suggest_similar(query, all_packages.iter().map(|pkg| pkg.name.as_str()), 3);
+    if let Some(hint) = format_suggestions(&suggestions) {
+        out.note(hint);
+    }
+}
 
 fn show_packages(backend: &dyn Backend, out: &Printer, filter: &PackageFilter) -> Result<()> {
     if let Some(raw) = backend.packages_json(filter)? {
@@ -101,6 +125,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
             match_substrings: _,
             case_sensitive,
             file_list,
+            interactive,
             kind,
         } => {
             let query = query.join(" ");
@@ -111,6 +136,52 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 case_sensitive,
                 file_list,
             };
+            if interactive
+                && !ctx.out.json_mode()
+                && !ctx.out.xml_mode()
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal()
+            {
+                let mut packages = ctx.backend.search(&query, kind, &options)?;
+                if not_installed_only {
+                    packages.retain(|package| !package.is_installed());
+                }
+                if packages.is_empty() {
+                    suggest_packages_for_query(ctx.backend, ctx.out, &query, kind);
+                    if !ctx.backend.ignore_unknown() {
+                        return Ok(ExitCode::from(104));
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                match pick_search_results(ctx.out, &packages)? {
+                    SearchPick::Cancel => return Ok(ExitCode::SUCCESS),
+                    SearchPick::Info(name) => {
+                        return show_info(ctx.backend, ctx.out, &[name], kind, false);
+                    }
+                    SearchPick::Install(names) => {
+                        return super::transaction::dispatch(
+                            ctx,
+                            Command::Install {
+                                specs: names,
+                                from: Vec::new(),
+                                dry_run: false,
+                                download_only: false,
+                                download_mode: DownloadMode::Default,
+                                force: false,
+                                no_recommends: false,
+                                recommends: false,
+                                oldpackage: false,
+                                force_resolution: false,
+                                replace_files: false,
+                                allow_vendor_change: false,
+                                allow_unsigned_rpm: false,
+                                yes: false,
+                                kind,
+                            },
+                        );
+                    }
+                }
+            }
             let empty;
             let highlight = Some((query.as_str(), case_sensitive));
             if !not_installed_only
@@ -126,8 +197,11 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<ExitCode> 
                 empty = packages.is_empty();
                 ctx.out.packages_with_highlight(&packages, highlight);
             }
-            if empty && !ctx.backend.ignore_unknown() {
-                return Ok(ExitCode::from(104));
+            if empty {
+                suggest_packages_for_query(ctx.backend, ctx.out, &query, kind);
+                if !ctx.backend.ignore_unknown() {
+                    return Ok(ExitCode::from(104));
+                }
             }
         }
 

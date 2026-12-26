@@ -168,6 +168,10 @@ pub enum Command {
         #[arg(short = 'f', long = "file-list")]
         file_list: bool,
 
+        /// Interactively pick packages to inspect or install
+        #[arg(short = 'I', long = "interactive")]
+        interactive: bool,
+
         /// Package type
         #[arg(short = 't', long = "type", value_enum, default_value_t = PackageKind::Package)]
         kind: PackageKind,
@@ -1284,11 +1288,41 @@ pub enum Command {
         restore_status: bool,
     },
 
+    /// Show transaction history from /var/log/zypp/history
+    History {
+        /// Maximum number of entries to show (0 for all)
+        #[arg(short = 'n', long = "limit", default_value_t = 25)]
+        limit: usize,
+
+        /// Filter by action (e.g. install, remove, radd)
+        #[arg(short = 'a', long = "action", value_name = "ACTION")]
+        action: Option<String>,
+
+        /// Filter by package name substring
+        #[arg(short = 'p', long = "package", value_name = "PACKAGE")]
+        package: Option<String>,
+
+        /// Show oldest entries first
+        #[arg(long = "reverse")]
+        reverse: bool,
+    },
+
     /// Generate shell completion script
     Completions {
         /// Shell to generate completions for
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+
+    /// Internal dynamic shell completion helper
+    #[command(name = "__complete", hide = true)]
+    Complete {
+        /// Completion category (repos, installed, packages)
+        kind: String,
+
+        /// Prefix to complete
+        #[arg(default_value = "")]
+        prefix: String,
     },
 
     /// Generate a man page

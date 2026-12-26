@@ -67,6 +67,18 @@ fn action_progress_label(kind: PlanActionKind) -> (&'static str, &'static str) {
     }
 }
 
+fn format_reboot_banner(unicode: bool, color: bool) -> String {
+    let icon = if unicode { "⚠" } else { "[!]" };
+    let text = format!(
+        "{icon} Reboot required to complete the update (kernel or core libraries were updated)."
+    );
+    if color {
+        format!("\x1b[1;33m{text}\x1b[0m")
+    } else {
+        text
+    }
+}
+
 impl Printer {
     pub fn commit(&mut self, report: &CommitReport) {
         let elapsed = self.commit_started.take().map(|start| start.elapsed());
@@ -94,7 +106,7 @@ impl Printer {
             time
         );
         if report.reboot_required {
-            self.note("Reboot required to complete the update.");
+            self.note(format_reboot_banner(self.unicode, self.color));
         }
     }
 
@@ -723,5 +735,12 @@ mod tests {
         printer.emit(&remove_done);
         assert_eq!(printer.commit_remove_last, Some((1, "saku".to_string())));
         assert!(printer.commit_remove_started.is_none());
+    }
+
+    #[test]
+    fn formats_reboot_banner_with_unicode_and_ascii_fallback() {
+        assert!(format_reboot_banner(true, false).starts_with("⚠ "));
+        assert!(format_reboot_banner(false, false).starts_with("[!] "));
+        assert!(format_reboot_banner(true, true).starts_with("\x1b[1;33m"));
     }
 }

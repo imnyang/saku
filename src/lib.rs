@@ -70,12 +70,7 @@ pub fn run_with_exit_code(cli: Cli) -> Result<ExitCode> {
     if let Some(command) = &cli.command {
         match command {
             Command::Completions { shell } => {
-                clap_complete::generate(
-                    *shell,
-                    &mut Cli::command(),
-                    "saku",
-                    &mut std::io::stdout(),
-                );
+                commands::completions::print_dynamic_completions(*shell);
                 return Ok(ExitCode::SUCCESS);
             }
             Command::Man => {

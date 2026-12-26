@@ -1,9 +1,12 @@
+pub(crate) mod completions;
+mod history;
 mod locale;
 mod lock;
 mod query;
 mod repo;
 mod service;
 mod source_download;
+mod suggest;
 mod system;
 mod transaction;
 
@@ -170,6 +173,26 @@ pub fn dispatch(
         Command::TargetOs => system::dispatch(&mut ctx, command)?,
         Command::SystemArchitecture => system::dispatch(&mut ctx, command)?,
         Command::Licenses => system::dispatch(&mut ctx, command)?,
+        Command::History {
+            limit,
+            action,
+            package,
+            reverse,
+        } => {
+            history::run_history(
+                ctx.backend,
+                ctx.out,
+                limit,
+                action.as_deref(),
+                package.as_deref(),
+                reverse,
+            )?;
+            ExitCode::SUCCESS
+        }
+        Command::Complete { kind, prefix } => {
+            completions::run_complete(ctx.backend, &kind, &prefix)?;
+            ExitCode::SUCCESS
+        }
         Command::Shell | Command::Completions { .. } | Command::Man | Command::Subcommand => {
             unreachable!("handled before backend creation")
         }

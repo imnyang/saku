@@ -21,8 +21,12 @@ env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: ${{ matrix.distro }} (${{ matrix.arch }})
+    needs: ci
     strategy:
       fail-fast: false
       matrix:

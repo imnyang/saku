@@ -52,8 +52,13 @@ impl PlanLine {
 
     fn rows(&self, width: usize) -> usize {
         let width = width.max(1);
-        let chars = display_cols(&self.plain);
-        if chars == 0 { 1 } else { chars.div_ceil(width) }
+        self.plain
+            .split('\n')
+            .map(|segment| {
+                let cols = display_cols(segment);
+                if cols == 0 { 1 } else { cols.div_ceil(width) }
+            })
+            .sum()
     }
 }
 
@@ -435,12 +440,14 @@ impl Printer {
         lines
     }
 
-    fn redraw_inline_lines(lines: &[PlanLine]) -> Result<()> {
-        let (width, _) = terminal_size();
-        let rows: usize = lines.iter().map(|line| line.rows(width)).sum();
+    fn inline_rows(lines: &[PlanLine], width: usize) -> usize {
+        lines.iter().map(|line| line.rows(width)).sum()
+    }
+
+    fn redraw_inline_lines(prev_rows: usize, lines: &[PlanLine]) -> Result<()> {
         let mut out = String::new();
-        if rows > 0 {
-            out.push_str(&format!("\x1b[{rows}A"));
+        if prev_rows > 0 {
+            out.push_str(&format!("\x1b[{prev_rows}A"));
         }
         out.push_str("\r\x1b[J");
         for line in lines {
@@ -489,6 +496,7 @@ impl Printer {
                 InputEvent::Char(ch) => {
                     if input.is_empty() && ch == ' ' {
                         if let Some(group) = state.selected {
+                            let prev_rows = Self::inline_rows(&lines, terminal_size().0);
                             state.show_all[group] = !state.show_all[group];
                             lines = self.inline_plan_lines(
                                 plan,
@@ -496,17 +504,18 @@ impl Printer {
                                 &state.show_all,
                                 state.selected,
                             );
-                            Self::redraw_inline_lines(&lines)?;
+                            Self::redraw_inline_lines(prev_rows, &lines)?;
                             prompt_row = None;
                         }
                         continue;
                     }
                     if input.is_empty() && ch == 'a' {
+                        let prev_rows = Self::inline_rows(&lines, terminal_size().0);
                         let expand = !state.show_all.iter().all(|expanded| *expanded);
                         state.show_all.fill(expand);
                         lines =
                             self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
-                        Self::redraw_inline_lines(&lines)?;
+                        Self::redraw_inline_lines(prev_rows, &lines)?;
                         prompt_row = None;
                         continue;
                     }
@@ -521,15 +530,17 @@ impl Printer {
                     input.pop();
                 }
                 InputEvent::Up if input.is_empty() => {
+                    let prev_rows = Self::inline_rows(&lines, terminal_size().0);
                     move_selection(&mut state.selected, &toggleable, -1);
                     lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
-                    Self::redraw_inline_lines(&lines)?;
+                    Self::redraw_inline_lines(prev_rows, &lines)?;
                     prompt_row = None;
                 }
                 InputEvent::Down if input.is_empty() => {
+                    let prev_rows = Self::inline_rows(&lines, terminal_size().0);
                     move_selection(&mut state.selected, &toggleable, 1);
                     lines = self.inline_plan_lines(plan, &summary, &state.show_all, state.selected);
-                    Self::redraw_inline_lines(&lines)?;
+                    Self::redraw_inline_lines(prev_rows, &lines)?;
                     prompt_row = None;
                 }
                 InputEvent::Enter => {
@@ -554,6 +565,7 @@ impl Printer {
                     {
                         let (width, _) = terminal_size();
                         if let Some(target) = click_target_at(&lines, row, y, width) {
+                            let prev_rows = Self::inline_rows(&lines, width);
                             state.show_all[target.group] = !state.show_all[target.group];
                             state.selected = Some(target.group);
                             lines = self.inline_plan_lines(
@@ -562,7 +574,7 @@ impl Printer {
                                 &state.show_all,
                                 state.selected,
                             );
-                            Self::redraw_inline_lines(&lines)?;
+                            Self::redraw_inline_lines(prev_rows, &lines)?;
                             prompt_row = None;
                         }
                     }
@@ -733,5 +745,15 @@ mod tests {
         let target = click_target_at(&lines, 10, 7, 80).expect("clicked row maps to line");
         assert_eq!(target.group, 0);
         assert!(click_target_at(&lines, 10, 8, 80).is_none());
+    }
+
+    #[test]
+    fn counts_multiline_and_wrapped_plan_rows() {
+        let line = PlanLine::plain(
+            "warning: first\nsecond".into(),
+            "warning: first\nsecond".into(),
+        );
+        assert_eq!(line.rows(80), 2);
+        assert_eq!(line.rows(10), 3);
     }
 }

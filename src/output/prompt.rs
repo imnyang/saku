@@ -1,7 +1,8 @@
 use std::io::{self, IsTerminal, Write};
 
-use super::input::{InputEvent, InputReader, RawMode};
+use super::input::{InputEvent, InputReader, RawMode, terminal_size};
 use super::printer::Printer;
+use super::table::display_cols;
 use crate::backend::{
     KeyTrust, LicenseAgreement, LicensePackage, PackageKind, ResolverProblem, SigningKey,
 };
@@ -78,7 +79,12 @@ struct MenuOption {
     details: Vec<String>,
 }
 
-fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usize) -> Vec<String> {
+struct MenuLine {
+    plain: String,
+    styled: String,
+}
+
+fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usize) -> Vec<MenuLine> {
     let mut lines = Vec::new();
     for (index, option) in options.iter().enumerate() {
         let pointer = if index == selected {
@@ -86,14 +92,26 @@ fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usiz
         } else {
             " "
         };
-        let label = format!("{pointer} {}", option.label);
-        lines.push(if index == selected {
-            printer.bold_cyan(&label)
-        } else {
-            label
-        });
+        for (line_index, part) in option.label.split('\n').enumerate() {
+            let plain = if line_index == 0 {
+                format!("{pointer} {part}")
+            } else {
+                format!("  {part}")
+            };
+            let styled = if index == selected {
+                printer.bold_cyan(&plain)
+            } else {
+                plain.clone()
+            };
+            lines.push(MenuLine { plain, styled });
+        }
         for detail in &option.details {
-            lines.push(format!("    {}", printer.dim(detail)));
+            for part in detail.split('\n') {
+                lines.push(MenuLine {
+                    plain: format!("    {part}"),
+                    styled: format!("    {}", printer.dim(part)),
+                });
+            }
         }
     }
     let controls = if printer.unicode() {
@@ -109,16 +127,22 @@ fn render_menu_options(printer: &Printer, options: &[MenuOption], selected: usiz
             printer.dot()
         )
     };
-    lines.push(format!("  {}", printer.dim(&controls)));
+    lines.push(MenuLine {
+        plain: format!("  {controls}"),
+        styled: format!("  {}", printer.dim(&controls)),
+    });
     lines
 }
 
-fn menu_line_count(options: &[MenuOption]) -> usize {
-    options
+fn rendered_row_count(lines: &[MenuLine], width: usize) -> usize {
+    let width = width.max(1);
+    lines
         .iter()
-        .map(|option| 1 + option.details.len())
-        .sum::<usize>()
-        + 1
+        .map(|line| {
+            let cols = display_cols(&line.plain);
+            if cols == 0 { 1 } else { cols.div_ceil(width) }
+        })
+        .sum()
 }
 
 fn run_menu(
@@ -135,12 +159,12 @@ fn run_menu(
     for line in intro {
         writeln!(err, "{line}")?;
     }
-    let line_count = menu_line_count(options);
     let mut selected = 0usize;
     let mut lines = render_menu_options(printer, options, selected);
     for line in &lines {
-        writeln!(err, "{line}")?;
+        writeln!(err, "{}", line.styled)?;
     }
+    let mut rendered_rows = rendered_row_count(&lines, terminal_size().0);
     err.flush()?;
 
     loop {
@@ -178,11 +202,15 @@ fn run_menu(
             }
             _ => continue,
         }
-        write!(err, "\x1b[{line_count}A")?;
+        if rendered_rows > 0 {
+            write!(err, "\x1b[{rendered_rows}A")?;
+        }
+        write!(err, "\r\x1b[J")?;
         lines = render_menu_options(printer, options, selected);
         for line in &lines {
-            write!(err, "\r\x1b[K{line}\n")?;
+            writeln!(err, "{}", line.styled)?;
         }
+        rendered_rows = rendered_row_count(&lines, terminal_size().0);
         err.flush()?;
     }
 }
@@ -236,7 +264,7 @@ impl Printer {
         }
 
         let intro = dependency_intro(self, problem);
-        if io::stdin().is_terminal() {
+        if io::stdin().is_terminal() && io::stderr().is_terminal() {
             for line in &intro {
                 eprintln!("{line}");
             }
@@ -492,9 +520,12 @@ impl Printer {
             Ok(choices.get(selected).copied().unwrap_or(KeyTrust::Reject))
         };
 
-        match &self.progress_bar {
-            Some(bar) => bar.suspend(|| ask().unwrap_or(KeyTrust::Reject)),
-            None => ask().unwrap_or(KeyTrust::Reject),
+        if let Some(multi) = &self.download_multi {
+            multi.suspend(|| ask().unwrap_or(KeyTrust::Reject))
+        } else if let Some(bar) = &self.progress_bar {
+            bar.suspend(|| ask().unwrap_or(KeyTrust::Reject))
+        } else {
+            ask().unwrap_or(KeyTrust::Reject)
         }
     }
 
@@ -627,5 +658,35 @@ mod tests {
         assert_eq!(prompt_id(PROMPT_LICENSE_AGREE), 10);
         assert_eq!(prompt_id(PROMPT_GPG_KEY_TRUST), 14);
         assert_eq!(prompt_id("PROMPT_YN_RUN_SEARCH_PACKAGES"), 25);
+    }
+
+    #[test]
+    fn renders_multiline_menu_labels_and_counts_wrapped_rows() {
+        let printer = Printer::new(false, 0, false);
+        let options = vec![
+            MenuOption {
+                label: "1) install niri-26.04-2.2.x86_64 from vendor openSUSE\n  replacing niri-26.04-1.x86_64 from vendor  (no vendor)".to_string(),
+                shortcuts: vec!['1'],
+                details: Vec::new(),
+            },
+            MenuOption {
+                label: "2) keep obsolete niri-26.04-1.x86_64".to_string(),
+                shortcuts: vec!['2'],
+                details: Vec::new(),
+            },
+            MenuOption {
+                label: "c) cancel".to_string(),
+                shortcuts: vec!['c'],
+                details: Vec::new(),
+            },
+        ];
+
+        let lines = render_menu_options(&printer, &options, 0);
+        // 2 lines for option 1 + 1 for option 2 + 1 for cancel + 1 for controls = 5
+        assert_eq!(lines.len(), 5);
+        assert!(lines.iter().all(|line| !line.plain.contains('\n')));
+        assert_eq!(rendered_row_count(&lines, 120), 5);
+        // Narrow terminal wraps long lines to additional rows.
+        assert!(rendered_row_count(&lines, 30) > 5);
     }
 }

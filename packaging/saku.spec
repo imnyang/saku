@@ -1,5 +1,5 @@
 Name:           saku
-Version:        0.6.2
+Version:        0.6.3
 Release:        0
 Summary:        A libzypp-based package manager
 License:        GPL-3.0-or-later
@@ -62,6 +62,9 @@ install -d %{buildroot}%{_mandir}/man1
 %{_mandir}/man1/saku.1*
 
 %changelog
+* Sat Dec 26 2026 imnyang <imnyang@pm.me> - 0.6.3-0
+- Fix interactive TUI menu and inline transaction plan redraw bugs,
+  SS3 arrow key handling, and add openSUSE Leap 16.1 CI/release support
 * Fri Dec 25 2026 imnyang <imnyang@pm.me> - 0.6.2-0
 - Add remote RPM URL installation, install remove modifiers,
   source-install wildcard and local source RPM staging, and removeptf option parity

@@ -2,10 +2,12 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 pub(super) fn terminal_size() -> (usize, usize) {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
-    if ok == 0 && size.ws_col > 0 && size.ws_row > 0 {
-        return (size.ws_col as usize, size.ws_row as usize);
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
+        if ok == 0 && size.ws_col > 0 && size.ws_row > 0 {
+            return (size.ws_col as usize, size.ws_row as usize);
+        }
     }
     let width = std::env::var("COLUMNS")
         .ok()
@@ -254,7 +256,12 @@ fn parse_event(bytes: &[u8]) -> ParseResult {
             if bytes.len() < 3 {
                 return ParseResult::Incomplete;
             }
-            ParseResult::Event(InputEvent::Other, 3)
+            let event = match bytes[2] {
+                b'A' => InputEvent::Up,
+                b'B' => InputEvent::Down,
+                _ => InputEvent::Other,
+            };
+            ParseResult::Event(event, 3)
         }
         _ => ParseResult::Event(InputEvent::Other, 1),
     }
@@ -342,6 +349,14 @@ mod tests {
         ));
         assert!(matches!(
             parse_event(b"\x1b[B"),
+            ParseResult::Event(InputEvent::Down, 3)
+        ));
+        assert!(matches!(
+            parse_event(b"\x1bOA"),
+            ParseResult::Event(InputEvent::Up, 3)
+        ));
+        assert!(matches!(
+            parse_event(b"\x1bOB"),
             ParseResult::Event(InputEvent::Down, 3)
         ));
     }

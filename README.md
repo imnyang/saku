@@ -27,7 +27,7 @@ Download 1.5 MiB · Disk 5.3 MiB
 Dry run: no changes made.
 ```
 
-This is version 0.6.2. It is developed and primarily tested on openSUSE Tumbleweed; CI
+This is version 0.6.3. It is developed and primarily tested on openSUSE Tumbleweed; CI
 also builds and runs the offline libzypp tests on openSUSE Leap.
 
 ## Benchmarks
@@ -83,7 +83,7 @@ curl -fsSL https://imnya.ng/saku.sh | sh
 ```
 
 This adds the signed `saku` RPM repository (`https://rpm.imnya.ng/saku/tumbleweed` or
-`https://rpm.imnya.ng/saku/leap/16.0`) and installs `saku` with `zypper` (including the man page
+`https://rpm.imnya.ng/saku/leap/16.0` / `https://rpm.imnya.ng/saku/leap/16.1`) and installs `saku` with `zypper` (including the man page
 and completions for bash, zsh and fish). From then on, update `saku` like any other package
 (`sudo saku up saku` or `sudo zypper up saku`).
 To remove saku and its repository, run `./install.sh --uninstall` (or `curl -fsSL https://imnya.ng/saku.sh | sh -s -- --uninstall`).

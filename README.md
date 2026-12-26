@@ -2,6 +2,10 @@
 
 A package manager for openSUSE, built on libzypp.
 
+![GitHub Release](https://img.shields.io/github/v/release/imnyang/saku)
+![CI](https://github.com/imnyang/saku/actions/workflows/ci.yml/badge.svg)
+[![build result](https://build.opensuse.org/projects/home:imnyang/packages/saku/badge.svg?type=default)](https://build.opensuse.org/package/show/home:imnyang/saku)
+
 > [!WARNING]
 > saku is an experimental project under active development. Use it at your own risk.
 > It performs real system package transactions through libzypp and may contain bugs,

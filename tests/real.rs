@@ -1789,11 +1789,7 @@ fn real_modifyservice_legacy_short_flags() {
     );
 
     let disabled = run_saku(&["--json", "--root", root_arg, "ms", "-R", "-l", "test-svc"]);
-    let svc = disabled["services"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .expect("modified service");
-    assert_eq!(svc["autorefresh"], false);
+    assert_eq!(disabled["service"]["autorefresh"], false);
 
     let enabled = run_saku(&[
         "--json",
@@ -1803,11 +1799,7 @@ fn real_modifyservice_legacy_short_flags() {
         "-r",
         "test-svc",
     ]);
-    let svc = enabled["services"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .expect("modified service");
-    assert_eq!(svc["autorefresh"], true);
+    assert_eq!(enabled["service"]["autorefresh"], true);
 
     cleanup(&root);
 }
